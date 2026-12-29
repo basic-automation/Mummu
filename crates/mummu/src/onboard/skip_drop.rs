@@ -334,10 +334,10 @@ impl Droppable {
             let held = self.held.lock().expect("droppable expert lock");
             match &*held {
                 Held::Whole(whole) => return prefix(whole, kept).expect("a level this expert can run; switch with Level::set_checked"),
-                Held::Dropped { kept: have, prefix } if kept <= *have => {
+                Held::Dropped { kept: have, prefix: dropped_prefix } if kept <= *have => {
                     // A shorter prefix of the prefix: gate and up cut
                     // again, down rows with them.
-                    return prefix(prefix, kept).expect("a level this expert can run; switch with Level::set_checked");
+                    return prefix(dropped_prefix, kept).expect("a level this expert can run; switch with Level::set_checked");
                 }
                 Held::Dropped { .. } => {}
             }

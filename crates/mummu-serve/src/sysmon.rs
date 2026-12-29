@@ -746,9 +746,9 @@ mod tests {
         // The driver's history since the cursor: the game's older 95 must
         // not outvote its newest 10, in either order.
         let samples = [sample(7, 10, 50), sample(9, 10, 95), sample(9, 20, 10)];
-        assert_eq!(others_floor(&samples, 7), Some(0.10));
+        assert!((others_floor(&samples, 7).unwrap() - 0.10).abs() < 1e-9);
         let samples = [sample(9, 20, 10), sample(9, 10, 95), sample(7, 10, 50)];
-        assert_eq!(others_floor(&samples, 7), Some(0.10));
+        assert!((others_floor(&samples, 7).unwrap() - 0.10).abs() < 1e-9);
     }
 
     #[test]

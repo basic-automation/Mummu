@@ -413,10 +413,14 @@ impl ResStack {
                 let t = self.convs1[j].forward(t);
                 gate.off(snake(super::voice::masked_adain(&self.adain2[j], t, s.clone(), &mask), &self.alpha2[j]), &mask)
             } else {
-                let t = self.convs1[j].forward(t);
+                let t = self.convs1[j].inner().forward_float(t);
                 snake(adain_by(&self.adain2[j], t, s), &self.alpha2[j])
             };
-            x = self.convs2[j].forward(t) + x;
+            x = if self.gates[j].is_none() {
+                self.convs2[j].inner().forward_float(t)
+            } else {
+                self.convs2[j].forward(t)
+            } + x;
         }
         x
     }

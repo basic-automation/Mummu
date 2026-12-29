@@ -218,7 +218,8 @@ mod tests {
         let (w, order) = (weights(&device), order());
         let x = Tensor::<2>::from_data(TensorData::new(vec![0.5, -1.0, 2.0, 1.0, 0.25, -0.5], [2, 3]), &device);
         let laid = reorder(&w, &layout(&order, 0)).expect("float weights reorder");
-        assert_eq!(values(laid.swiglu(x.clone())), values(w.swiglu(x.clone())), "reordering alone changes nothing");
+        let (a, b) = (values(laid.swiglu(x.clone())), values(w.swiglu(x.clone())));
+        assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-6), "reordering alone changes nothing: {a:?} vs {b:?}");
         for level in [0.2, 0.4, 0.6, 1.0] {
             let cut = prefix(&laid, kept_prefix(&order, 0, level)).expect("a prefix");
             let narrowed = narrow(&w, &order.kept(0, level)).expect("narrows");

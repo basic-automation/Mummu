@@ -218,7 +218,7 @@ impl SpecCache for GraphCache {
                 }
                 NodeState::Memory(m) => {
                     w.u8(4);
-                    w.kv(m)?;
+                    w.kv_pair(m)?;
                 }
                 NodeState::Index(ix) => {
                     w.u8(5);
@@ -307,7 +307,7 @@ impl PersistWriter {
             }
         }
     }
-    fn kv(&mut self, kv: &LayerKv) -> Option<()> {
+    fn kv_pair(&mut self, kv: &Option<(Tensor<4>, Tensor<4>)>) -> Option<()> {
         match kv {
             None => {
                 self.u8(0);
@@ -317,6 +317,20 @@ impl PersistWriter {
                 self.u8(1);
                 self.tensor(k)?;
                 self.tensor(v)
+            }
+        }
+    }
+    fn kv(&mut self, kv: &LayerKv) -> Option<()> {
+        match kv {
+            None => {
+                self.u8(0);
+                Some(())
+            }
+            Some(e) => {
+                let (k, v) = e.clone().dequantized();
+                self.u8(1);
+                self.tensor(&k)?;
+                self.tensor(&v)
             }
         }
     }
@@ -428,10 +442,17 @@ impl<'a> PersistReader<'a> {
             _ => None,
         }
     }
-    fn kv(&mut self, device: &Device) -> Option<LayerKv> {
+    fn kv_pair(&mut self, device: &Device) -> Option<Option<(Tensor<4>, Tensor<4>)>> {
         match self.u8()? {
             0 => Some(None),
             1 => Some(Some((self.tensor(device)?, self.tensor(device)?))),
+            _ => None,
+        }
+    }
+    fn kv(&mut self, device: &Device) -> Option<LayerKv> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(crate::nn::KvEntry::plain(self.tensor(device)?, self.tensor(device)?))),
             _ => None,
         }
     }
@@ -473,9 +494,11 @@ fn restore_states(bytes: &[u8], fresh: &[NodeState], device: &Device) -> Option<
                 let history = (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
                 NodeState::Ple(PleState { conv, history, seen: usize::try_from(r.u64()?).ok()? })
             }
-            (4, NodeState::Memory(_)) => NodeState::Memory(r.kv(device)?),
+            (4, NodeState::Memory(_)) => NodeState::Memory(r.kv_pair(device)?),
             (5, NodeState::Index(_)) => {
-                let mut ix = crate::nn::qsa::QsaState { raw: r.f32s()?, pooled: r.f32s()?, ..Default::default() };
+                let mut ix = crate::nn::qsa::QsaState::default();
+                ix.raw = r.f32s()?;
+                ix.pooled = r.f32s()?;
                 let n = usize::try_from(r.u32()?).ok()?;
                 if n > r.b.len() - r.at {
                     return None;
@@ -1347,6 +1370,9 @@ impl Graph {
                         let pos = host_ints(*positions);
                         per_slot(arg(0), |s, xs| {
                             let NodeState::Kv(kv) = st.slot_state(*state, s) else { unreachable!("per-slot KV") };
+                            if pos[s] == 0 {
+                                *kv = None;
+                            }
                             debug_assert_eq!(kv.as_ref().map_or(0, |e| e.k.dims()[2]), pos[s]);
                             attn.forward_unrotated(xs, *shape, None, kv, None)
                         })
@@ -1384,7 +1410,7 @@ impl Graph {
                         // A span timed on its own has no layer before it.
                         let alone = (kv.is_none() && WITHOUT_EXPERTS.get()).then(|| {
                             let none = || Tensor::<4>::zeros([1, shape.num_kv_heads, *past + ids.len(), shape.head_dim], (nd, crate::backend::float_dtype(nd)));
-                            Some((none(), none()))
+                            Some(crate::nn::KvEntry::plain(none(), none()))
                         });
                         attn.forward_borrowed(arg(0), *shape, &tables, alone.as_ref().unwrap_or(kv))
                     }
@@ -1402,7 +1428,7 @@ impl Graph {
                         let pad = pos.pad.as_ref().map(|p| p.mask.clone().to_device(nd));
                         match rope {
                             Some(r) => {
-                                let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
+                                let (cos, sin, _) = pos.get(r, ids.len(), *past, device).clone();
                                 let band = window.map(|w| crate::nn::both_ways_mask(ids.len(), w, nd));
                                 let mask = match (band, pad) {
                                     (Some(b), Some(p)) => Some(b.add(p)),
@@ -1410,7 +1436,7 @@ impl Graph {
                                 };
                                 let (cos, sin) = if nd == device { (cos, sin) } else { (cos.to_device(nd), sin.to_device(nd)) };
                                 let lh = had.as_ref().map(|h| h.on(nd));
-                                attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, lh.as_ref())
+                                attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, lh.as_ref())
                             }
                             None => attn.forward_bidirectional(arg(0), *shape, pad.as_ref()),
                         }
@@ -1421,7 +1447,7 @@ impl Graph {
                             let (cos, sin) = r.tables(x.dims()[1], 0, nd);
                             let mask = window.map(|w| crate::nn::both_ways_mask(x.dims()[1], w, nd));
                             let lh = had.as_ref().map(|h| h.on(nd));
-                            attn.forward_folded(x, *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, lh.as_ref())
+                            attn.forward_folded(x, *shape, &PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, lh.as_ref())
                         }
                         None => attn.forward_bidirectional(arg(0), *shape, None),
                     },

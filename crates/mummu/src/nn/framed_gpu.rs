@@ -673,10 +673,10 @@ mod cube_impl {
             raw[at + 3] = w[blk + 2 + 2 * n];
             raw[at + 4] = w[blk + 21 + t];
             raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
-        } else if comptime!(code >= 6) {
+        } else if comptime!(code >= 7) {
             // Stored floats, 32 to a block: a lane's four values, f32 a word
             // each, f16 and bf16 two to a word.
-            if comptime!(code == 8) {
+            if comptime!(code == 9) {
                 #[unroll]
                 for i in 0..4usize {
                     raw[at + i] = w[blk + 4 * t + i];
@@ -729,26 +729,25 @@ mod cube_impl {
     /// run's sums, not to each value.
     #[cube]
     fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
-        if comptime!(code >= 6) {
+        let mut acc = 0.0f32;
+        if comptime!(code >= 7) {
             // Stored floats: the values themselves, widened exact.
-            let mut acc = 0.0f32;
             #[unroll]
             for i in 0..4usize {
                 let mut v = 0.0f32;
-                if comptime!(code == 8) {
+                if comptime!(code == 9) {
                     v = f32::reinterpret(raw[at + i]);
                 } else {
                     let bits = (raw[at + i / 2] >> comptime!((16 * (i % 2)) as u32)) & 0xFFFF;
-                    if comptime!(code == 7) {
+                    if comptime!(code == 8) {
                         v = f32::reinterpret(bits << 16);
                     } else {
-                        v = f32::cast_from(f16::reinterpret(u16::cast_from(bits)));
+                        v = f32::cast_from(half::f16::reinterpret(u16::cast_from(bits)));
                     }
                 }
                 acc += v * xs[x_at + i];
             }
-            return acc;
-        }
+        } else {
         let d = f32::reinterpret(raw[at]);
         let q = raw[at + 4];
         let runs = comptime!(if code >= 3 { 1usize } else { 2usize });
@@ -790,7 +789,6 @@ mod cube_impl {
             by[0usize] = d * levels;
             less[0usize] = d * comptime!(if code == 3 || code == 6 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
         }
-        let mut acc = 0.0f32;
         #[unroll]
         for r in 0..runs {
             let mut fx = 0.0f32;
@@ -821,6 +819,7 @@ mod cube_impl {
                 sx += v;
             }
             acc += by[r] * fx - less[r] * sx;
+        }
         }
         acc
     }

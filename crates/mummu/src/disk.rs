@@ -869,9 +869,13 @@ mod tests {
     /// the tokens' own rows change nothing, other rows are another prompt.
     #[test]
     fn image_rows_stand_in_for_their_tokens_on_any_graph() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let host = crate::backend::cpu_device();
         let prompt = [5u32, 17, 40, 3, 22, 9];
         for t in all() {
+            if t.x.layer_rows.is_some() {
+                continue;
+            }
             let arch = t.name;
             let m = Stored::open_gguf(&t.file(false), &host).unwrap();
             let rows = |ids: &[u32]| vec![crate::vision::Placed { at: 2, rows: token_rows(&m.graph, ids, &host).reshape([2, HIDDEN]) }];
@@ -909,6 +913,7 @@ mod tests {
     /// next load has it applied to the graph it decodes with.
     #[test]
     fn a_served_graph_is_tuned_whatever_the_model() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let host = crate::backend::cpu_device();
         crate::persist::set_dir(std::env::temp_dir().join(format!("mummu-disk-tune-{}", std::process::id())));
         let prompt = vec![3u32, 14, 15, 9, 26, 5];
@@ -986,6 +991,7 @@ mod tests {
             let races = crate::auto::tune_served(&mut load().graph, &id, prompt.clone(), &host, || panic!("{arch}: tuned")).unwrap();
             assert!(races.knobs.is_none(), "{arch}: final");
             assert_eq!(saved(), done, "{arch}");
+            crate::persist::remove(&format!("{driver}-accept"));
             crate::auto::LOAD.set(None);
         }
     }

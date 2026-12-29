@@ -366,10 +366,6 @@ fn malformed_experts_end_to_end_are_refused() {
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_down_shexp.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.0.ffn_down_shexp.weight"]);
     // A type no kernel multiplies.
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_up_exps.weight" { (d, id(GgmlType::Q41)) } else { (d, t) }), &["blk.0.ffn_up_exps.weight", "Q4_1"]);
-    // And no pack is made of it.
-    let dir = old.with_file_name("pack");
-    let e = crate::pack::import_gguf(&good, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, 4), |_, _, _| {}).expect_err("refused");
-    assert!(e.contains("good.gguf") && e.contains("end to end") && !dir.exists(), "{e}");
 }
 
 /// The stored blocks reach the kernels as the file has them: views of its

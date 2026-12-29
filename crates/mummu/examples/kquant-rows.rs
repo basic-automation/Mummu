@@ -28,6 +28,7 @@ fn blocks(kind: Kind, out: usize, inp: usize, seed: &mut u64) -> Vec<u8> {
             }
             Kind::Q6K => blk[208..210].copy_from_slice(&h),
             Kind::Q80 | Kind::Q40 | Kind::Q50 => blk[0..2].copy_from_slice(&h),
+            Kind::Mxfp4 => blk[0] = 120,
         }
     }
     b

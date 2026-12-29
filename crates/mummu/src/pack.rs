@@ -771,7 +771,17 @@ pub fn import_gguf(
     let ragged: Option<Vec<usize>> = f
         .get(&format!("{}.expert_feed_forward_lengths", f.architecture().unwrap_or("")))
         .and_then(crate::gguf::GgufValue::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect());
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| match v {
+                    crate::gguf::GgufValue::U32(x) => Some(*x as usize),
+                    crate::gguf::GgufValue::I32(x) => usize::try_from(*x).ok(),
+                    crate::gguf::GgufValue::U64(x) => usize::try_from(*x).ok(),
+                    crate::gguf::GgufValue::I64(x) => usize::try_from(*x).ok(),
+                    _ => None,
+                })
+                .collect()
+        });
     let mut entries: Vec<TensorEntry> = Vec::new();
     let total = f.tensors.len();
     for (i, info) in f.tensors.iter().enumerate() {

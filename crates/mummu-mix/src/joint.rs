@@ -854,7 +854,7 @@ mod tests {
         assert!(exact.feasible);
         let card: Vec<&Choice> = exact
             .assignment
-            .layers
+            .tenants[0]
             .iter()
             .filter(|c| c.device == 1)
             .collect();

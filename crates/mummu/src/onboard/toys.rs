@@ -506,8 +506,9 @@ impl Toy {
             top_k: 2,
             by: Chosen::Router(Route { renormalize: false, weighted: false, ..SOFTMAX }),
             act: Activation::Silu,
-            shared: Some(SharedExpert { width: 12, gated: false }),
+            shared: Some(SharedExpert { width: 12, gated: false, count: 1 }),
             ungated: None,
+            beside: None,
         };
         let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), ffn); 2]);
         t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 28]];
@@ -699,8 +700,11 @@ impl Toy {
             g = g.kv_i32_array(&k("expert_feed_forward_lengths"), &all);
         }
         if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Router(r), ungated: None, .. } if !r.weighted)) {
-            g = g.kv_bool(&k("expert_selection_only"), true);        if let Some(count) = x.layers.iter().find_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.count) } else { None }) {
-            g = g.kv_u32(&k("expert_shared_count"), n(count));        }
+            g = g.kv_bool(&k("expert_selection_only"), true);
+        }
+        if let Some(count) = x.layers.iter().find_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.count) } else { None }) {
+            g = g.kv_u32(&k("expert_shared_count"), n(count));
+        }
         let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
         let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
         if block > 1 {

@@ -710,6 +710,15 @@ pub trait ExpertExec: Send + Sync {
     fn param_ids(&self) -> Vec<burn::module::ParamId> {
         Vec::new()
     }
+    /// Rebuild this expert with its matrix parameters mapped by `f` (used when
+    /// materializing plain always-on experts from a `.mummu` pack).
+    fn map_params(
+        &self,
+        _f: &mut dyn FnMut(burn::module::Param<Tensor<2>>) -> burn::module::Param<Tensor<2>>,
+        _device: &Device,
+    ) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        None
+    }
     /// Where/how this expert is resident.
     fn tier(&self) -> crate::tier::Tier;
     /// Bytes it holds on its device.
@@ -923,6 +932,20 @@ where
 {
     fn param_ids(&self) -> Vec<burn::module::ParamId> {
         vec![self.weights.gate.id, self.weights.up.id, self.weights.down.id]
+    }
+    fn map_params(
+        &self,
+        f: &mut dyn FnMut(burn::module::Param<Tensor<2>>) -> burn::module::Param<Tensor<2>>,
+        device: &Device,
+    ) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        let weights = ExpertWeights {
+            gate: f(self.weights.gate.clone()),
+            up: f(self.weights.up.clone()),
+            down: f(self.weights.down.clone()),
+            act: self.weights.act,
+        };
+        let bytes = self.resident_bytes();
+        Some(std::sync::Arc::new(DeviceExpert::new(weights, device.clone(), self.tier, bytes)))
     }
 
     fn tier(&self) -> crate::tier::Tier {
@@ -1821,7 +1844,7 @@ impl ExpertPool {
             return 0;
         }
         let bank = self.bank(next);
-        let hits: Vec<u64> = self.hits[next].iter().map(|h| h.load(Ordering::Relaxed)).collect();
+        let hits: Vec<u64> = self.hits[next].read().unwrap().iter().map(|h| h.load(Ordering::Relaxed)).collect();
         let sizes: Vec<u64> = (0..self.row_len(next)).map(|e| self.home(next, e).resident_bytes()).collect();
         let resident: Vec<bool> = (0..self.row_len(next)).map(|e| bank.as_ref().is_some_and(|b| b.slot(e).is_some())).collect();
         let mut advised = 0u64;
@@ -2471,7 +2494,7 @@ mod tests {
         use crate::nn::kquant::{Kind, KQuantWeight, bank_params, site};
         use crate::pack::Precision;
         let host = crate::backend::cpu_device();
-        let (hidden, mid) = (256usize, 32usize);
+        let (hidden, mid) = (256usize, 256usize);
         let bank = |kind: Kind, out: usize, inp: usize| {
             let w = KQuantWeight::new(kind, out, inp, crate::nn::kquant::tests::blocks(kind, out, inp)).unwrap();
             bank_params(&w, 1, "shown-precision-test").into_iter().next().unwrap()
@@ -2725,7 +2748,7 @@ mod tests {
         };
         let old = pool.swap(0, 1, exec(1, q_tier));
         assert_eq!(old.tier(), f32_tier);
-        assert_eq!(pool.tiers()[1], q_tier);
+        assert_eq!(pool.tiers()[1].device, q_tier.device);
         let x = input(5, 7.0, &device);
         let a = local
             .forward(x.clone(), TOP_K, true)

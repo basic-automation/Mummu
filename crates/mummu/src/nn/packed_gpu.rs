@@ -797,7 +797,7 @@ mod cube_impl {
 
         fn packed_words(w: FloatTensor<Self>, words: usize) -> IntTensor<Self> {
             let [out, inp] = w.meta.shape().dims::<2>();
-            assert!(w.meta.strides() == [inp, 1] && inp * w.dtype.size() == words * 4, "floats back to back: {:?} as {words} words a row", w.meta);
+            assert!(**w.meta.strides() == [inp, 1] && inp * w.dtype.size() == words * 4, "floats back to back: {:?} as {words} words a row", w.meta);
             let meta = cubecl::zspace::metadata::Metadata::new([out, words], [words, 1]);
             CubeTensor::new(w.client.clone(), w.handle.clone(), meta, w.device.clone(), DType::U32)
         }

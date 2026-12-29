@@ -584,9 +584,10 @@ impl Embedder {
         }
         let (pooling, normalize, dim) = (self.pooling, self.normalize, self.dims());
         let device = device.clone();
+        let device_cb = device.clone();
         crate::auto::tune_retrieval(&mut self.encoder, id, "embed", &device, move |graph| {
             let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
-            let flat = crate::onboard::pool::embed_batch(graph, &refs, pooling, normalize, &device)
+            let flat = crate::onboard::pool::embed_batch(graph, &refs, pooling, normalize, &device_cb)
                 .into_data()
                 .convert::<f32>()
                 .try_into_vec::<f32>()

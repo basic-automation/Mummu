@@ -78,9 +78,9 @@ const fn code(kind: Kind) -> u32 {
 /// one. `None`: no kernel reads it so.
 pub(super) const fn float_code(dtype: DType) -> Option<u32> {
     match dtype {
-        DType::F16 => Some(6),
-        DType::BF16 => Some(7),
-        DType::F32 => Some(8),
+        DType::F16 => Some(7),
+        DType::BF16 => Some(8),
+        DType::F32 => Some(9),
         _ => None,
     }
 }
@@ -93,8 +93,8 @@ pub(super) const fn block_words(code: u32) -> usize {
         2 => 53,
         4 => 5,
         5 => 6,
-        6 | 7 => 16,
-        8 => 32,
+        7 | 8 => 16,
+        9 => 32,
         _ => 9,
     }
 }

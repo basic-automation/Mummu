@@ -224,7 +224,8 @@ fn weights_id(load_dir: &Path) -> String {
 /// no picks queues one, and later loads (the model idles out and returns)
 /// do not queue another copy beside it. A tune that failed is not retried
 /// until the server restarts, as a chat model's is not.
-static QUEUED_TUNES: Mutex<std::collections::HashSet<String>> = Mutex::new(std::collections::HashSet::new());
+static QUEUED_TUNES: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 /// Queue `T`'s tune on a host copy behind the load that asked, once.
 fn queue_tune<T: Retrieval>(load_dir: PathBuf, id: String) {

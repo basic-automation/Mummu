@@ -634,7 +634,7 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
 /// twice over. The race decides per model; this gate only keeps shapes
 /// the arithmetic cannot pay for on the direct form.
 fn winograd_applies(spec: &ConvSpec, cig: usize, cog: usize, n: usize) -> bool {
-    spec.kernel == 3 && spec.stride == 1 && spec.dilation == 1 && n >= 2 && cig * cog >= 4 * (cig + cog) && crate::flex::switches::winograd_on()
+    spec.kernel == 3 && spec.stride == 1 && spec.dilation == 1 && n >= 2 && cig * cog > 4 * (cig + cog) && crate::flex::switches::winograd_on()
 }
 
 /// Winograd F(2,3): `x [b, ci, t]` → `[b, co, n]` (no bias; the caller
@@ -788,6 +788,22 @@ impl Conv {
             let y: Vec<f32> = h.chunks(ci * t).flat_map(|xb| q.forward(xb, t)).collect();
             return Tensor::<1>::from_data(burn::tensor::TensorData::new(y, [b * self.co * n]), (&device, dtype))
                 .reshape([b, self.co, n]);
+        }
+        run(x, &self.taps.get(), self.bias.as_ref(), &self.spec, self.spec.pads())
+    }
+
+    /// Float forward path, ignoring any attached int8 weights (used when a
+    /// stack falls back to float because another conv or stack lacks int8).
+    #[must_use]
+    pub fn forward_float(&self, x: Tensor<3>) -> Tensor<3> {
+        if let Some(m) = &self.calib {
+            let [_, ci, t] = x.dims();
+            let h = host(x.clone());
+            let mut m = m.lock().expect("calib lock");
+            for (row, v) in h.chunks(t).enumerate() {
+                let c = row % ci;
+                m[c] = v.iter().fold(m[c], |a, v| a.max(v.abs()));
+            }
         }
         run(x, &self.taps.get(), self.bias.as_ref(), &self.spec, self.spec.pads())
     }

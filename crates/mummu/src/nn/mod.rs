@@ -22,7 +22,7 @@ pub use framed_gpu::Around;
 pub mod gdn;
 mod gdn_gpu;
 pub mod lstm;
-mod linear;
+pub(crate) mod linear;
 pub(crate) use linear::product;
 mod layer_rows;
 mod mlp;
@@ -78,7 +78,7 @@ pub use moe::{
     coverage_route,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, bounded_head_fits, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, bounded_head_fits, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{QueryTemp, Rope, Stretch, apply_rope, rope_tables, rotate_half};
 

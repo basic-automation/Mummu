@@ -445,9 +445,10 @@ impl Reranker {
         }
         let head = self.head.clone();
         let device = device.clone();
+        let device_cb = device.clone();
         crate::auto::tune_retrieval(&mut self.lm, id, "rerank", &device, move |graph| {
             let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
-            let logits = pair_logits(graph, &head, &refs, &device)?;
+            let logits = pair_logits(graph, &head, &refs, &device_cb)?;
             let vocab = logits.first().map_or(0, Vec::len);
             let yes = match &head {
                 Head::Vocabulary { .. } => 1,

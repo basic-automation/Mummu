@@ -87,7 +87,7 @@ pub fn harmonics(f0: &[f32], (weights, bias): (&[f32], f32), rate: u32, up_by: u
 /// a visible fraction of a radian step — measured at 68 dB signal to noise
 /// against PyTorch, 147 dB with the fused form.
 fn upsampled(a: f32, b: f32, lambda: f32) -> f32 {
-    lambda.mul_add(b, (1.0 - lambda) * a)
+    if lambda == 1.0 { b } else { lambda.mul_add(b - a, a) }
 }
 
 #[cfg(test)]

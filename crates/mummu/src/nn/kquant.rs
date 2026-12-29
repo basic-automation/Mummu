@@ -3267,7 +3267,7 @@ pub(crate) mod tests {
         (crate::flex::switches::int_prefill_knob(&prof).1)(1);
         let _later = Later;
         launch::race_later(true);
-        let (first, second) = crate::flex::switches::scoped(Some(prof), || {
+        let (first, second) = crate::flex::switches::scoped(Some(Arc::clone(&prof)), || {
             let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
             (v(site.forward(x.clone())), v(site.forward(x.clone())))
         });
@@ -3275,6 +3275,7 @@ pub(crate) mod tests {
         assert_eq!(site.route[route_bucket(m)].load(Ordering::Relaxed), 0, "noted, not raced on the prompt");
         let s = launch::settle(0, false, || false);
         assert!(s.raced >= 1, "{s:?}");
+        let _ = crate::flex::switches::scoped(Some(prof), || site.forward(x));
         assert_ne!(site.route[route_bucket(m)].load(Ordering::Relaxed), 0, "raced while idle");
     }
 
@@ -3616,6 +3617,7 @@ pub(crate) mod tests {
                         b[2] |= 1;
                         b[6] &= 0xF0;
                     }
+                    Kind::Mxfp4 => b[1] &= 0xF0,
                 }
             }
             let w = KQuantWeight::new(kind, out, inp, raw).expect("blocks");

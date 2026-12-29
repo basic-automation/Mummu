@@ -217,8 +217,12 @@ impl Kokoro {
         if cpu && !crate::auto::in_background() {
             crate::init::behind(crate::init::InitModel::Kokoro(pth.into()));
         }
-        let tune = crate::auto::ToTune::sample(&mut Tuner::<_, 3>(&mut m), cpu, true);
-        m.tuned = crate::auto::tune_one(tune).map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+        let tuned = {
+            let mut tuner = Tuner::<_, 3>(&mut m);
+            let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
+            crate::auto::tune_one(tune)
+        };
+        m.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
         Ok(m)
     }
 
@@ -235,8 +239,12 @@ impl Kokoro {
             return Ok(false);
         }
         let cpu = crate::backend::is_flex(&self.device);
-        let tune = crate::auto::ToTune::sample(&mut Tuner::<_, 3>(self), cpu, true);
-        self.tuned = crate::auto::tune_one(tune).map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+        let tuned = {
+            let mut tuner = Tuner::<_, 3>(self);
+            let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
+            crate::auto::tune_one(tune)
+        };
+        self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
         Ok(self.tuned == crate::auto::Tuned::Done)
     }
 

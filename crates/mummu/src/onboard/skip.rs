@@ -197,7 +197,7 @@ pub fn narrow(weights: &ExpertWeights, kept: &[u32]) -> Result<ExpertWeights, St
     if kept.iter().any(|&n| n as usize >= neurons) {
         return Err(format!("a kept neuron outside {neurons}"));
     }
-    if kept.len() == neurons && kept.iter().enumerate().all(|(i, &n)| n as usize == i) {
+    if kept.len() == neurons && weights.down.val().dims()[0] == neurons && kept.iter().enumerate().all(|(i, &n)| n as usize == i) {
         return Ok(weights.clone());
     }
     for p in [&weights.gate, &weights.up, &weights.down] {

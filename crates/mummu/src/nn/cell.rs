@@ -147,14 +147,14 @@ pub(super) unsafe fn mul_add<const ISA: u8>(a: &[f32; LANES], b: &[f32; LANES], 
 /// bits; the only NaN is `S.1111.111`, so the largest finite is 448) read
 /// as f32. The cache's per-head scale is the caller's to fold in.
 #[inline(always)]
-pub(super) fn e4m3_decode(code: u8) -> f32 {
+pub(super) const fn e4m3_decode(code: u8) -> f32 {
     let (exp, mant) = ((code >> 3) & 0xf, code & 7);
     let mag = if exp == 0 {
-        f32::from(mant) * (1.0 / 512.0)
+        (mant as f32) * (1.0 / 512.0)
     } else if exp == 15 && mant == 7 {
         f32::NAN
     } else {
-        f32::from_bits((u32::from(exp) + 120) << 23 | u32::from(mant) << 20)
+        f32::from_bits(((exp as u32) + 120) << 23 | (mant as u32) << 20)
     };
     if code & 0x80 == 0 { mag } else { -mag }
 }
@@ -383,7 +383,7 @@ mod tests {
         assert!(e4m3_decode(0x7f).is_nan() && e4m3_decode(0xff).is_nan());
         for code in 0..=u8::MAX {
             assert_eq!(e4m3_encode(e4m3_decode(code)), code, "code {code:#04x}");
-            assert_eq!(code.one(), e4m3_decode(code));
+            assert_eq!(code.one().to_bits(), e4m3_decode(code).to_bits());
         }
         // Nearest, ties to even: 1.0625 is between 1.0 and 1.125.
         assert_eq!(e4m3_encode(1.0625), 0x38);

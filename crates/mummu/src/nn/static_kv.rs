@@ -349,8 +349,8 @@ impl StaticKv {
         let kept = slots.min(old.slots);
         for (pair, room) in self.layers.iter_mut().zip(&mut bigger.layers) {
             let (k, v) = pair.take().expect("resize: layer checked out").dequantized();
-            let room = room.take().expect("a fresh cache");
-            let (kb, vb) = (room.k, room.v);
+            let entry = room.take().expect("a fresh cache");
+            let (kb, vb) = (entry.k, entry.v);
             let at = [0..kept, 0..old.kv_heads, 0..old.max_ctx, 0..old.head_dim];
             let (k, v) = if kept < old.slots {
                 (k.narrow(0, 0, kept), v.narrow(0, 0, kept))
@@ -717,7 +717,7 @@ mod tests {
         let _ = write_and_view(kv.layer_mut(0), new.clone(), new, &step.write_rows.get(), 600);
         kv.grow(1000);
         assert_eq!(kv.config().max_ctx, 1000);
-        let (k, _) = kv.layer_mut(0).clone().expect("in place");
+        let (k, _) = kv.layer_mut(0).clone().expect("in place").dequantized();
         assert_eq!(k.dims(), [2, 2, 1000, 4]);
         let k = vec4(k);
         let at = |s: usize, h: usize, j: usize| k[((s * 2 + h) * 1000 + j) * 4];

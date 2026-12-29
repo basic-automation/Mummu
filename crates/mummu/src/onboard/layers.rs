@@ -721,7 +721,7 @@ mod tests {
         let (g, a) = (read(grouped), read(alone));
         assert_eq!(g.len(), a.len());
         let worst = g.iter().zip(&a).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
-        let peak = g.iter().fold(0.0, |p, v| p.max(v.abs()));
+        let peak = g.iter().fold(0.0f32, |p, v| p.max(v.abs()));
         eprintln!("conv experts alone vs grouped on the card: worst {worst:.2e} of peak {peak:.2}");
         assert!(peak > 0.0);
         let limit = 2.0 * (ci * k) as f32 / 4.0 * 2.0 * 2.0f32.powi(-11);

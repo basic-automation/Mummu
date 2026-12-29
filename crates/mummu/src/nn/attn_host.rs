@@ -62,6 +62,26 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Si
     Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention(f(q), k, v, scale, sight)).cast(dt)
 }
 
+/// [`attention`] over e4m3 `U8` code tensors (`Tensor<4, Int>`).
+pub fn attention_codes(
+    q: Tensor<4>,
+    k: Tensor<4, burn::tensor::Int>,
+    v: Tensor<4, burn::tensor::Int>,
+    scale: f32,
+    sight: Sight,
+) -> Tensor<4> {
+    let dt = q.dtype();
+    let f = |t: Tensor<4>| t.cast(DType::F32).into_dispatch();
+    Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention_codes(
+        f(q),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        scale,
+        sight,
+    ))
+    .cast(dt)
+}
+
 #[backend_extension(Flex)]
 /// The tiled attention over the host tensors' own buffers: the KV cache is
 /// read in place (it is shared with the cache entry, so taking its data
@@ -69,6 +89,8 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Si
 pub trait HostAttnOps: Backend {
     /// [`attention`] in f32, over keys and values in f32, f16 or e4m3.
     fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
+    /// [`attention_codes`] in f32, over e4m3 `U8` codes.
+    fn host_attention_codes(q: FloatTensor<Self>, k: burn::backend::tensor::IntTensor<Self>, v: burn::backend::tensor::IntTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
     /// [`append`] of the same dtype, f32, f16 or e4m3 codes.
     fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self>;
     /// [`reserve`] in f32, f16 or e4m3 codes.
@@ -76,11 +98,11 @@ pub trait HostAttnOps: Backend {
     /// [`halved`].
     fn host_halved(x: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
     /// [`quantized`]: `x` as e4m3 codes at `scales` a head.
-    fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
+    fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> burn::backend::tensor::IntTensor<Self>;
     /// [`append_quantized`]: `new` encoded at `scales` a head, appended.
-    fn host_append_quantized(past: FloatTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self>;
+    fn host_append_quantized(past: burn::backend::tensor::IntTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> burn::backend::tensor::IntTensor<Self>;
     /// [`dequantized`]: codes at `scales` a head, in f32.
-    fn host_dequantized(codes: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self>;
+    fn host_dequantized(codes: burn::backend::tensor::IntTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self>;
 }
 
 mod flex_impl {
@@ -160,7 +182,11 @@ mod flex_impl {
             }
         }
 
-        fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> FloatTensor<Self> {
+        fn host_attention_codes(q: FloatTensor<Self>, k: burn::backend::tensor::IntTensor<Self>, v: burn::backend::tensor::IntTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
+            Self::host_attention(q, k, v, scale, sight)
+        }
+
+        fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> burn::backend::tensor::IntTensor<Self> {
             let dims @ [b, n, have, hd]: [usize; 4] = x.layout().shape().dims();
             let cap = roomy(rows.max(have));
             let mut buf = FlexTensor::zeros([b, n, cap, hd].into(), DType::U8);
@@ -175,7 +201,7 @@ mod flex_impl {
             buf.with_layout(spaced(dims, cap))
         }
 
-        fn host_append_quantized(past: FloatTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self> {
+        fn host_append_quantized(past: burn::backend::tensor::IntTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> burn::backend::tensor::IntTensor<Self> {
             let [b, n, rows, hd]: [usize; 4] = past.layout().shape().dims();
             let t = new.layout().shape()[2];
             let all = rows + t;
@@ -194,7 +220,7 @@ mod flex_impl {
             to.with_layout(spaced([b, n, all, hd], cap))
         }
 
-        fn host_dequantized(codes: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self> {
+        fn host_dequantized(codes: burn::backend::tensor::IntTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self> {
             let dims @ [b, n, rows, hd]: [usize; 4] = codes.layout().shape().dims();
             let (codes, from) = match heads(&codes) {
                 Some(from) => (codes, from),
@@ -322,21 +348,21 @@ fn scales_tensor(scales: &[f32], device: &burn::tensor::Device) -> burn::backend
 
 /// `x` (f32 or f16) as an e4m3 cache — codes in a `U8` tensor — at
 /// `scales` a head (`b * nkv` of them), with room for `rows` rows.
-pub fn quantized(x: Tensor<4>, scales: &[f32], rows: usize) -> Tensor<4> {
+pub fn quantized(x: Tensor<4>, scales: &[f32], rows: usize) -> Tensor<4, burn::tensor::Int> {
     let scales = scales_tensor(scales, &x.device());
     Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_quantized(x.into_dispatch(), scales, rows))
 }
 
 /// `new` encoded at `scales` a head and appended to the e4m3 cache
 /// `past`, into the room behind its rows where it is uniquely held.
-pub fn append_quantized(past: Tensor<4>, new: Tensor<4>, scales: &[f32]) -> Tensor<4> {
+pub fn append_quantized(past: Tensor<4, burn::tensor::Int>, new: Tensor<4>, scales: &[f32]) -> Tensor<4, burn::tensor::Int> {
     let scales = scales_tensor(scales, &past.device());
     Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_append_quantized(past.into_dispatch(), new.into_dispatch(), scales))
 }
 
 /// An e4m3 cache's values in f32, at `scales` a head: what every path
 /// that does not read codes where they lie attends over.
-pub fn dequantized(codes: Tensor<4>, scales: &[f32]) -> Tensor<4> {
+pub fn dequantized(codes: Tensor<4, burn::tensor::Int>, scales: &[f32]) -> Tensor<4> {
     let scales = scales_tensor(scales, &codes.device());
     Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_dequantized(codes.into_dispatch(), scales))
 }

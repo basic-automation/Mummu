@@ -665,7 +665,7 @@ mod tests {
         let d = delta();
         // Base W [out, in] as burn stores it transposed: [in, out].
         let base_w = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let base = super::super::nn::linear::linear_from(Tensor::from_data(TensorData::new(base_w.clone(), [3, 2]), &device), None);
+        let base = crate::nn::linear::linear_from(Tensor::from_data(TensorData::new(base_w.clone(), [3, 2]), &device), None);
         let lora = LoraLinear::new(base, &d, &device);
         let x = Tensor::from_data(TensorData::new(vec![1.0, 2.0, 3.0], [1, 3]), &device);
         let y: Vec<f32> = lora.forward2(x).into_data().try_into_vec().unwrap();
@@ -682,7 +682,7 @@ mod tests {
     fn toy_linear() -> Arc<AdaptedLinear> {
         let device = Device::flex();
         let base_w = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let base = super::super::nn::linear::linear_from(Tensor::from_data(TensorData::new(base_w, [3, 2]), &device), None);
+        let base = crate::nn::linear::linear_from(Tensor::from_data(TensorData::new(base_w, [3, 2]), &device), None);
         Arc::new(AdaptedLinear::new(base))
     }
 

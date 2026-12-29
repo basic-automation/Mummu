@@ -4012,7 +4012,7 @@ fn tune_sample<M: AutoModel>(m: &mut M, cpu: bool, calibrate: bool) -> Result<Tu
         // Safe defaults: int8 only from a cached calibration, every knob
         // exact, the caller's pool.
         if calibrate && crate::persist::read(&ckey).is_some() {
-            calibrate(m, &ckey)?;
+            self::calibrate(m, &ckey)?;
         }
         let n = m.knobs().len();
         (0..n).for_each(|i| m.set_knob(i, 0));
@@ -5226,6 +5226,7 @@ mod knob_tests {
         let picks = c["picks"].as_array_mut().expect("picks");
         assert!(!picks.is_empty(), "the toy is offered a knob");
         picks.remove(0);
+        let n_picks = picks.len();
         crate::persist::write(&knobs_key, &c.to_string());
         let mut g = toy();
         let knobs = tune_served(&mut g, ID, prompt, &device, || panic!("tuned")).unwrap().knobs.expect("left for idle time");
@@ -5239,7 +5240,7 @@ mod knob_tests {
             assert!(crate::persist::read(k).is_some(), "{k} raced when idle");
         }
         let c: serde_json::Value = serde_json::from_str(&crate::persist::read(&knobs_key).expect("saved again")).unwrap();
-        assert_eq!(c["picks"].as_array().expect("picks").len(), picks.len() + 1, "the missing knob has its pick");
+        assert_eq!(c["picks"].as_array().expect("picks").len(), n_picks + 1, "the missing knob has its pick");
         LOAD.set(None);
     }
 

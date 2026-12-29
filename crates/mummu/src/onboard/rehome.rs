@@ -248,7 +248,14 @@ pub(crate) fn ids(g: &Graph, part: &Part) -> Vec<ParamId> {
         }
     }
     let mut v = Ids(Vec::new());
-    part.nodes.clone().chain(part.table).for_each(|i| visit(&g.nodes[i].block, &mut v));
+    for i in part.nodes.clone().chain(part.table) {
+        visit(&g.nodes[i].block, &mut v);
+        if let Block::Experts(p) = &g.nodes[i].block {
+            for x in p.pool.plain_always(p.layer) {
+                v.0.extend(x.param_ids());
+            }
+        }
+    }
     v.0
 }
 
@@ -447,10 +454,17 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
             part.nodes.clone().chain(part.table).filter(|i| !theirs(*i)).filter_map(|i| Some((i, moved(&g.nodes[i].block, &mut m)?))).collect();
         let row = part.nodes.clone().find_map(|i| {
             let Block::Experts(p) = &g.nodes[i].block else { return None };
-            if !p.pool.has_always(p.layer) {
+            let gated = p.pool.always(p.layer);
+            let plain = p.pool.plain_always(p.layer);
+            if gated.is_empty() && plain.is_empty() {
                 return None;
             }
-            Some((Arc::clone(&p.pool), p.layer, p.pool.always(p.layer).iter().map(|a| a.map(&mut m)).collect::<Vec<_>>()))
+            let new_gated: Vec<_> = gated.iter().map(|a| a.map(&mut m)).collect();
+            let new_plain: Vec<_> = plain
+                .iter()
+                .map(|x| x.map_params(&mut |p| m.map_float(p), to).unwrap_or_else(|| Arc::clone(x)))
+                .collect();
+            Some((Arc::clone(&p.pool), p.layer, new_gated, new_plain))
         });
         if let Some(e) = m.failed.take() {
             return Err(e);
@@ -462,8 +476,13 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
         Ok((new, row))
     }))
     .map_err(|_| "the upload failed on the device".to_string())??;
-    if let Some((pool, l, w)) = row {
-        pool.set_always(l, w);
+    if let Some((pool, l, gated, plain)) = row {
+        if !gated.is_empty() {
+            pool.set_always(l, gated);
+        }
+        if !plain.is_empty() {
+            pool.set_plain_always(l, plain);
+        }
     }
     for (i, b) in new {
         g.nodes[i].block = b;
@@ -572,7 +591,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             },
         }),
         Block::Route(r) => Block::Route(RouteLayer { router: r.router.map(m), ..r.clone() }),
-        Block::Mlp(m) => Block::Mlp(m.clone().map(m)),
+        Block::Mlp(mlp) => Block::Mlp(mlp.clone().map(m)),
         _ => return None,
     })
 }

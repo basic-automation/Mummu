@@ -1779,11 +1779,12 @@ mod tests {
     }
 
     /// A GGUF of nothing but metadata: one string, the rest `u32`s.
-    fn header_gguf(arch: &str, keys: &[(&str, u32)]) -> Vec<u8> {
+    fn header_gguf(arch: &str, keys: &[(&str, u32)], tokens: &[&str]) -> Vec<u8> {
         let mut b = b"GGUF".to_vec();
         b.extend(3u32.to_le_bytes());
         b.extend(0u64.to_le_bytes());
-        b.extend((keys.len() as u64 + 1).to_le_bytes());
+        let count = keys.len() as u64 + 1 + u64::from(!tokens.is_empty());
+        b.extend(count.to_le_bytes());
         let text = |b: &mut Vec<u8>, s: &str| {
             b.extend((s.len() as u64).to_le_bytes());
             b.extend(s.as_bytes());
@@ -1796,6 +1797,15 @@ mod tests {
             b.extend(4u32.to_le_bytes());
             b.extend(v.to_le_bytes());
         }
+        if !tokens.is_empty() {
+            text(&mut b, "tokenizer.ggml.tokens");
+            b.extend(9u32.to_le_bytes());
+            b.extend(8u32.to_le_bytes());
+            b.extend((tokens.len() as u64).to_le_bytes());
+            for tok in tokens {
+                text(&mut b, tok);
+            }
+        }
         b.resize(b.len().next_multiple_of(32), 0);
         b
     }
@@ -1806,13 +1816,14 @@ mod tests {
     #[test]
     fn an_mmproj_is_vision_only_beside_a_model_of_its_width() {
         let root = scratch_root("vision");
+        let vision_tokens = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
         for (family, arch, hidden) in [(Architecture::Qwen35, "qwen35", 2048), (Architecture::Qwen2, "qwen2", 1536)] {
             let spec = spec_of(family);
             let weights = spec.gguf_path(&root).expect("a GGUF entry");
             std::fs::create_dir_all(weights.parent().expect("model dir")).expect("model dir");
             let keys = ["block_count", "embedding_length", "attention.head_count"].map(|k| format!("{arch}.{k}"));
-            std::fs::write(&weights, header_gguf(arch, &[(&keys[0], 1), (&keys[1], hidden), (&keys[2], 8)])).expect("weights");
-            let tower = header_gguf("clip", &[("clip.vision.projection_dim", 2048)]);
+            std::fs::write(&weights, header_gguf(arch, &[(&keys[0], 1), (&keys[1], hidden), (&keys[2], 8)], &vision_tokens)).expect("weights");
+            let tower = header_gguf("clip", &[("clip.vision.projection_dim", 2048)], &[]);
             std::fs::write(weights.with_file_name("mmproj-F16.gguf"), tower).expect("mmproj");
         }
         assert_eq!(

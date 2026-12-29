@@ -308,7 +308,7 @@ impl State {
         // How often drafting ran, against the busiest row: the drafting
         // graph and its rows are priced at that, and at nothing until it
         // has run, so a path that never drafts gives their room to experts.
-        let mut drafting = 0.0;
+        let mut drafting: f64 = 0.0;
         for (l, r) in rows[self.parts.len()..].iter_mut().enumerate() {
             r.uses = self.usage.per_token(l);
             // A drafting row runs as often as it was seen to.
@@ -1780,11 +1780,17 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<bo
         let mut card = Card::new(g, st, &rows, room);
         card.bytes = plan::held_bytes(&held, &rows, 0);
         card.there = there(&held, card.parts.len());
-        if let Err(e) = plan::apply(&mut card, &rows, &mut held, &plan.rows) {
+        let stopped = if let Err(e) = plan::apply(&mut card, &rows, &mut held, &plan.rows) {
             eprintln!("[mummu] placement stopped early, the rest runs on the host: {e}");
+            true
+        } else {
+            false
+        };
+        let sent = card.sent;
+        drop(card);
+        if stopped {
             st.last_hold = Some("a move stopped early; the rest runs on the host");
         }
-        let sent = card.sent;
         if sent.1 > 0.0 {
             st.upload_bps = sent.0 as f64 / sent.1;
         }

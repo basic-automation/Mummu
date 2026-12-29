@@ -1060,7 +1060,7 @@ mod tests {
             Some(b)
         }
         fn restore(&mut self, bytes: &[u8], _: &Device) -> bool {
-            let Some((len, [trunc])) = bytes.split_at_checked(8).and_then(|(l, t)| Some((u64::from_le_bytes(l.try_into().ok()?), t.try_into().ok()?))) else { return false };
+            let Some((len, [trunc])) = bytes.split_at_checked(8).and_then(|(l, t)| Some((u64::from_le_bytes(l.try_into().ok()?), <[u8; 1]>::try_from(t).ok()?))) else { return false };
             self.len = len as usize;
             self.trunc = trunc != 0;
             true

@@ -58,7 +58,7 @@ fn a_long_35b_prompt_fits_beside_the_weights_and_stays_fast() {
         let next = g.forward(&[ids[0]], ids.len(), &mut cache, &card);
         let _ = logits;
         let secs = t.elapsed().as_secs_f64();
-        let v = next.into_data().convert::<f32>().try_into_vec().expect("logits read back");
+        let v: Vec<f32> = next.into_data().convert::<f32>().try_into_vec().expect("logits read back");
         assert!(v.iter().all(|x| x.is_finite()), "the answer is finite");
         secs
     };

@@ -1229,7 +1229,8 @@ pub(crate) fn parse_logit_bias(
     if map.len() > 1024 {
         return Err(format!("logit_bias has {} entries; at most 1024", map.len()));
     }
-    map.iter()
+    let mut out: Vec<(u32, f32)> = map
+        .iter()
         .map(|(k, &v)| {
             let id: u32 = k.parse().map_err(|_| format!("logit_bias key {k:?} is not a token id"))?;
             if !(-100.0..=100.0).contains(&v) {
@@ -1237,7 +1238,9 @@ pub(crate) fn parse_logit_bias(
             }
             Ok((id, v))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    out.sort_by_key(|&(id, _)| id);
+    Ok(out)
 }
 
 #[derive(Deserialize)]

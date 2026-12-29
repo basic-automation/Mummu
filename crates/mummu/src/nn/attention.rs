@@ -19,6 +19,7 @@ use super::rope::apply_rope;
 pub struct KvEntry {
     pub k: Tensor<4>,
     pub v: Tensor<4>,
+    pub codes: Option<(Tensor<4, burn::tensor::Int>, Tensor<4, burn::tensor::Int>)>,
     pub scales: Option<(Vec<f32>, Vec<f32>)>,
 }
 
@@ -26,7 +27,19 @@ impl KvEntry {
     /// Keys and values as stored plainly (f32 or f16, no scales).
     #[must_use]
     pub fn plain(k: Tensor<4>, v: Tensor<4>) -> Self {
-        Self { k, v, scales: None }
+        Self { k, v, codes: None, scales: None }
+    }
+
+    /// Number of cached rows stored in this entry.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.codes.as_ref().map_or_else(|| self.k.dims()[2], |(k, _)| k.dims()[2])
+    }
+
+    /// Stored element dtype (`DType::U8` for e4m3 codes, else `k.dtype()`).
+    #[must_use]
+    pub fn stored_dtype(&self) -> DType {
+        self.codes.as_ref().map_or_else(|| self.k.dtype(), |(k, _)| k.dtype())
     }
 
     /// The keys and values in f32: themselves where they are stored
@@ -34,9 +47,9 @@ impl KvEntry {
     /// that does not read codes where they lie.
     #[must_use]
     pub fn dequantized(&self) -> (Tensor<4>, Tensor<4>) {
-        match &self.scales {
-            Some((ks, vs)) => (super::attn_host::dequantized(self.k.clone(), ks), super::attn_host::dequantized(self.v.clone(), vs)),
-            None => (self.k.clone(), self.v.clone()),
+        match (&self.codes, &self.scales) {
+            (Some((kc, vc)), Some((ks, vs))) => (super::attn_host::dequantized(kc.clone(), ks), super::attn_host::dequantized(vc.clone(), vs)),
+            _ => (self.k.clone(), self.v.clone()),
         }
     }
 }
@@ -546,20 +559,28 @@ impl GqaAttention {
     fn attend_all(&self, query: Tensor<4>, entry: KvEntry, shape: HeadShape, pos: &PositionTables<'_>) -> Tensor<4> {
         let ambient = query.dtype();
         // Keys no row's window reaches are not scored.
-        let (t, have) = (query.dims()[2], entry.k.dims()[2]);
+        let (t, have) = (query.dims()[2], entry.rows());
         let reach = in_reach(t, have - t, pos.window);
         let near = |x: Tensor<4>| if reach.0 + t < have { x.narrow(2, have - t - reach.0, reach.0 + t) } else { x };
-        let entry = KvEntry { k: near(entry.k), v: near(entry.v), scales: entry.scales };
+        let near_i = |x: Tensor<4, burn::tensor::Int>| if reach.0 + t < have { x.narrow(2, have - t - reach.0, reach.0 + t) } else { x };
+        let entry = KvEntry {
+            k: if entry.codes.is_some() { entry.k } else { near(entry.k) },
+            v: if entry.codes.is_some() { entry.v } else { near(entry.v) },
+            codes: entry.codes.map(|(kc, vc)| (near_i(kc), near_i(vc))),
+            scales: entry.scales,
+        };
         // An e4m3 cache is read where it lies by the host kernel, its
         // per-head scales folded into the queries and the result (a scalar
         // a head: q·(s·k) is (s·q)·k, and the values' scale comes out of
         // the weighted sum). No race: the materialised leg would read the
         // codes as numbers. Where the host kernel cannot take the call,
         // the codes are dequantized and every other path runs as it was.
-        if let Some((ks, vs)) = &entry.scales
-            && let Some(sight) = host_applies(&query, &entry.k, pos.mask, pos.causal_mask)
+        if let (Some((kc, vc)), Some((ks, vs))) = (&entry.codes, &entry.scales)
+            && crate::backend::is_flex(&query.device())
+            && crate::backend::is_flex(&kc.device())
+            && pos.mask.is_none()
         {
-            let sight = Sight { causal: sight, window: reach.1.filter(|_| sight), cap: self.score_cap };
+            let sight = Sight { causal: pos.causal_mask, window: reach.1.filter(|_| pos.causal_mask), cap: self.score_cap };
             let group = shape.num_heads / shape.num_kv_heads;
             let device = query.device();
             let fold = |scales: &[f32], dims: [usize; 4], dim: usize| {
@@ -571,7 +592,7 @@ impl GqaAttention {
             let [b, _, _, _] = query.dims();
             let query = query.mul(fold(ks, [b, shape.num_kv_heads, 1, 1], 1).reshape([b, shape.num_heads, 1, 1]));
             let _s = crate::prof::scope("fa.host");
-            let ctx = super::attn_host::attention(query, entry.k, entry.v, 1.0 / f32_from_usize(shape.head_dim).sqrt(), sight).swap_dims(1, 2);
+            let ctx = super::attn_host::attention_codes(query, kc.clone(), vc.clone(), 1.0 / f32_from_usize(shape.head_dim).sqrt(), sight).swap_dims(1, 2);
             return ctx.mul(fold(vs, [b, 1, shape.num_kv_heads, 1], 2).reshape([b, 1, shape.num_heads, 1])).cast(ambient);
         }
         let (k_all, v_all) = entry.dequantized();
@@ -967,14 +988,20 @@ impl GqaAttention {
             nkv >= 1 && nh.is_multiple_of(nkv),
             "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
         );
-        let query = super::linear(&self.q_proj, x.clone())
-            .reshape([b, t, nh, hd])
-            .swap_dims(1, 2);
+        let q = super::linear(&self.q_proj, x.clone()).reshape([b, t, nh, hd]);
+        let query = match &self.q_norm {
+            Some(norm) => qk_norm_forward(norm, q),
+            None => q,
+        }
+        .swap_dims(1, 2);
         let ambient = query.dtype();
         let (k_all, v_all) = match memory {
             Some((k, v)) => (k.clone(), v.clone()),
             None => {
-                let (k_new, v_new) = self.project_kv(x, nkv, hd);
+                let (mut k_new, v_new) = self.project_kv(x, nkv, hd);
+                if let Some(norm) = &self.k_norm {
+                    k_new = qk_norm_forward(norm, k_new.swap_dims(1, 2)).swap_dims(1, 2);
+                }
                 // This path casts the whole cache on every step.
                 kv_append_as(kv, k_new, v_new, usize::MAX, usize::MAX).dequantized()
             }
@@ -1422,14 +1449,17 @@ pub fn kv_append(kv: &mut LayerKv, k_new: Tensor<4>, v_new: Tensor<4>) -> KvEntr
 /// (`usize::MAX`: never). One that is f16 or e4m3 stays it, whatever its
 /// length; e4m3 past its length wins over f16, in one rounding.
 pub fn kv_append_as(kv: &mut LayerKv, k_new: Tensor<4>, v_new: Tensor<4>, half_from: usize, e4m3_from: usize) -> KvEntry {
-    let rows = kv.as_ref().map_or(0, |e| e.k.dims()[2]) + k_new.dims()[2];
+    let rows = kv.as_ref().map_or(0, KvEntry::rows) + k_new.dims()[2];
     let flex = crate::backend::is_flex(&k_new.device());
     // Already e4m3: the new rows are encoded at the heads' scales (past
     // them they saturate) and appended as codes.
     if let Some(mut entry) = kv.take_if(|e| e.scales.is_some()) {
         let (ks, vs) = entry.scales.clone().expect("checked");
-        entry.k = super::attn_host::append_quantized(entry.k, k_new, &ks);
-        entry.v = super::attn_host::append_quantized(entry.v, v_new, &vs);
+        let (kc, vc) = entry.codes.take().expect("e4m3 codes");
+        entry.codes = Some((
+            super::attn_host::append_quantized(kc, k_new, &ks),
+            super::attn_host::append_quantized(vc, v_new, &vs),
+        ));
         *kv = Some(entry.clone());
         return entry;
     }
@@ -1476,9 +1506,16 @@ pub fn kv_append_as(kv: &mut LayerKv, k_new: Tensor<4>, v_new: Tensor<4>, half_f
                 .collect::<Vec<f32>>()
         };
         let (ks, vs) = (scales(&k_all), scales(&v_all));
+        let dev = k_all.device();
+        let [b, n, _, hd] = k_all.dims();
+        let empty = Tensor::<4>::zeros([b, n, 0, hd], &dev);
         KvEntry {
-            k: super::attn_host::quantized(k_all, &ks, rows),
-            v: super::attn_host::quantized(v_all, &vs, rows),
+            k: empty.clone(),
+            v: empty,
+            codes: Some((
+                super::attn_host::quantized(k_all, &ks, rows),
+                super::attn_host::quantized(v_all, &vs, rows),
+            )),
             scales: Some((ks, vs)),
         }
     } else {
@@ -1572,8 +1609,8 @@ mod tests {
         let m = both_ways_mask(6, 4, &device);
         assert_eq!(m.dims(), [1, 1, 6, 6]);
         let v = m.into_data().try_to_vec::<f32>().unwrap();
-        for i in 0..6 {
-            for j in 0..6 {
+        for i in 0..6usize {
+            for j in 0..6usize {
                 let expect = if i.abs_diff(j) > 2 { -1e4 } else { 0.0 };
                 assert_eq!(v[i * 6 + j], expect, "row {i} col {j}");
                 assert_eq!(v[i * 6 + j], v[j * 6 + i], "symmetric at {i},{j}");
@@ -1760,7 +1797,7 @@ mod tests {
                 assert!(entry.scales.is_none());
                 continue;
             }
-            assert_eq!((entry.k.dtype(), entry.v.dtype()), (DType::U8, DType::U8), "codes from 3 rows on");
+            assert_eq!(entry.stored_dtype(), DType::U8, "codes from 3 rows on");
             let (ks, _) = entry.scales.clone().expect("scales a head");
             assert_eq!(ks.len(), 2);
             let (dk, dv) = entry.dequantized();

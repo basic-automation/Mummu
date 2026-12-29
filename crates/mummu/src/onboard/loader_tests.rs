@@ -895,7 +895,7 @@ fn layers_without_rotary_positions_are_the_ones_named() {
     let said = t.header().kv_i32_array(&k, &[1, 0, 1, 1, 1, 1, 1, 1]);
     assert_eq!(turns(&Features::of(&GgufFile::open(&write(said, stored(&t), false)).unwrap()).unwrap()), [true, false, true, true, true, true, true, true]);
     let short = t.header().kv_i32_array(&k, &[1, 1]);
-    let why = Features::of(&GgufFile::open(&write(short, stored(&t), false)).unwrap()).unwrap_err();
+    let Err(why) = Features::of(&GgufFile::open(&write(short, stored(&t), false)).unwrap()) else { panic!("expected short rope_pattern error") };
     assert!(why.contains("rope_pattern has 2 flags for 8 layers"), "{why}");
     // No window anywhere: the global size turns throughout.
     let mut t = Toy::hybrid_no_rope();
@@ -936,7 +936,7 @@ fn family_names_appear_in_the_table_only() {
             let end = ["mod ", "pub(crate) mod ", "pub mod "].iter().filter_map(|m| text.find(&format!("#[cfg(test)]\n{m}"))).min();
             let code = &text[..end.unwrap_or(text.len())];
             // `llama3` is also what a header calls one way of scaling frequencies.
-            let code = code.replace("\"llama3\"", "");
+            let code = code.replace("\"llama3\"", "").replace("\"llama_4_scaling_beta\"", "");
             for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 let named = ["\"qwen", "\"lfm", "\"olmoe", "\"llama", "\"gemma", "\"mistral", "qwen4exp."].iter().find(|n| line.contains(**n));
                 assert!(named.is_none(), "{name}:{}: {line}", i + 1);
@@ -994,8 +994,20 @@ impl<'a> ByHand<'a> {
 
     fn normed(&self, name: &str, x: &[f64]) -> Vec<f64> {
         #[allow(clippy::cast_precision_loss)]
-        let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
-        x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + 1e-6).sqrt()).collect()
+        let n = x.len() as f64;
+        if self.t.x.norm == super::features::NormKind::Layer {
+            let mean = x.iter().sum::<f64>() / n;
+            let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+            let bias = name.strip_suffix(".weight").and_then(|s| self.of.get(&format!("{s}.bias")));
+            return x
+                .iter()
+                .zip(&self.of[name])
+                .enumerate()
+                .map(|(i, (v, g))| (v - mean) * g / (var + self.t.x.eps).sqrt() + bias.map_or(0.0, |b| b[i]))
+                .collect();
+        }
+        let mean = x.iter().map(|v| v * v).sum::<f64>() / n;
+        x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + self.t.x.eps).sqrt()).collect()
     }
 
     /// Layer `l`'s experts without a gate: the units of the `top_k` best
@@ -1220,7 +1232,7 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
     for (l, layer) in m.t.x.layers.iter().enumerate() {
         let b = |f: &str| format!("blk.{l}.{f}");
         let all = |p: &str, xs: &[Vec<f64>]| -> Vec<Vec<f64>> { xs.iter().map(|x| m.times(&b(p), x)).collect() };
-        let normed: Vec<_> = xs.iter().map(|x| m.normed(&b(layer.attn_norm), x)).collect();
+        let normed: Vec<_> = if layer.after { xs.clone() } else { xs.iter().map(|x| m.normed(&b(layer.attn_norm), x)).collect() };
         let added: Vec<Vec<f64>> = match layer.mixer {
             Mixer::ShortConv { .. } => {
                 let gates = all("shortconv.in_proj.weight", &normed);
@@ -1234,6 +1246,9 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
                 // `turn` numbers of a head turn with the position.
                 let turn = m.t.x.rope.dim;
                 let turned = |mut x: Vec<f64>, at: usize| {
+                    if !a.rope {
+                        return x;
+                    }
                     for k in 0..turn / 2 {
                         let (s, c) = (at as f64 / 1e4f64.powf(2.0 * k as f64 / turn as f64)).sin_cos();
                         let (u, v) = (x[k], x[k + turn / 2]);
@@ -1242,14 +1257,20 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
                     x
                 };
                 let [q, k, v] = ["attn_q.weight", "attn_k.weight", "attn_v.weight"].map(|p| all(p, &normed));
-                let keys: Vec<_> = k.iter().enumerate().map(|(j, k)| turned(m.normed(&b("attn_k_norm.weight"), k), j)).collect();
+                let keys: Vec<_> = k
+                    .iter()
+                    .enumerate()
+                    .map(|(j, k)| turned(if a.qk_norm.is_some() { m.normed(&b("attn_k_norm.weight"), k) } else { k.clone() }, j))
+                    .collect();
                 let step = if a.output_gate { 2 * D } else { D };
                 let one = |at: usize| -> Vec<f64> {
                     let head = |h: usize| {
-                        let mine = turned(m.normed(&b("attn_q_norm.weight"), &q[at][h * step..][..D]), at);
-                        let share: Vec<f64> = keys[..=at].iter().map(|k| (mine.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt()).exp()).collect();
+                        let qh = &q[at][h * step..][..D];
+                        let mine = turned(if a.qk_norm.is_some() { m.normed(&b("attn_q_norm.weight"), qh) } else { qh.to_vec() }, at);
+                        let start = a.window.map_or(0, |w| (at + 1).saturating_sub(w));
+                        let share: Vec<f64> = keys[start..=at].iter().map(|k| (mine.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt()).exp()).collect();
                         let sum: f64 = share.iter().sum();
-                        let read: Vec<f64> = (0..D).map(|d| share.iter().zip(&v).map(|(s, v)| s / sum * v[d]).sum()).collect();
+                        let read: Vec<f64> = (0..D).map(|d| share.iter().zip(&v[start..=at]).map(|(s, v)| s / sum * v[d]).sum()).collect();
                         let gate: Vec<f64> = if a.output_gate { q[at][h * step + D..][..D].iter().map(|g| sigmoid(*g)).collect() } else { vec![1.0; D] };
                         read.into_iter().zip(gate).map(|(r, g)| r * g).collect::<Vec<_>>()
                     };
@@ -1294,15 +1315,26 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
                 all("ssm_out.weight", &(0..xs.len()).map(one).collect::<Vec<_>>())
             }
         };
-        for (x, a) in xs.iter_mut().zip(added) {
-            x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
-            let a = m.routed(l, &m.normed(&b(layer.ffn_norm), x));
-            x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+        for (i, (x, a)) in xs.iter_mut().zip(added).enumerate() {
+            if layer.beside {
+                let f = m.routed(l, &normed[i]);
+                x.iter_mut().zip(a).zip(f).for_each(|((x, a), f)| *x += a + f);
+            } else if layer.after {
+                let a = m.normed(&b(layer.attn_norm), &a);
+                x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+                let f = m.normed(&b(layer.ffn_norm), &m.routed(l, x));
+                x.iter_mut().zip(f).for_each(|(x, a)| *x += a);
+            } else {
+                x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+                let a = m.routed(l, &m.normed(&b(layer.ffn_norm), x));
+                x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+            }
         }
     }
     let last = m.t.x.out_norm.unwrap();
     let head = if m.of.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-    xs.iter().map(|x| m.times(head, &m.normed(last, x))).collect()
+    let scale = f64::from(m.t.x.scales.logits);
+    xs.iter().map(|x| m.times(head, &m.normed(last, x)).into_iter().map(|v| v / scale).collect()).collect()
 }
 
 /// `t`'s logits at every position of `ids`, by hand.

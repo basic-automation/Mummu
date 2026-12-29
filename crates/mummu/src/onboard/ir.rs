@@ -170,7 +170,7 @@ impl Router {
     pub(super) fn map(&self, m: &mut impl burn::module::ModuleMapper) -> Self {
         use burn::module::Module as _;
         let bias = self.gate.bias.clone().map(|p| m.map_float(p));
-        Self { linear: self.linear.clone().map(m), gate: Gate { bias, ..self.gate } }
+        Self { linear: self.linear.clone().map(m), gate: Gate { bias, ..self.gate.clone() }, scale: self.scale.clone(), eps: self.eps, per_expert: self.per_expert.clone() }
     }
 }
 

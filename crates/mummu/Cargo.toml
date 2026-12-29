@@ -216,3 +216,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-search-write"
 required-features = ["convert"]
+
+[[example]]
+name = "compete"
+required-features = ["convert"]

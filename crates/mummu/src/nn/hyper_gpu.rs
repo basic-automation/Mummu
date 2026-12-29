@@ -294,7 +294,7 @@ mod fusion_impl {
         }
     }
 
-    fn register<B: FusionBackend + HyperGpuOps>(name: &'static str, inputs: Vec<TensorIr>, shape: Shape, n: usize, eps: f32, client: burn_fusion::FusionClient<B::FusionRuntime>) -> FloatTensor<Fusion<B>> {
+    fn register<B: FusionBackend + HyperGpuOps>(name: &'static str, inputs: Vec<TensorIr>, shape: Shape, n: usize, eps: f32, client: burn_fusion::Client<B::FusionRuntime>) -> FloatTensor<Fusion<B>> {
         let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
         let desc = CustomOpIr::new(name, &inputs, &[o]);
         client.register(StreamId::current(), OperationIr::Custom(desc.clone()), Op::<B> { desc, name, n, eps, _b: core::marker::PhantomData }).output()

@@ -140,7 +140,7 @@ impl Plan {
     /// what the level leaves unread.
     #[must_use]
     pub fn resident(&self, level: f32) -> u64 {
-        let unread = (self.sizes.subject as f64 * f64::from(self.order.saved(level))) as u64;
+        let unread = (self.sizes.subject as f64 * (f64::from(self.order.saved(level)) + 1e-7)) as u64;
         self.sizes.fixed + self.sizes.expert - unread.min(self.sizes.expert)
     }
 

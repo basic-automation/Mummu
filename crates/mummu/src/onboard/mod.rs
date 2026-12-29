@@ -22,6 +22,7 @@ pub mod build;
 pub mod cold_experts;
 pub mod diag;
 pub mod features;
+#[cfg(feature = "convert")]
 pub mod finetune;
 pub mod fires;
 pub mod gptq;
@@ -218,7 +219,7 @@ mod graph_tests;
 mod loader_tests;
 #[cfg(test)]
 mod packed_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "convert"))]
 pub(crate) mod reference;
 #[cfg(any(test, feature = "toy-models"))]
 #[doc(hidden)]

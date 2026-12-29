@@ -137,7 +137,7 @@ impl Switching {
             return Err(format!("group {group} has {} neurons, the expert {neurons}", order.groups[group].width));
         }
         let narrowed = narrow(&weights, &order.kept(group, level.get()))?;
-        Ok(Self { original: weights, order, group, level, device, tier, current: Mutex::new(Some((level.get().to_bits(), narrowed))) })
+        Ok(Self { original: weights, order, group, level: level.clone(), device, tier, current: Mutex::new(Some((level.get().to_bits(), narrowed))) })
     }
 
     /// The level this expert will run at its next call.

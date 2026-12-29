@@ -1036,7 +1036,7 @@ fn l2_by_name(name: &str) -> Option<u64> {
         ("rx 6650", 32), ("rx 6600", 32), ("rx 6500", 16),
         ("arc a770", 16), ("arc a750", 16), ("arc a380", 8), ("arc b580", 18),
     ];
-    let lower = name.to_lowercase();
+    let lower = name.to_lowercase().replace("(tm)", "").replace("(r)", "");
     PARTS.iter().find(|(part, _)| lower.contains(part)).map(|&(_, mib)| mib * MIB)
 }
 
@@ -1555,8 +1555,12 @@ fn vram_by_adapter_name() -> Vec<(String, u64)> {
                         .filter(|(i, _)| !host_visible.contains(&(*i as u32)))
                         .map(|(_, h)| (h.size, h.flags))
                         .collect();
+                    let all_heaps: Vec<(u64, u32)> = mem.memory_heaps[..(mem.memory_heap_count as usize).min(16)]
+                        .iter()
+                        .map(|h| (h.size, h.flags))
+                        .collect();
                     if !name.is_empty() {
-                        if let Some(bytes) = heap_vram(&heaps) {
+                        if let Some(bytes) = heap_vram(&heaps).or_else(|| heap_vram(&all_heaps)) {
                             out.push((name, bytes));
                         }
                     }

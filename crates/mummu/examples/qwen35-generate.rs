@@ -23,7 +23,7 @@ use mummu_num::f32_from_usize;
 /// alone (5 GB embedding) plus quantized linears outgrows a 16 GB card, so
 /// the big tiers need the CPU explicitly.
 fn use_gpu(cpu: bool) -> bool {
-    !cpu && mummu::backend::use_gpu(cpu)
+    !cpu && mummu::backend::use_gpu()
 }
 
 #[tokio::main]

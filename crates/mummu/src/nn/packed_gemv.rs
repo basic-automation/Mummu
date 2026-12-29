@@ -329,7 +329,7 @@ pub trait Q4HeadOps: Backend {
 /// where this holds.
 #[must_use]
 pub fn bounded_head_fits(w: &Tensor<2>) -> bool {
-    if !packed_gemv_enabled() || !crate::backend::is_flex(&w.device()) {
+    if !crate::backend::is_flex(&w.device()) {
         return false;
     }
     let DType::QFloat(scheme) = w.dtype() else {

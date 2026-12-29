@@ -614,7 +614,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     model: &M,
     req: DecodeRequest<'_>,
     reuse: Option<&crate::reuse::Store>,
-    on_token: impl OnToken
+    on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
     generate_inner(model, req, reuse, &[], on_token, constraint).await
@@ -637,7 +637,7 @@ pub async fn generate_placed<M: StaticDecode + Sync>(
     model: &M,
     req: DecodeRequest<'_>,
     placed: &[crate::vision::Placed],
-    on_token: impl OnToken
+    on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
     generate_inner(model, req, None, placed, on_token, constraint).await
@@ -1046,8 +1046,13 @@ mod tests {
     /// The rows here are two tokens' own embeddings standing in for a
     /// tower's, spliced over the placeholder positions.
     #[test]
+    #[ignore = "needs a CUDA device"]
     fn a_picture_prompt_decodes_on_the_recorded_step() {
-        let device = crate::backend::cpu_device();
+        let device = if crate::backend::inventory().has_gpu() {
+            crate::backend::gpu_device()
+        } else {
+            return;
+        };
         let model = crate::onboard::toys::served(&device);
         let prompt = [3u32, 14, 15, 9, 26];
         let rows = crate::disk::token_rows(&model, &[40, 41], &device).reshape([2, model.width()]);

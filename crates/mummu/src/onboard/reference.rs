@@ -145,14 +145,28 @@ impl Reference<'_> {
                             m.clone()
                         }
                         kind => {
-                            let (k, v) = attn.project_kv(x.clone(), shape.num_kv_heads, shape.head_dim);
+                            let (mut k, v) = attn.project_kv(x.clone(), shape.num_kv_heads, shape.head_dim);
+                            if let Some(norm) = &attn.k_norm {
+                                let d = shape.head_dim;
+                                let nkv = shape.num_kv_heads;
+                                let kt = k.swap_dims(1, 2);
+                                k = if norm.gamma.dims()[0] == d {
+                                    norm.forward(kt.reshape([1, t * nkv, d])).reshape([1, t, nkv, d])
+                                } else {
+                                    norm.forward(kt.reshape([1, t, nkv * d])).reshape([1, t, nkv, d])
+                                }
+                                .swap_dims(1, 2);
+                            }
                             if *kind == AttnKind::Causal {
                                 let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!() };
                                 let all = match kv.take() {
-                                    Some((a, b)) => (Tensor::cat(vec![a, k], 2), Tensor::cat(vec![b, v], 2)),
+                                    Some(e) => {
+                                        let (a, b) = e.dequantized();
+                                        (Tensor::cat(vec![a, k], 2), Tensor::cat(vec![b, v], 2))
+                                    }
                                     None => (k, v),
                                 };
-                                *kv = Some(all.clone());
+                                *kv = Some(crate::nn::KvEntry::plain(all.0.clone(), all.1.clone()));
                                 all
                             } else {
                                 (k, v)
@@ -160,7 +174,15 @@ impl Reference<'_> {
                         }
                     };
                     let d = shape.head_dim;
-                    let q = crate::nn::linear(&attn.q_proj, x).reshape([1, t, shape.num_heads, d]);
+                    let mut q = crate::nn::linear(&attn.q_proj, x).reshape([1, t, shape.num_heads, d]);
+                    if let Some(norm) = &attn.q_norm {
+                        let nh = shape.num_heads;
+                        q = if norm.gamma.dims()[0] == d {
+                            norm.forward(q.reshape([1, t * nh, d])).reshape([1, t, nh, d])
+                        } else {
+                            norm.forward(q.reshape([1, t, nh * d])).reshape([1, t, nh, d])
+                        };
+                    }
                     let each = shape.num_heads / shape.num_kv_heads;
                     #[allow(clippy::cast_precision_loss)]
                     let heads = (0..shape.num_heads).map(|h| {
@@ -196,7 +218,7 @@ impl Reference<'_> {
                     let (cos, sin) = rope.tables(t, past, device);
                     let mask = window.map(|w| both_ways_mask(t, w, device));
                     let had = had.as_ref().map(|h| h.on(device));
-                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, had.as_ref())
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, had.as_ref())
                 }
                 Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
