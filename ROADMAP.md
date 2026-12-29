@@ -8302,7 +8302,14 @@
   everywhere: speech by words understood, text by answers, search by ranking, with closeness to a
   reference only as a diagnostic. The speech tests do it and a question check exists for text since
   28 Dec; the regular speed session still reports perplexity. Done means the nightly table shows
-  questions for text and ranking for search.
+  questions for text and ranking for search. (2026-12-29: the session is wired for it —
+  `bench/compete.sh` round 1 asks each text model the question sets (`QUESTIONS`, default the rank
+  scratch file) through the tuned graph and the table's quality row is `questions_pct` right
+  answers; search models after `--rank` are judged by ranking (`convert-rank-judge` now prints
+  `RANK_JSON`) into `rank_top1_pct`/`rank_mrr` rows of the same table; perplexity stays, labelled
+  a diagnostic. Merge covered by `bench/compete_merge_test.py`. Still owed: one real session on
+  the dev machine so the table actually shows the rows — llama.cpp has no questions/ranking
+  column, its perplexity remains the diagnostic beside Mummu's answers.)
 - [ ] **One in-place write for every kind of request state, tested by one loop.** Found 22 Dec 2026
   when the user asked "Shouldn't they all use the same generalized code?": attention keys,
   short-convolution windows and delta-network states each had their own code to seed the recorded
