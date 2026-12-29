@@ -2487,7 +2487,7 @@ async fn generate_on(
         .generate(&prompt_ids, &placed, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
         .await?;
 
-    let Generated { ids: out, finish } = out;
+    let Generated { ids: out, finish, .. } = out;
     let text = decode_answer(&m.tokenizer, &out, &keep).map_err(|e| format!("decode: {e}"))?;
     let text = conclude(thinking, text, max_tokens, finish, on_delta)?;
     let elapsed_ms = crate::millis(start.elapsed());

@@ -571,6 +571,7 @@ impl OllamaOptions {
             frequency_penalty,
             presence_penalty,
             logit_bias: self.logit_bias.clone(),
+            ..Default::default()
         })
     }
 
