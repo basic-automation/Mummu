@@ -470,7 +470,7 @@ impl Graph {
                 .collect(),
         };
         let device = tokens.device();
-        let mut cx = Exec::Static { tokens, positions, steps: &steps, st, sparse: None };
+        let mut cx = Exec::Static { tokens, positions, steps: &steps, st, sparse: None, keys: None, rows: &[] };
         self.walk(&mut cx, &device, &Until::Logits).expect("a causal-LM graph ends in a Head")
     }
 

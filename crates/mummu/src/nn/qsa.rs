@@ -244,6 +244,30 @@ impl QsaIndexer {
         Some(mask)
     }
 
+    /// Keep one token's raw key `k [1, 1, dim]`, written on the device
+    /// while attention is dense, for a later row to be scored against. The
+    /// recorded step writes the key and the host keeps it through here, so
+    /// the write is part of the recording and no stop is spent on it.
+    ///
+    /// # Panics
+    /// The state already holds [`Self::keep`] tokens: past there a row
+    /// selects, and its key is [`Self::select`]'s to read at once.
+    pub fn push_pending(&self, state: &mut QsaState, k: Tensor<3>) {
+        assert!(state.len(self.dim) < self.keep(), "qsa: a recorded key past the dense range");
+        assert_eq!(k.dims(), [1, 1, self.dim], "qsa: one token's key");
+        state.shape = Some((self.dim, self.ratio));
+        state.pending.push(k);
+        self.settle_when_full(state);
+    }
+
+    /// Read the waiting keys whenever as many wait as are here already, so
+    /// a long answer reads a handful of times.
+    fn settle_when_full(&self, state: &mut QsaState) {
+        if state.waiting() * self.dim >= state.raw.len().max(self.ratio * self.dim) {
+            self.settle(state);
+        }
+    }
+
     /// The device form of [`Self::select_host`]: `x` is the attention
     /// node's input `[1, t, E]`; the mask (when not dense) is
     /// `[1, 1, t, past+t]` on `x`'s device.
@@ -263,9 +287,7 @@ impl QsaIndexer {
             assert_eq!(state.len(self.dim), past, "qsa: indexer cache");
             state.shape = Some((self.dim, self.ratio));
             state.pending.push(k);
-            if state.waiting() * self.dim >= state.raw.len().max(self.ratio * self.dim) {
-                self.settle(state);
-            }
+            self.settle_when_full(state);
             return None;
         }
         let k = read(k);
@@ -443,5 +465,32 @@ mod tests {
             run(&mut late, &mut now, past, 1);
         }
         assert!(waited > 5 && sparse > 20, "{waited} steps left keys waiting, {sparse} were sparse");
+    }
+
+    /// Keys kept one at a time through [`QsaIndexer::push_pending`], as a
+    /// recorded step leaves them, select what keys read at once do once the
+    /// rows turn sparse.
+    #[test]
+    fn recorded_keys_select_what_keys_read_at_once_do() {
+        let mut rng = Rng(0xBEEF_1234);
+        let ix = indexer(&mut rng, 2, 8, 4, 12);
+        let device = crate::backend::cpu_device();
+        let n = 40;
+        let x = Tensor::<3>::from_data(TensorData::new(rng.vec(n * 8), [1, n, 8]), &device);
+        let (mut recorded, mut now) = (QsaState::default(), QsaState::default());
+        for past in 0..n {
+            let row = x.clone().narrow(1, past, 1);
+            if past < ix.keep() {
+                ix.push_pending(&mut recorded, crate::nn::linear(&ix.k_proj, row.clone()));
+            } else {
+                let got = ix.select(&row, past, &mut recorded).map(|m| m.into_data().convert::<f32>().try_into_vec::<f32>().unwrap());
+                let want = ix.select(&row, past, &mut now).map(|m| m.into_data().convert::<f32>().try_into_vec::<f32>().unwrap());
+                assert!(want.is_some(), "row {past} is sparse");
+                assert_eq!(got, want, "row {past}");
+                continue;
+            }
+            assert_eq!(recorded.len(8), past + 1);
+            assert!(ix.select(&row, past, &mut now).is_none(), "row {past} is dense");
+        }
     }
 }

@@ -11893,9 +11893,17 @@
   - [ ] **First, drop needless read-backs.** Position and token id are read back from the card
     (`host_ints` in `onboard/run.rs`) although the host wrote them just before. Safe and small, but
     alone it removes no cut.
-  - [ ] **Then record the key write and split the embedding node.** Look the table row up on the
+  - [x] **Then record the key write and split the embedding node.** Look the table row up on the
     host at the start of the token and record the rest. Together worth about 1 to 3 ms (a guess; the
-    first claim was 4 to 10).
+    first claim was 4 to 10). Done 2026-12-29 in the recorded-in-parts step Qwen4 runs: while
+    attention is dense an indexer node is its key write alone and records with its neighbours, the
+    host keeping the written key after the replay; once its cached keys reach the selecting rows
+    the step runs op by op once and the recordings are remade with the indexer and the attention
+    behind it left out, as before. A per-layer embedding node whose table is at home is split: the
+    row is looked up where the table lives at the start of the token into a fixed buffer, and the
+    rest of the node records. Tests written, not run; the 1 to 3 ms is still a guess until timed
+    on the card at release testing, and past the dense range the stops remain until the mask item
+    below.
   - [ ] **Apart from that, the mask on the card for long contexts.** Up to 2,051 positions the
     indexer selects nothing and attention is dense. Beyond that, one sparse mask clears the
     recordings and indexers and attention run one operation at a time. This needs its own test: the
