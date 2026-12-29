@@ -81,7 +81,7 @@ fn every_combination_of_features_is_found_and_built() {
         near(t.name, &want, &logits(&load(&path)));
         // A name nobody has heard of, made of the same blocks.
         let plain = super::arch::facts(t.arch);
-        if (plain.delta_gate, plain.renormalize, plain.windows.is_none()) == (super::arch::Facts::default().delta_gate, true, true) {
+        if (plain.delta_gate, plain.renormalize, plain.windows.is_none(), plain.no_rope) == (super::arch::Facts::default().delta_gate, true, true, super::arch::NoRope::Never) {
             let renamed = Toy { arch: "somebody", ..t.clone() };
             near(t.name, &want, &logits(&load(&renamed.file(false))));
         }
@@ -876,6 +876,33 @@ fn a_layers_kind_follows_from_its_tensors() {
     assert!(plain.bias && plain.qk_norm.is_none() && !plain.output_gate);
     let Mixer::Attention(whole) = of(Toy::routed()).layers[0].mixer else { panic!("attention") };
     assert_eq!(whole.qk_norm, Some(QkNorm::Projection));
+}
+
+/// Which layers turn: the family's rule where the header is silent, the
+/// header's own pattern where it speaks, and a hybrid's global layers
+/// only where a window makes them a kind of their own.
+#[test]
+fn layers_without_rotary_positions_are_the_ones_named() {
+    let turns = |x: &Features| x.layers.iter().map(|l| matches!(l.mixer, Mixer::Attention(a) if a.rope)).collect::<Vec<_>>();
+    let of = |t: &Toy| Features::of(&GgufFile::open(&t.file(false)).unwrap()).unwrap();
+    assert_eq!(turns(&of(&Toy::no_rope())), [true, true, true, false, true, true, true, false]);
+    assert_eq!(turns(&of(&Toy::hybrid_no_rope())), [true, true, true, false]);
+    // The header's pattern over the family's rule, and a short one refused.
+    let t = Toy::no_rope();
+    let k = format!("{}.attention.rope_pattern", t.arch);
+    let said = t.header().kv_i32_array(&k, &[1, 0, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(turns(&Features::of(&GgufFile::open(&write(said, stored(&t), false)).unwrap()).unwrap()), [true, false, true, true, true, true, true, true]);
+    let short = t.header().kv_i32_array(&k, &[1, 1]);
+    let why = Features::of(&GgufFile::open(&write(short, stored(&t), false)).unwrap()).unwrap_err();
+    assert!(why.contains("rope_pattern has 2 flags for 8 layers"), "{why}");
+    // No window anywhere: the global size turns throughout.
+    let mut t = Toy::hybrid_no_rope();
+    for l in &mut t.x.layers {
+        if let Mixer::Attention(a) = &mut l.mixer {
+            (a.window, a.rope) = (None, true);
+        }
+    }
+    assert_eq!(turns(&of(&t)), [true; 4]);
 }
 
 /// Architectures are known by name in [`super::arch`] alone: no other code of

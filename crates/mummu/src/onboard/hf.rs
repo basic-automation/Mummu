@@ -37,11 +37,12 @@ const WHOLE: [(&str, &str); 14] = [
 
 /// Layer tensors, checkpoint name → GGUF name. The same part has had several
 /// names; each line is one.
-const FIELDS: [(&str, &str); 49] = [
+const FIELDS: [(&str, &str); 50] = [
     ("input_layernorm", "attn_norm"),
     ("operator_norm", "attn_norm"),
     ("self_attn_layer_norm", "attn_norm"),
     ("post_attention_layernorm", "ffn_norm"),
+    ("post_feedforward_layernorm", "ffn_post_norm"),
     ("ffn_norm", "ffn_norm"),
     ("final_layer_norm", "ffn_norm"),
     ("self_attn.q_proj", "attn_q"),
@@ -126,7 +127,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// The GGUF name of a checkpoint's tensor; `None` when it has none here.
-pub(crate) fn gguf_name(name: &str) -> Option<String> {
+pub(crate) fn gguf_name(name: &str, arch: &str) -> Option<String> {
     let name = bare(name);
     // BERT's only stack is its encoder; an encoder-decoder's names say which.
     let one = |n: &&str| ["layer.", "albert_layer_groups.", "embedding_hidden_mapping_in."].iter().any(|p| n.starts_with(p));
@@ -156,6 +157,11 @@ pub(crate) fn gguf_name(name: &str) -> Option<String> {
     }
     if let Some(proj) = part.strip_prefix("mlp.shared_expert.") {
         return Some(format!("{half}blk.{layer}.ffn_{}_shexp.{kind}", proj.strip_suffix("_proj")?));
+    }
+    // Its norms stand on the parts' outputs: what other families call
+    // the norm before the feed-forward part is its attention's.
+    if super::arch::facts(arch).output_norms && part == "post_attention_layernorm" {
+        return Some(format!("{half}blk.{layer}.attn_post_norm.{kind}"));
     }
     FIELDS.iter().find(|(n, _)| *n == part).map(|(_, g)| format!("{half}blk.{layer}.{g}.{kind}"))
 }
@@ -436,7 +442,8 @@ fn beside(name: &str) -> bool {
 
 /// One tensor of the table.
 fn entry(f: &mut GgufFile, name: &str, shape: &[u64], dtype: GgmlType, offset: u64) -> Result<(), String> {
-    let gguf = gguf_name(name).ok_or_else(|| format!("no block takes the tensor '{name}' {shape:?}"))?;
+    let arch = f.metadata.iter().find(|(k, _)| k == "general.architecture").and_then(|(_, v)| v.as_str()).unwrap_or("");
+    let gguf = gguf_name(name, arch).ok_or_else(|| format!("no block takes the tensor '{name}' {shape:?}"))?;
     if f.tensors.iter().any(|t| t.name == gguf) {
         return Err(format!("'{name}' is there twice"));
     }

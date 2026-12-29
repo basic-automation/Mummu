@@ -75,6 +75,9 @@ pub struct Facts {
     pub windows: Option<Windows>,
     /// Which layers run without rotary positions.
     pub no_rope: NoRope,
+    /// A checkpoint's `post_attention_layernorm` stands on the
+    /// attention's output, not before the feed-forward part.
+    pub output_norms: bool,
     /// Its header's `logit_scale` multiplies the logits; elsewhere the
     /// same key divides them.
     pub logits_scaled: bool,
@@ -115,7 +118,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, no_rope: NoRope::Never, logits_scaled: false, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, no_rope: NoRope::Never, output_norms: false, logits_scaled: false, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
     }
 }
 
@@ -180,7 +183,13 @@ pub fn facts(arch: &str) -> Facts {
             ..d
         },
         "gemma3n" => Facts { unsupported: Some("several residuals side by side, low-rank paths past its layers and gates that keep the largest activations only"), space_before: false, ..d },
-        "smollm3" | "exaone4" => Facts { unsupported: Some("layers without rotary positions"), ..d },
+        // Every fourth layer runs without rotary positions; the header
+        // does not say so.
+        "smollm3" => Facts { no_rope: NoRope::Every(4), ..d },
+        // Three windowed layers that turn, then one over the whole text
+        // that does not; the size without a window turns throughout. Its
+        // norms stand on the parts' outputs (the tensors show it).
+        "exaone4" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, output_norms: true, ..d },
         // Three windowed layers that turn, then one over the whole text
         // that does not; attention beside the feed-forward part over one
         // shared norm (the tensors show it), and `logit_scale` multiplies.

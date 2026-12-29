@@ -249,7 +249,7 @@ impl Adapter {
         // (gguf name, shape as stored, merged values)
         let mut merged: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
         for d in &self.deltas {
-            let name = super::hf::gguf_name(&d.base_name()).ok_or_else(|| format!("adapter {}: no block takes the adapted tensor '{}'", self.dir.display(), d.base_name()))?;
+            let name = super::hf::gguf_name(&d.base_name(), f.architecture().unwrap_or("")).ok_or_else(|| format!("adapter {}: no block takes the adapted tensor '{}'", self.dir.display(), d.base_name()))?;
             let info = f.tensor(&name).ok_or_else(|| format!("adapter {}: '{}' adapts {name}, which the base checkpoint does not have", self.dir.display(), d.module))?;
             let shape: Vec<u64> = info.dims.iter().rev().copied().collect();
             let want: Vec<u64> = if d.fan_in_fan_out || d.embedding { vec![d.input as u64, d.output as u64] } else { vec![d.output as u64, d.input as u64] };
@@ -263,7 +263,7 @@ impl Adapter {
             merged.push((name, shape, w));
         }
         for (tensor, shape, values) in &self.saved {
-            let name = super::hf::gguf_name(tensor).ok_or_else(|| format!("adapter {}: no block takes the saved tensor '{tensor}'", self.dir.display()))?;
+            let name = super::hf::gguf_name(tensor, f.architecture().unwrap_or("")).ok_or_else(|| format!("adapter {}: no block takes the saved tensor '{tensor}'", self.dir.display()))?;
             let info = f.tensor(&name).ok_or_else(|| format!("adapter {}: saved '{tensor}' is {name}, which the base checkpoint does not have", self.dir.display()))?;
             let base_shape: Vec<u64> = info.dims.iter().rev().copied().collect();
             if &base_shape != shape {

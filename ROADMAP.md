@@ -8087,7 +8087,15 @@
 - [ ] **Families still refused, and what each needs.** The loader builds a model from what its file
   shows, and refuses by name what it cannot compute correctly. Each of these also has to be a
   mixture, or converted, to be of use:
-  - [ ] SmolLM3 and EXAONE 4: layers without rotary positions.
+  - [x] SmolLM3 and EXAONE 4: layers without rotary positions. (2026-12-29: a layer's attention
+    now says whether it turns at all. SmolLM3's every fourth layer and EXAONE 4's global layers
+    run unturned — the family's rule in `arch.rs`, since their headers do not say it; a header
+    that does (`attention.rope_pattern`, `attention.no_rope_layer_step`, and the checkpoint
+    config's `no_rope_layers`/`no_rope_layer_interval`, where 1 turns) is read outright and
+    wins. EXAONE 4's hybrid size also windows three layers in four, and its norms on the parts'
+    outputs alone (`attn_post_norm`/`ffn_post_norm`) are built as they stand; the size without
+    a window turns throughout. Toys for both shapes join `Toy::all`. No real file of either
+    family has been compared yet — that stays with release testing.)
   - [x] Cohere 2: the same, and attention beside the feed-forward part instead of before it.
     (2026-12-29: one shared norm read by both parts, both joining the residual, read off the
     tensors; windowed layers turn, the whole-text fourth does not; `logit_scale` multiplies.
