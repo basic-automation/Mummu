@@ -114,7 +114,7 @@ fn kokoro(path: &Path, ids: &str, voice: &str, t0: Instant, tune: bool) -> Resul
     let text = std::fs::read_to_string(ids).map_err(|e| e.to_string())?;
     let ids: Vec<u32> = text.lines().next().unwrap_or_default().split_whitespace().filter_map(|t| t.parse().ok()).collect();
     // As an app starts: it tunes in the background whatever is not settled.
-    let background = tune.then(|| mummu::init(None, vec![mummu::InitModel::Kokoro(path.into())]));
+    let background = tune.then(|| mummu::init(None, vec![mummu::InitModel::at(path)]));
     let t = Instant::now();
     let mut m = Kokoro::load(path, &mummu::backend::cpu_device()).map_err(|e| e.to_string())?;
     let say = |m: &Kokoro, what: &str| -> Result<(), String> {

@@ -9,7 +9,7 @@
 //! # App startup
 //!
 //! Call [`init`] once at startup with the cache directory and the models
-//! the app will use (e.g. `mummu::init(Some(dir), vec![InitModel::Kokoro(pth)])`).
+//! the app will use (e.g. `mummu::init(Some(dir), vec![InitModel::at(pth)])`).
 //! It returns at once; any per-machine tune not yet cached (thread count,
 //! int8 calibration, [`auto`] knobs) runs on a background thread at idle
 //! priority on the slowest cores. Later runs find the cache and do nothing.

@@ -1,6 +1,6 @@
 //! **Automatic per-model optimisation.** A model describes itself through
 //! [`AutoModel`] (a sample input, its quantisable layers, where its pool
-//! goes); [`tune`] then picks and caches, per (weights, machine):
+//! goes); [`tune_one`] then picks and caches, per (weights, machine):
 //!
 //! - the worker count and CPU pinning (fastest CPUs first, timed on the
 //!   sample),
@@ -1881,6 +1881,85 @@ fn part_shared_picks(id: &str) {
     }
 }
 
+/// What [`tune_one`] is given: a model judged on its sample, or a language
+/// model's graph judged on a prompt. The two shared one thread race and one
+/// knob search since #175; this is the one way in, and calibration is the
+/// step only the sample form may take (a graph's int8 sites are its knobs'
+/// own business).
+pub struct ToTune<'a>(ToTuneKind<'a>);
+
+enum ToTuneKind<'a> {
+    Sample(Box<dyn FnOnce() -> Result<Tuned, String> + 'a>),
+    Graph { graph: &'a mut crate::onboard::Graph, id: &'a str, prompt: Vec<u32>, device: &'a burn::tensor::Device },
+}
+
+impl<'a> ToTune<'a> {
+    /// A model tuned on its representative sample: the thread race and the
+    /// knob search, with int8 calibration first when `calibrate` (speech
+    /// wants it; without it no calibration is run or applied from the
+    /// cache, and only threads and knobs are picked). On a non-CPU device pass
+    /// `cpu = false`: nothing host-side is changed.
+    #[must_use]
+    pub fn sample<M: AutoModel>(model: &'a mut M, cpu: bool, calibrate: bool) -> Self {
+        Self(ToTuneKind::Sample(Box::new(move || tune_sample(model, cpu, calibrate))))
+    }
+
+    /// A language model's graph tuned on `prompt` (placement, threads,
+    /// knobs, then the batch and captured-step races).
+    #[must_use]
+    pub fn graph(graph: &'a mut crate::onboard::Graph, id: &'a str, prompt: Vec<u32>, device: &'a burn::tensor::Device) -> Self {
+        Self(ToTuneKind::Graph { graph, id, prompt, device })
+    }
+}
+
+/// How [`tune_one`] left what it was given, in the form it was given.
+#[derive(Debug)]
+pub enum TuneOutcome {
+    /// A sample tune's answer ([`Tuned::Deferred`] included).
+    Sample(Tuned),
+    /// A graph tune's knob picks.
+    Graph(Vec<usize>),
+}
+
+impl TuneOutcome {
+    /// The sample answer; a graph tune never answers as one.
+    ///
+    /// # Panics
+    /// On a graph tune's outcome, which [`ToTune::sample`] cannot produce.
+    #[must_use]
+    pub fn into_sample(self) -> Tuned {
+        match self {
+            Self::Sample(t) => t,
+            Self::Graph(_) => unreachable!("a sample tune answers as a sample"),
+        }
+    }
+
+    /// The graph picks; a sample tune never answers with any.
+    ///
+    /// # Panics
+    /// On a sample tune's outcome, which [`ToTune::graph`] cannot produce.
+    #[must_use]
+    pub fn into_graph(self) -> Vec<usize> {
+        match self {
+            Self::Graph(picks) => picks,
+            Self::Sample(_) => unreachable!("a graph tune answers with its picks"),
+        }
+    }
+}
+
+/// Tune one model, whichever form it comes in ([`ToTune`]): the one entry
+/// point, where [`tune`] and [`tune_graph`] are its thin wrappers for the
+/// callers that already hold one form.
+///
+/// # Errors
+/// The sample or prompt fails.
+pub fn tune_one(what: ToTune<'_>) -> Result<TuneOutcome, String> {
+    match what.0 {
+        ToTuneKind::Sample(tune) => tune().map(TuneOutcome::Sample),
+        ToTuneKind::Graph { graph, id, prompt, device } => tune_graph_full(graph, id, prompt, device).map(TuneOutcome::Graph),
+    }
+}
+
 /// Tune a language model's graph: every knob it is offered ([`graph_knobs`])
 /// through the standard text judge, then speculation's lossy acceptance
 /// ([`crate::spec::tune_acceptance`]) and lazy verify head
@@ -1890,6 +1969,16 @@ fn part_shared_picks(id: &str) {
 /// # Errors
 /// The sample fails.
 pub fn tune_graph(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    tune_one(ToTune::graph(graph, id, prompt, device)).map(TuneOutcome::into_graph)
+}
+
+/// [`tune_graph`] itself, for [`tune_one`].
+fn tune_graph_full(
     graph: &mut crate::onboard::Graph,
     id: &str,
     prompt: Vec<u32>,
@@ -3532,6 +3621,11 @@ pub(crate) fn tune_cached(weights_id: &str) -> bool {
 /// # Errors
 /// Sampling, quantising or building the pool fails.
 pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
+    tune_one(ToTune::sample(m, cpu, true)).map(TuneOutcome::into_sample)
+}
+
+/// [`tune`] itself, for [`tune_one`]: calibration is the optional step.
+fn tune_sample<M: AutoModel>(m: &mut M, cpu: bool, calibrate: bool) -> Result<Tuned, String> {
     // `MUMMU_AUTO=off`: diagnostic baseline (no tuning, fp32 everywhere).
     if !cpu || std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return Ok(Tuned::Done);
@@ -3541,7 +3635,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     if bg.is_none() && background_pending(&m.weights_id()) && !tune_cached(&m.weights_id()) {
         // Safe defaults: int8 only from a cached calibration, every knob
         // exact, the caller's pool.
-        if crate::persist::read(&ckey).is_some() {
+        if calibrate && crate::persist::read(&ckey).is_some() {
             calibrate(m, &ckey)?;
         }
         let n = m.knobs().len();
@@ -3553,7 +3647,13 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     }
     let _pool = TunePool(TUNE_POOL.replace(bg.clone()));
     let redo = redo_borrowed(&m.weights_id());
-    let (on, reference) = redoing(redo, || calibrate_with_reference(m, &ckey))?;
+    let (on, reference) = if calibrate {
+        redoing(redo, || calibrate_with_reference(m, &ckey))?
+    } else {
+        // No calibration step: every site stays full precision, and the
+        // knob search judges against the sample as it stands.
+        (vec![false; m.quant_sites().len()], None)
+    };
     // The rest of the tune runs on these: not beside the floats.
     m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
     untimed_threads(&tkey, bg.is_some(), borrowed(&m.weights_id()));
@@ -3950,6 +4050,58 @@ mod knob_tests {
         assert_eq!(half_from(&g([0.0, 0.01, 0.05, 0.1]), 0.02), 1024);
         // Nothing could be timed.
         assert_eq!(half_from(&[], 0.0), usize::MAX);
+    }
+
+    /// The one entry's calibration step is optional: without it no site is
+    /// begun or quantised and the sample never runs for calibration; with
+    /// it, both happen. (On the background pool, so no thread race: the
+    /// model offers no knobs either, and what is left is calibration.)
+    #[test]
+    fn calibration_is_the_optional_step_of_the_one_entry() {
+        #[derive(Default)]
+        struct Site {
+            began: bool,
+            quantised: bool,
+        }
+        impl QuantSite for Site {
+            fn begin_calibration(&mut self) {
+                self.began = true;
+            }
+            fn quantise(&mut self, _: Option<Vec<f32>>) -> Result<(), String> {
+                self.quantised = true;
+                Ok(())
+            }
+            fn calibration(&self) -> Option<Vec<f32>> {
+                Some(vec![1.0])
+            }
+            fn release(&mut self) {
+                self.quantised = false;
+            }
+        }
+        struct Model {
+            id: String,
+            site: Site,
+        }
+        impl AutoModel for Model {
+            fn weights_id(&self) -> String {
+                self.id.clone()
+            }
+            fn run_sample(&self) -> Result<Output, String> {
+                Ok(Output::Logits { rows: vec![1.0, 0.0], vocab: 2 })
+            }
+            fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+                vec![(0, &mut self.site)]
+            }
+            fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        }
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let mut m = Model { id: format!("tune-one-test-{}", std::process::id()), site: Site::default() };
+        let done = with_background_pool(Arc::clone(&pool), || tune_one(ToTune::sample(&mut m, true, false))).unwrap().into_sample();
+        assert_eq!(done, Tuned::Done);
+        assert!(!m.site.began && !m.site.quantised, "no calibration step ran");
+        let done = with_background_pool(pool, || tune_one(ToTune::sample(&mut m, true, true))).unwrap().into_sample();
+        assert_eq!(done, Tuned::Done);
+        assert!(m.site.began && m.site.quantised, "the calibration step ran");
     }
 
     #[test]
