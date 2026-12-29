@@ -13,16 +13,32 @@
 //! among all of them, as before.
 
 use burn::backend::Backend;
+use burn::backend::Wgpu;
 use burn::backend::backend_extension;
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
+#[cfg(feature = "vulkan-spirv")]
+use burn::backend::Vulkan;
 use burn::backend::tensor::FloatTensor;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{DType, Device, Tensor};
+
+/// Does `device` run these kernels? They are cubek strategies over plain
+/// CubeCL — no plane of a named width, no `mma` — so every accelerator
+/// runtime compiled in runs them: CUDA, wgpu (Metal on a Mac, Vulkan or
+/// DX12 elsewhere) and the direct Vulkan runtime. The host does not need
+/// them; its product already keeps f32. This was the first of the
+/// CUDA-only kernels to be made portable; the rest and what holds each
+/// are listed in `docs/kernel-portability.md`.
+#[must_use]
+pub fn runs_on(device: &Device) -> bool {
+    let name = format!("{device:?}");
+    name.contains("Wgpu") || name.contains("Vulkan") || (cfg!(feature = "cuda") && name.contains("Cuda"))
+}
 
 /// Is `x · w` one that the backend might round, and nobody allowed it to?
 #[must_use]
 pub fn applies<const D: usize>(x: &Tensor<D>, w: &Tensor<D>) -> bool {
-    x.dtype() == DType::F32 && w.dtype() == DType::F32 && super::kquant_gpu::supported(&x.device()) && !crate::flex::switches::half_prefill_on()
+    x.dtype() == DType::F32 && w.dtype() == DType::F32 && runs_on(&x.device()) && !crate::flex::switches::half_prefill_on()
 }
 
 /// `x · w`, both f32 ([`applies`]), by a kernel that multiplies in f32.
@@ -36,14 +52,17 @@ fn run<const D: usize>(x: Tensor<D>, w: Tensor<D>, way: u32) -> Tensor<D> {
     Tensor::from_dispatch(<burn::backend::Dispatch as FullGpuOps>::full_product(x.into_dispatch(), w.into_dispatch(), way))
 }
 
-#[backend_extension(Cuda: cfg(feature = "cuda"))]
+#[backend_extension(
+    Wgpu,
+    Vulkan: cfg(feature = "vulkan-spirv"),
+    Cuda: cfg(feature = "cuda"),
+)]
 /// The product kernels that keep f32.
 pub trait FullGpuOps: Backend {
     /// `x · w` over the last two dimensions; `way`: which kernel.
     fn full_product(x: FloatTensor<Self>, w: FloatTensor<Self>, way: u32) -> FloatTensor<Self>;
 }
 
-#[cfg(feature = "cuda")]
 mod cube_impl {
     use super::FullGpuOps;
     use burn::backend::tensor::FloatTensor;
@@ -89,7 +108,7 @@ mod cube_impl {
     }
 }
 
-#[cfg(all(feature = "fusion", feature = "cuda"))]
+#[cfg(feature = "fusion")]
 mod fusion_impl {
     use super::FullGpuOps;
     use burn::backend::tensor::FloatTensor;
@@ -126,7 +145,7 @@ mod fusion_impl {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
@@ -135,18 +154,24 @@ mod tests {
         (0..n).map(|i| ((i * by % 9973) as f32 - 4986.3) / 3000.7).collect()
     }
 
+    /// The host needs no kernel to keep f32; a wgpu card (a Mac, a phone)
+    /// runs them, and is not asked to be the CUDA card.
+    #[test]
+    fn full_products_run_where_the_card_is_not_cuda() {
+        assert!(!runs_on(&crate::backend::cpu_device()));
+        let wgpu = crate::backend::wgpu_device();
+        assert!(runs_on(&wgpu), "{wgpu:?}");
+    }
+
     /// Every way is the f64 product to f32 rounding, at lengths that fill
     /// rows and that do not, batched, and with a transposed factor. (A kernel
     /// that rounds its factors to 16 bits is some 1e-4 off.)
-    #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_full_products_keep_f32() {
-        let device = crate::backend::cuda_device();
+    fn keeps_f32(device: &Device) {
         for (b, m, k, n) in [(1usize, 1usize, 512usize, 512usize), (1, 46, 512, 128), (1, 46, 46, 77), (12, 31, 64, 31), (1, 2300, 256, 256), (1, 7, 3, 5)] {
             let (x, w) = (values(b * m * k, 7919), values(b * k * n, 6271));
             let (tx, tw) = (
-                Tensor::<3>::from_data(TensorData::new(x.clone(), [b, m, k]), &device),
-                Tensor::<3>::from_data(TensorData::new(w.clone(), [b, k, n]), &device),
+                Tensor::<3>::from_data(TensorData::new(x.clone(), [b, m, k]), device),
+                Tensor::<3>::from_data(TensorData::new(w.clone(), [b, k, n]), device),
             );
             // The same values, in memory by column.
             let turned = tw.clone().swap_dims(1, 2).add_scalar(0.0).swap_dims(1, 2);
@@ -164,8 +189,24 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_full_products_keep_f32() {
+        keeps_f32(&crate::backend::cuda_device());
+    }
+
+    /// The same check where the card is not CUDA: a Mac or a phone GPU
+    /// through wgpu. This is the gate for the port above.
+    #[test]
+    #[ignore = "needs a wgpu device"]
+    fn wgpu_full_products_keep_f32() {
+        keeps_f32(&crate::backend::wgpu_device());
+    }
+
     /// What each way takes at a speech model's shapes, against the tuner's
     /// pick (which rounds). Prints; for choosing the default.
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device; a timing"]
     fn gpu_full_product_times() {
