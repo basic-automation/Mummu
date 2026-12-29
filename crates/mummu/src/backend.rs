@@ -647,6 +647,8 @@ pub(crate) fn pool_on(cpus: Vec<usize>, threads: usize, demote: bool) -> Result<
                 let _ = demote_current_thread();
             }
         })
+        // Its heap is kept for the next thread, with all its pages.
+        .exit_handler(|_| crate::flex::empty_heap())
         .build()
 }
 

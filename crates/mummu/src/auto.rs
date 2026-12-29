@@ -318,6 +318,24 @@ fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> 
     // noisy); spectral distance on the worst clip.
     let (mut speech, mut spectral) = (Vec::new(), Vec::new());
     let mut notes = Vec::new();
+    // The recogniser comes when the model's activations have gone, and goes
+    // before the next sample runs: they are never in memory together.
+    struct Unload;
+    impl Drop for Unload {
+        fn drop(&mut self) {
+            crate::eval::forget_asr();
+            rayon::broadcast(|_| crate::flex::empty_heap());
+            crate::flex::give_back();
+        }
+    }
+    let _unload = items.iter().any(|(_, _, t)| t.is_some()).then(|| {
+        if let Some(p) = TUNE_POOL.with_borrow(Clone::clone) {
+            p.broadcast(|_| crate::flex::empty_heap());
+        }
+        crate::flex::give_back();
+        crate::init::room_for(crate::eval::asr_bytes());
+        Unload
+    });
     for (a, b, text) in items {
         let l = log_spectral_distance(a, b, rate);
         spectral.push(l);
@@ -606,10 +624,31 @@ pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
 
+thread_local! {
+    /// The pool the model this thread tunes runs its samples on.
+    static TUNE_POOL: std::cell::RefCell<Option<Arc<rayon::ThreadPool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts [`TUNE_POOL`] back.
+struct TunePool(Option<Arc<rayon::ThreadPool>>);
+
+impl Drop for TunePool {
+    fn drop(&mut self) {
+        TUNE_POOL.set(self.0.take());
+    }
+}
+
+/// [`crate::flex::tidy`] over the pool in use.
+fn tidy() {
+    let pool = TUNE_POOL.with_borrow(Clone::clone);
+    crate::flex::tidy(pool.as_deref());
+}
+
 /// One sample run and its wall time. A panicking sample (an arm that cannot
 /// allocate on the device, a kernel the device lacks) is an `Err`, so the
 /// search rejects that arm and falls back instead of aborting the process.
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
+    tidy();
     let t = clock::now();
     let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run_sample())).map_err(|p| {
         let p = crate::init::not_cancelled(p);
@@ -1292,6 +1331,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             let same = |(n, s): &&(String, usize)| *n == k.name && *s < k.settings && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name);
             settled.get(i).filter(same).map(|(_, s)| (*s, settled_busy))
         });
+        crate::init::room_for(0);
         let s = if let Some((s, busy)) = known.filter(|(s, _)| *s == 0 || m.load_knob(i, *s).is_ok()) {
             m.set_knob(i, s);
             carried |= busy;
@@ -3480,19 +3520,29 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     if let Some(p) = &bg {
         m.set_pool(Some(Arc::clone(p)));
     }
+    let _pool = TunePool(TUNE_POOL.replace(bg.clone()));
     let redo = redo_borrowed(&m.weights_id());
     let (on, reference) = redoing(redo, || calibrate_with_reference(m, &ckey))?;
+    // The rest of the tune runs on these: not beside the floats.
+    m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
     untimed_threads(&tkey, bg.is_some(), borrowed(&m.weights_id()));
     let ranked = crate::backend::cpus_ranked();
     if bg.is_none() {
         let model = std::cell::RefCell::new(&mut *m);
-        let set = |p: &Arc<rayon::ThreadPool>| model.borrow_mut().set_pool(Some(Arc::clone(p)));
+        let set = |p: &Arc<rayon::ThreadPool>| {
+            // Before the pool is changed: what the last one holds.
+            tidy();
+            TUNE_POOL.set(Some(Arc::clone(p)));
+            model.borrow_mut().set_pool(Some(Arc::clone(p)));
+        };
         let (n, normal) = race_threads(&set, &tkey, "sample", &|| model.borrow().run_sample().map(drop))?;
         set(&Arc::new(pool_of_with(&ranked, n, !normal)?));
     }
     redoing(redo, || tune_knobs_with(m, Some(&on), reference))?;
     m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
-    crate::eval::forget_asr();
+    // The threads that made the int8 forms, without waiting for them: they
+    // may be busy with another model.
+    rayon::spawn_broadcast(|_| crate::flex::empty_heap());
     crate::flex::give_back();
     // Borrowed picks serve until the background has gone over them.
     let waits = bg.is_none() && background_pending(&m.weights_id()) && borrowed(&m.weights_id());
@@ -3571,6 +3621,7 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
             if !on {
                 s.release();
             }
+            s.settle();
             Ok::<_, String>(())
         })?;
         return Ok((c.on, None));
