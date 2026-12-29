@@ -511,13 +511,23 @@ async fn a_model_is_spoken_to_by_the_template_in_its_file() {
     f.put("z", &model(ARCH, Some(TEMPLATE)));
     assert_eq!(test_support::prompt(&f.find("z"), &turns, &[], false).as_deref(), Ok("<s><turn>user\nHi</turn>\n<turn>model\n"));
 
-    // ChatML as the Qwen3 family writes it, thinking switch included.
-    let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n\
+    // ChatML as the Qwen3 family writes it, thinking switch and tool
+    // convention included.
+    let chatml = "{% if tools %}<tool_call>{{ tools | tojson }}</tool_call>\n{% endif %}\
+        {% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n\
         {% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}";
     f.put("same", &model("qwen3", Some(chatml)));
     let same = f.find("same");
     assert_eq!(same.architecture, Architecture::Qwen3);
     assert!(!test_support::own(&same) && engine::calls_of(&same).is_some() && engine::thinks_of(&same));
+
+    // The same prompt from a template that shows no tool convention: the
+    // family name lends it no tools, and it is spoken to as itself.
+    let notools = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n\
+        {% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}";
+    f.put("notools", &model("qwen3", Some(notools)));
+    let notools = f.find("notools");
+    assert!(test_support::own(&notools) && engine::calls_of(&notools).is_none() && engine::thinks_of(&notools));
 
     // A fine-tune of the same family that is spoken to in another way.
     f.put("tuned", &model("qwen3", Some(TEMPLATE)));

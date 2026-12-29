@@ -765,10 +765,9 @@ async fn models() -> Response {
             json!({
                 "name": s.name,
                 "repo": s.repo,
-                "architecture": match s.architecture {
-                    mummu::registry::Architecture::Other | mummu::registry::Architecture::Embedder => s.family(),
-                    known => format!("{known:?}"),
-                },
+                // The file's own word where the file is there; the
+                // catalogue's name only for a model not yet downloaded.
+                "architecture": if s.file.is_some() { s.family() } else { format!("{:?}", s.architecture) },
                 "task": s.task(),
                 "format": match &s.format {
                     mummu::registry::WeightFormat::Safetensors => "safetensors",

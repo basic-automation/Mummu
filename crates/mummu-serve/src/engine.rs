@@ -792,10 +792,12 @@ pub fn not_chat_servable(spec: &ModelSpec) -> String {
     }
 }
 
-/// How the model `spec` names is spoken to. A manifest entry is its family's
-/// ([`template`]). A model found in the models folder brings its own chat
-/// template, and that is what it is spoken to by; the family's renderer is
-/// used where the two write the same prompt.
+/// How the model `spec` names is spoken to. A model whose file is on disk
+/// brings its own chat template, catalogue entry or not, and that is what
+/// it is spoken to by; the family's renderer is used where the two write
+/// the same prompt and agree on tools and thinking. A manifest entry with
+/// no file yet is its family's ([`template`]), which is also the fallback
+/// for a file carrying no usable template.
 fn voice(spec: &ModelSpec) -> Result<Arc<Template>, String> {
     /// Compiled once for each file read ([`mummu::discover`] hands out the
     /// same facts until the file changes).
@@ -833,13 +835,6 @@ fn own_voice(arch: Architecture, name: &str, file: &FileFacts) -> Template {
         Turn::user("And 3 + 3?"),
     ];
     let render = |turns: &[Turn], think| own.render_thinking(&[], turns, Some(think)).ok();
-    if let Some(family) = family {
-        let same = |turns: &[Turn]| render(turns, false) == render_with(&family, name, &[], turns, false).ok();
-        if same(&short) && same(&long) {
-            return family;
-        }
-        eprintln!("[mummu-serve] {name}: its own chat template is not the {arch:?} family's, and is used");
-    }
     // It thinks when the template can turn that on and off, or opens the
     // block for it, with the tag the think filter reads.
     let (on, off) = (render(&short, true), render(&short, false));
@@ -854,6 +849,19 @@ fn own_voice(arch: Architecture, name: &str, file: &FileFacts) -> Template {
         Some(ToolCallConvention::Hermes) if !source.contains("<function=") => Some(HERMES),
         _ => None,
     };
+    if let Some(family) = family {
+        // The family's renderer is kept only where the file's template is
+        // that family's in every way a request can tell: the plain prompt,
+        // thinking, and the tool syntax it shows. A template that writes
+        // the same prompt but offers no tools, or thinks where the family
+        // does not, is spoken to as itself — the name lends it nothing.
+        let same = |turns: &[Turn]| render(turns, false) == render_with(&family, name, &[], turns, false).ok();
+        let same_calls = family.calls.map(|c| c.open) == calls.map(|c| c.open);
+        if same(&short) && same(&long) && family.thinks == thinks && same_calls {
+            return family;
+        }
+        eprintln!("[mummu-serve] {name}: its own chat template is not the {arch:?} family's, and is used");
+    }
     let mut t = Template { render: Render::Own(own), calls, thinks };
     let probe = mummu::chat::ToolSpec {
         name: "probe_tool_name".into(),

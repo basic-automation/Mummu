@@ -61,8 +61,9 @@ fn files(dir: &Path) -> Files {
 
 /// What `root` holds besides the `known` names: the models, and what could
 /// not be one. A known name is looked at too where its folder lacks the
-/// known files, to be served from what is there, or where only its file says
-/// how it is spoken to.
+/// known files, to be served from what is there, and wherever its file says
+/// how it is spoken to — which is every chat and embedding model, catalogue
+/// entry or not.
 pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec<Refused>) {
     let (mut models, mut refused) = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(root) else { return (models, refused) };
@@ -73,7 +74,14 @@ pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec
         if name.starts_with('.') || known.iter().any(|s| s.name == name && !s.read_from_file() && s.is_installed(root)) {
             continue;
         }
-        let found = if path.is_dir() { look(&path, &name) } else { loose(&path) };
+        // A catalogue name installed as the catalogue says is read from the
+        // catalogue's own file, not from a larger neighbour in its folder:
+        // that file's template is the one it will be spoken to by.
+        let own = known.iter().find(|s| s.name == name).and_then(|s| match &s.format {
+            WeightFormat::Gguf { file } => Some(file.as_str()),
+            WeightFormat::Safetensors => None,
+        });
+        let found = if path.is_dir() { look(&path, &name, own) } else { loose(&path) };
         match found {
             Found::Model(spec) => models.push(*spec),
             Found::Refused(reason) => refused.push(Refused { name, reason }),
@@ -94,7 +102,7 @@ fn loose(path: &Path) -> Found {
 }
 
 /// [`read`], from memory while nothing in `dir` changed.
-fn look(dir: &Path, name: &str) -> Found {
+fn look(dir: &Path, name: &str, own: Option<&str>) -> Found {
     let entry = Arc::clone(SEEN.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().entry(dir.to_path_buf()).or_default());
     // Held over the read: whoever asks meanwhile waits for it instead of
     // reading the same header beside it.
@@ -105,7 +113,7 @@ fn look(dir: &Path, name: &str) -> Found {
     {
         return found.clone();
     }
-    let found = match read(dir, name, &now) {
+    let found = match read(dir, name, &now, own) {
         Ok(Some(spec)) => {
             eprintln!("[mummu] found {name}: {}, {:?}", spec.family(), spec.task());
             Found::Model(Box::new(spec))
@@ -133,9 +141,10 @@ pub(crate) fn shard(file: &str) -> Option<(&str, u32)> {
     (digits(count) && digits(number)).then(|| Some((set, number.parse().ok()?)))?
 }
 
-/// The model's GGUF among `files`, and its bytes over all shards; of several
+/// The model's GGUF among `files`, and its bytes over all shards; `own`,
+/// the catalogue's file for this folder, where it is there, else of several
 /// models the largest.
-fn main_gguf(files: &Files) -> Result<Option<(String, u64)>, String> {
+fn main_gguf(files: &Files, own: Option<&str>) -> Result<Option<(String, u64)>, String> {
     let mut sets: Vec<(String, Option<String>, u64)> = Vec::new();
     for (file, bytes, _) in files.iter().filter(|(f, ..)| f.ends_with(".gguf") && !is_tower(f)) {
         let (set, first) = shard(file).map_or((file.as_str(), true), |(set, n)| (set, n == 1));
@@ -148,12 +157,18 @@ fn main_gguf(files: &Files) -> Result<Option<(String, u64)>, String> {
             None => sets.push((set.to_owned(), first, *bytes)),
         }
     }
-    let Some((set, first, bytes)) = sets.into_iter().max_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0))) else { return Ok(None) };
+    let own_set = own.map(|f| shard(f).map_or(f, |(set, _)| set));
+    let Some((set, first, bytes)) = sets
+        .into_iter()
+        .max_by(|a, b| (Some(a.0.as_str()) == own_set).cmp(&(Some(b.0.as_str()) == own_set)).then_with(|| a.2.cmp(&b.2)).then_with(|| b.0.cmp(&a.0)))
+    else {
+        return Ok(None);
+    };
     first.map(|f| Some((f, bytes))).ok_or_else(|| format!("the first file of the split set '{set}' is missing"))
 }
 
 /// The model in `dir`; `None`: there is none.
-fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, String> {
+fn read(dir: &Path, name: &str, files: &Files, own: Option<&str>) -> Result<Option<ModelSpec>, String> {
     let has = |f: &str| files.iter().any(|(n, ..)| n == f);
     let spec = |architecture, format, bytes, file| ModelSpec {
         name: name.to_owned(),
@@ -165,7 +180,7 @@ fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, Stri
         disk_bytes_estimate: bytes,
         file: Some(Arc::new(file)),
     };
-    let found = if let Some((file, bytes)) = main_gguf(files)? {
+    let found = if let Some((file, bytes)) = main_gguf(files, own)? {
         let (architecture, facts) = gguf(&dir.join(&file))?;
         spec(architecture, WeightFormat::Gguf { file }, bytes, facts)
     } else if has("config.json") && (has("model.safetensors") || has("model.safetensors.index.json") || has("pytorch_model.bin")) {
@@ -471,9 +486,14 @@ mod tests {
         assert_eq!(same.len(), 1);
         assert_eq!(same[0].format, WeightFormat::Gguf { file: "mine.gguf".into() });
         assert_eq!(same[0].family(), "zorblax");
-        // Its own file, once there, is the catalogue's again.
+        // Its own file, once there, is the one read — beside the other
+        // file, not instead of it — and what it says is what the model is:
+        // a catalogue name lends its file no template of its own.
         root.put(name, "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
-        assert!(root.find(name).unwrap().file.is_none());
+        let own = root.find(name).unwrap();
+        assert_eq!(own.format, WeightFormat::Gguf { file: "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf".into() });
+        assert_eq!(own.family(), "qwen2");
+        assert_eq!(own.file.unwrap().words.chat_template.as_deref(), Some("{{ messages[0].content }}"));
     }
 
     /// A converted language model of the catalogue is spoken to by the

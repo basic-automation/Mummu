@@ -8278,6 +8278,15 @@
   loads by it). Also reported on 24 Dec: catalogue entries take template, tools and thinking from
   that name, and image placeholders are Qwen-VL's for every model. Next step: read the prompt format
   from the file's own template everywhere; then the entries become data only.
+  2026-12-29: every installed chat and embedding model is now read from its file, catalogue entry
+  or not (the catalogue's own GGUF where a folder holds several), so OLMoE is spoken to by the
+  template in its file and the hand-written Tulu renderer is only the fallback for a file with no
+  usable template, and for advertising a model not yet downloaded. The family's renderer is kept
+  only where the file's template writes the same prompt and agrees on tools and thinking, so a
+  name lends neither. The models list reports the file's architecture word where the file is
+  there. Still open: image placeholders are Qwen-VL's for every model (that leg is M-300's), and
+  `registry::Architecture` itself remains as the manifest's task word — removing it is a breaking
+  change to a published crate and wants a version bump.
 - [ ] **Retrieval models are never tuned.** Embedders and rerankers run through the shared graphs
   and, since #270, as experts, but the inventory found that auto never tunes them (likely, from
   reading the code). Batched embedding and batched reranking with a shared question prefix were also
