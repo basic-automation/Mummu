@@ -4128,8 +4128,8 @@
       cleanup, or measure the slack (`reserved − in_use` post-cleanup) as a reserve like
       `VISION_RESERVE`. Gate: retrieval models resident on the card + a chat load on the same card, no
       OOM, on the 27B as well as a small model.
-- [ ] **Device inventory** — enumerate every GPU (`wgpu` adapters: name, backend, VRAM) and the CPU (cores,
-  *(2026-12-28, still open: Unchanged for Linux and macOS: `GpuAdapter::vram_bytes` is still filled only on Windows (`backend.rs`). Placement reads the card's memory from the driver instead.)*
+- [x] **Device inventory** — enumerate every GPU (`wgpu` adapters: name, backend, VRAM) and the CPU (cores,
+  *(2026-12-28, done: Linux fills `vram_bytes` from Vulkan device-local memory heaps (hand-bound `dlopen`, host-visible heaps excluded so integrated graphics report none and budget via RAM); macOS from Metal's recommended working set for discrete GPUs only (unified memory reports none), and macOS RAM already came from `hw.memsize`. Every failure degrades to `None`, matching the DXGI walk.)*
       RAM); a stable device set cached at startup, reported so the apps can show it in settings.
       *(2026-07-11)* Everything but true VRAM shipped: `DeviceInventory` now carries per-adapter
       `max_buffer_bytes` (the planner's hard per-tensor bound; dev box: 4 GiB Vulkan / 2 GiB DX12) and

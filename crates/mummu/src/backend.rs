@@ -869,9 +869,11 @@ pub struct GpuAdapter {
     pub max_buffer_bytes: u64,
     /// Dedicated video memory (true VRAM capacity) — the P6 planner's fit
     /// budget. wgpu exposes no portable query (gfx-rs/wgpu#2447), so this is
-    /// filled per-OS: DXGI `DedicatedVideoMemory` on Windows (matched to the
-    /// wgpu adapter by name, covering every API's view of the same card);
-    /// `None` where no query is implemented yet (Linux/macOS follow-ups).
+    /// filled per-OS and matched to the wgpu adapter by name, covering
+    /// every API's view of the same card: DXGI `DedicatedVideoMemory` on
+    /// Windows, Vulkan device-local memory heaps on Linux, Metal's
+    /// recommended working set for a discrete GPU on macOS. `None` where
+    /// no query exists or the memory is unified/shared.
     /// Integrated GPUs legitimately report small values here — their real
     /// budget is shared system RAM ([`CpuInfo::total_ram_bytes`]).
     pub vram_bytes: Option<u64>,
@@ -883,7 +885,7 @@ pub struct GpuAdapter {
 pub struct CpuInfo {
     /// Logical cores (SMT threads) available to this process; at least 1.
     pub logical_cores: usize,
-    /// Total physical RAM; `None` where no query is implemented yet (macOS).
+    /// Total physical RAM; `None` where no query is implemented yet.
     pub total_ram_bytes: Option<u64>,
 }
 
@@ -1171,9 +1173,258 @@ fn vram_by_adapter_name() -> Vec<(String, u64)> {
     out
 }
 
-#[cfg(not(windows))]
+/// Dedicated VRAM from Vulkan memory heaps `(size, flags)`: the sum of
+/// `DEVICE_LOCAL` heaps the host cannot map. A discrete card's VRAM heap is
+/// exactly that; its host-visible system heap and any small resizable-BAR
+/// window are excluded. An integrated GPU's only device-local heap is
+/// host-visible shared RAM, so it sums to zero and reports `None` — its real
+/// budget is system RAM, as [`GpuAdapter::vram_bytes`] documents.
+#[cfg(any(target_os = "linux", test))]
+fn heap_vram(heaps: &[(u64, u32)]) -> Option<u64> {
+    /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`. Host visibility is a memory
+    /// *type* property, not a heap flag, so the caller passes only heaps
+    /// no host-visible type points at; this stays the pure sum.
+    const DEVICE_LOCAL: u32 = 0x1;
+    let total: u64 = heaps.iter().filter(|&&(_, f)| f & DEVICE_LOCAL != 0).map(|&(s, _)| s).sum();
+    (total > 0).then_some(total)
+}
+
+/// Linux VRAM from Vulkan memory heaps, hand-bound through `dlopen` the
+/// same way `vram.rs` binds NVML: no new dependency, and a machine without
+/// a Vulkan loader (or with only integrated graphics) degrades to an empty
+/// table, never a panic. This runs once at inventory time.
+#[cfg(target_os = "linux")]
+fn vram_by_adapter_name() -> Vec<(String, u64)> {
+    use core::ffi::{c_char, c_int, c_void};
+
+    // `dlopen`/`dlsym` declared by hand, as in `vram.rs`.
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_LAZY: c_int = 1;
+
+    /// `VkInstanceCreateInfo`, verbatim layout (all counts zero: no layers,
+    /// no extensions — enumeration needs neither).
+    #[repr(C)]
+    #[derive(Default)]
+    struct InstanceCreateInfo {
+        s_type: u32,
+        p_next: *const c_void,
+        flags: u32,
+        p_application_info: *const c_void,
+        enabled_layer_count: u32,
+        pp_enabled_layer_names: *const *const c_char,
+        enabled_extension_count: u32,
+        pp_enabled_extension_names: *const *const c_char,
+    }
+
+    /// `VkPhysicalDeviceMemoryProperties`, verbatim layout.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MemoryProperties {
+        memory_type_count: u32,
+        memory_types: [MemoryType; 32],
+        memory_heap_count: u32,
+        memory_heaps: [MemoryHeap; 16],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MemoryType {
+        property_flags: u32,
+        heap_index: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MemoryHeap {
+        size: u64,
+        flags: u32,
+    }
+
+    type CreateInstance = unsafe extern "C" fn(*const InstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
+    type DestroyInstance = unsafe extern "C" fn(*mut c_void, *const c_void);
+    type EnumerateDevices = unsafe extern "C" fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32;
+    /// `VkPhysicalDeviceProperties` is ~800 bytes of limits after the name;
+    /// the driver writes the whole struct, so hand it an oversized buffer
+    /// and read `deviceType` (offset 16) and `deviceName` (offset 20).
+    type GetProperties = unsafe extern "C" fn(*mut c_void, *mut u8);
+    type GetMemoryProperties = unsafe extern "C" fn(*mut c_void, *mut MemoryProperties);
+
+    /// `VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO`.
+    const INSTANCE_CREATE_INFO: u32 = 1;
+    /// `VK_PHYSICAL_DEVICE_TYPE_CPU` — a software rasterizer, not a GPU.
+    const DEVICE_TYPE_CPU: u32 = 4;
+    /// `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`.
+    const HOST_VISIBLE: u32 = 0x2;
+    /// More devices than any real machine exposes; bounds the walk.
+    const MAX_DEVICES: u32 = 64;
+
+    // SAFETY: literal NUL-terminated names; every pointer is null-checked
+    // before use, every Vulkan result checked before its outputs are read,
+    // and the instance is destroyed on every path past creation.
+    unsafe {
+        let module = dlopen(c"libvulkan.so.1".as_ptr(), RTLD_LAZY);
+        if module.is_null() {
+            return Vec::new();
+        }
+        let symbol = |name: &core::ffi::CStr| {
+            let p = dlsym(module, name.as_ptr());
+            (!p.is_null()).then_some(p)
+        };
+        let (Some(create), Some(destroy), Some(enumerate), Some(properties), Some(memory)) = (
+            symbol(c"vkCreateInstance").map(|p| core::mem::transmute::<*mut c_void, CreateInstance>(p)),
+            symbol(c"vkDestroyInstance").map(|p| core::mem::transmute::<*mut c_void, DestroyInstance>(p)),
+            symbol(c"vkEnumeratePhysicalDevices").map(|p| core::mem::transmute::<*mut c_void, EnumerateDevices>(p)),
+            symbol(c"vkGetPhysicalDeviceProperties").map(|p| core::mem::transmute::<*mut c_void, GetProperties>(p)),
+            symbol(c"vkGetPhysicalDeviceMemoryProperties")
+                .map(|p| core::mem::transmute::<*mut c_void, GetMemoryProperties>(p)),
+        ) else {
+            return Vec::new();
+        };
+        let info = InstanceCreateInfo { s_type: INSTANCE_CREATE_INFO, ..Default::default() };
+        let mut instance: *mut c_void = core::ptr::null_mut();
+        if create(&info, core::ptr::null(), &raw mut instance) != 0 || instance.is_null() {
+            return Vec::new();
+        }
+        let mut count = 0u32;
+        let mut devices = vec![core::ptr::null_mut::<c_void>(); MAX_DEVICES as usize];
+        let mut out = Vec::new();
+        if enumerate(instance, &raw mut count, core::ptr::null_mut()) == 0 && count > 0 {
+            count = count.min(MAX_DEVICES);
+            if enumerate(instance, &raw mut count, devices.as_mut_ptr()) == 0 {
+                for &device in devices.iter().take(count as usize) {
+                    if device.is_null() {
+                        continue;
+                    }
+                    let mut props = [0u8; 1024];
+                    properties(device, props.as_mut_ptr());
+                    let device_type = u32::from_ne_bytes(props[16..20].try_into().unwrap());
+                    if device_type == DEVICE_TYPE_CPU {
+                        continue;
+                    }
+                    let name_bytes = &props[20..276];
+                    let len = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+                    let name = String::from_utf8_lossy(&name_bytes[..len]).into_owned();
+                    let mut mem: MemoryProperties = core::mem::zeroed();
+                    memory(device, &raw mut mem);
+                    // Heaps a host-visible type points at are shared RAM or
+                    // a BAR window, not dedicated VRAM; the rest go to the
+                    // pure sum.
+                    let host_visible: Vec<u32> = mem.memory_types[..(mem.memory_type_count as usize).min(32)]
+                        .iter()
+                        .filter(|t| t.property_flags & HOST_VISIBLE != 0)
+                        .map(|t| t.heap_index)
+                        .collect();
+                    let heaps: Vec<(u64, u32)> = mem.memory_heaps[..(mem.memory_heap_count as usize).min(16)]
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !host_visible.contains(&(*i as u32)))
+                        .map(|(_, h)| (h.size, h.flags))
+                        .collect();
+                    if !name.is_empty() {
+                        if let Some(bytes) = heap_vram(&heaps) {
+                            out.push((name, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        destroy(instance, core::ptr::null());
+        debug_assert!(out.iter().all(|&(_, b)| b < 1u64 << 42), "implausible VRAM in the Vulkan table: {out:?}");
+        out
+    }
+}
+
+/// Whether a Metal device's working-set figure is dedicated VRAM worth
+/// reporting: only a discrete (non-unified) device has any — unified
+/// memory's budget is system RAM, as [`GpuAdapter::vram_bytes`] documents.
+#[cfg(any(target_vendor = "apple", test))]
+const fn metal_vram(unified: bool, working_set: u64) -> Option<u64> {
+    if unified || working_set == 0 { None } else { Some(working_set) }
+}
+
+/// macOS VRAM from Metal, hand-bound through `dlopen` + `objc_msgSend`
+/// the same way `vram.rs` binds NVML: no new dependency, and any failure
+/// degrades to an empty table. Apple Silicon reports nothing here (unified
+/// memory — the planner budgets it via RAM); a discrete GPU in an Intel
+/// Mac reports its `recommendedMaxWorkingSetSize`.
+#[cfg(target_vendor = "apple")]
+fn vram_by_adapter_name() -> Vec<(String, u64)> {
+    use core::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_LAZY: c_int = 1;
+
+    type CopyAllDevices = unsafe extern "C" fn() -> *mut c_void;
+    type MsgSend = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type SelRegister = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type MsgSendU64 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64;
+    type MsgSendBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool;
+    type MsgSendUsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+    type MsgSendAt = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+
+    // SAFETY: literal names; every pointer null-checked before use; the
+    // device array from MTLCopyAllDevices is released before returning.
+    unsafe {
+        let metal = dlopen(c"/System/Library/Frameworks/Metal.framework/Metal".as_ptr(), RTLD_LAZY);
+        let objc = dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr(), RTLD_LAZY);
+        if metal.is_null() || objc.is_null() {
+            return Vec::new();
+        }
+        let symbol = |module: *mut c_void, name: &core::ffi::CStr| {
+            let p = dlsym(module, name.as_ptr());
+            (!p.is_null()).then_some(p)
+        };
+        let (Some(copy_all), Some(msg_send), Some(sel)) = (
+            symbol(metal, c"MTLCopyAllDevices").map(|p| core::mem::transmute::<*mut c_void, CopyAllDevices>(p)),
+            symbol(objc, c"objc_msgSend").map(|p| core::mem::transmute::<*mut c_void, MsgSend>(p)),
+            symbol(objc, c"sel_registerName").map(|p| core::mem::transmute::<*mut c_void, SelRegister>(p)),
+        ) else {
+            return Vec::new();
+        };
+        let send_u64: MsgSendU64 = core::mem::transmute(msg_send);
+        let send_bool: MsgSendBool = core::mem::transmute(msg_send);
+        let send_usize: MsgSendUsize = core::mem::transmute(msg_send);
+        let send_at: MsgSendAt = core::mem::transmute(msg_send);
+        let devices = copy_all();
+        if devices.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let count = send_usize(devices, sel(c"count".as_ptr())).min(64);
+        for i in 0..count {
+            let device = send_at(devices, sel(c"objectAtIndex:".as_ptr()), i);
+            if device.is_null() {
+                continue;
+            }
+            let unified = send_bool(device, sel(c"hasUnifiedMemory".as_ptr()));
+            let working_set = send_u64(device, sel(c"recommendedMaxWorkingSetSize".as_ptr()));
+            let Some(bytes) = metal_vram(unified, working_set) else { continue };
+            let name_obj = msg_send(device, sel(c"name".as_ptr()));
+            if name_obj.is_null() {
+                continue;
+            }
+            let utf8 = msg_send(name_obj, sel(c"UTF8String".as_ptr())).cast::<c_char>();
+            if utf8.is_null() {
+                continue;
+            }
+            let name = core::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned();
+            if !name.is_empty() {
+                out.push((name, bytes));
+            }
+        }
+        msg_send(devices, sel(c"release".as_ptr()));
+        debug_assert!(out.iter().all(|&(_, b)| b < 1u64 << 42), "implausible VRAM in the Metal table: {out:?}");
+        out
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
 const fn vram_by_adapter_name() -> Vec<(String, u64)> {
-    Vec::new() // Linux (Vulkan memory heaps) and macOS are P6 follow-ups.
+    Vec::new() // No per-OS VRAM query on this platform yet.
 }
 
 /// How much VRAM the OS is *currently* willing to give this process, and how
@@ -1693,6 +1944,40 @@ mod tests {
         assert_eq!(lookup_vram(&table, "amd radeon(tm)"), Some(512 << 20));
         // Negative space: a different card must never borrow a table entry.
         assert_eq!(lookup_vram(&table, "Intel(R) Arc(TM) A770"), None);
+    }
+
+    #[test]
+    fn heap_vram_sums_device_local_heaps_only() {
+        // Discrete card: 16 GiB device-local VRAM heap + host system heap
+        // (already filtered out by the caller when host-visible; a stray
+        // non-device-local heap must not count either).
+        assert_eq!(heap_vram(&[(16 << 30, 0x1), (32 << 30, 0x0)]), Some(16 << 30));
+        // Split VRAM heaps sum.
+        assert_eq!(heap_vram(&[(8 << 30, 0x1), (8 << 30, 0x1)]), Some(16 << 30));
+        // Integrated: no device-local heap survives the caller's filter.
+        assert_eq!(heap_vram(&[]), None);
+        assert_eq!(heap_vram(&[(16 << 30, 0x0)]), None);
+    }
+
+    #[test]
+    fn metal_vram_reports_discrete_only() {
+        assert_eq!(metal_vram(false, 8 << 30), Some(8 << 30));
+        // Unified memory budgets via RAM, never as dedicated VRAM.
+        assert_eq!(metal_vram(true, 24 << 30), None);
+        assert_eq!(metal_vram(false, 0), None);
+    }
+
+    #[test]
+    fn linux_discrete_adapters_report_plausible_vram() {
+        // The Vulkan heap walk exists on Linux: every *discrete* adapter
+        // must get a dedicated-VRAM figure in a real card's range, the
+        // same contract the Windows DXGI test pins.
+        for gpu in &inventory().gpus {
+            if cfg!(target_os = "linux") && matches!(gpu.device_type, wgpu::DeviceType::DiscreteGpu) {
+                let vram = gpu.vram_bytes.unwrap_or_else(|| panic!("{}: no Vulkan VRAM match", gpu.name));
+                assert!((256 << 20..1u64 << 42).contains(&vram), "{}: implausible VRAM {vram}", gpu.name);
+            }
+        }
     }
 
     #[test]
