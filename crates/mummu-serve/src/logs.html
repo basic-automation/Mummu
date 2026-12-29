@@ -452,7 +452,7 @@ const bar = (() => {
       // And "error" — in red — when the GPU backend failed and nothing has
       // loaded cleanly since: the phase v0.3.1 reported as "ready".
       label.textContent = st.phase === "error"
-        ? `error — the GPU backend failed; ${recoveryText(st.error)}`
+        ? `error — ${st.error && st.error.device ? st.error.device : "the GPU backend"} failed; ${recoveryText(st.error)}`
         : st.phase === "ready"
           ? (st.model ? `ready — ${st.model}` : "ready")
           : "idle";

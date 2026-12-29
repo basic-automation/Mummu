@@ -895,7 +895,7 @@
       knowing: the quiet rule ignores latency, so a successful `/api/models` that takes 30 s under a cold
       load's seek storm is hidden by default.
 - [ ] **What v0.3.2's review left open on self-recovery** *(2026-09-18)* — two reviewers said ship;
-  *(2026-12-28, still open: Point 2 no longer applies, since the tier runtime and `clear_tiers_if_slot` are gone. The missing tests and the reporting points were not found fixed.)*
+  *(2026-12-28, still open on point 5 only: Point 2 no longer applies, since the tier runtime and `clear_tiers_if_slot` are gone. Points 1, 3 and 4 are done — guard tests at all five sites (drive's Err arm via a queued-restart refusal, in-flight holds on WebSocket and both shim paths, source pins for `supervised` in main.rs and `install_panic_hook` in `serve_on`, device charging, any-epoch-movement load failure); evidence written before the drain, stamped at the decision, watchdog line persisted; pages name the charged device instead of always "GPU", and the previous-process note ends on any clean load. Point 5 stands: any device panic still evicts the resident model, and `MUMMU_VRAM_LIVE_BUDGET` does not exist yet to make such OOMs rare.)*
       none of these blocked it. (1) **Guards still missing** at five production sites: deleting drive's
       `Ok(Err(e)) if e.needs_decision()` arm (an Err-path failure is then decided only AFTER the slot is
       released); the in-flight hold on the WebSocket and both ollama-shim paths (only native SSE is

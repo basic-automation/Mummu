@@ -591,6 +591,124 @@ async fn a_request_queued_behind_a_restart_decision_is_refused_not_loaded() {
     drop(fx);
 }
 
+static ERR_LATCH_EXITS: AtomicU32 = AtomicU32::new(0);
+fn err_latch_exit(_: i32) {
+    ERR_LATCH_EXITS.fetch_add(1, SeqCst);
+}
+
+/// The same latch through drive's `Ok(Err(e)) if e.needs_decision()` arm:
+/// an Err-path failure (an eager readback) that escalates to a restart is
+/// decided while the failing request still holds the slot, so the request
+/// queued behind it is refused, never loaded. Deleting that arm decides
+/// only after the slot is released — in `contain` — and the queued
+/// request slips into a load on a device the process has decided to leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_queued_behind_an_error_path_restart_is_refused_not_loaded() {
+    let fx = Fixture::new("err-latch").await;
+    fx.supervise(err_latch_exit);
+    let exits = ERR_LATCH_EXITS.load(SeqCst);
+    arm(Arm {
+        read_invalid_err: 1,
+        ..Arm::default()
+    });
+    assert_failed(&chat().await, Recovery::Reload);
+
+    let loaded = loads();
+    arm(Arm {
+        stall_ms: 400,
+        read_invalid_err: 1,
+        ..Arm::default()
+    });
+    let a = tokio::spawn(chat());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b = tokio::spawn(chat());
+    let (a, b) = (a.await.expect("a"), b.await.expect("b"));
+    assert_failed(&a, Recovery::Restart);
+    let refusal = assert_failed(&b, Recovery::Restart);
+    assert_eq!(refusal, recovery::RESTARTING_MESSAGE, "{b:?}");
+    assert!(!b.iter().any(|f| f["type"] == json!("delta")), "{b:?}");
+    assert_eq!(
+        loads(),
+        loaded + 1,
+        "the queued request started a load on a device the process had decided to leave"
+    );
+    assert!(wait_for(&ERR_LATCH_EXITS, exits + 1, Duration::from_secs(5)));
+    drop(fx);
+}
+
+/// Which device a request-path failure is charged to: the model's own.
+/// A read failure on the host-resident fixture poisons and counts against
+/// the host, and says nothing about the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_path_failure_is_charged_to_the_models_own_device() {
+    let _fx = Fixture::new("charged").await;
+    assert_answered(&chat().await);
+    arm(Arm {
+        read_invalid: 1,
+        ..Arm::default()
+    });
+    assert_failed(&chat().await, Recovery::Reload);
+    assert!(
+        poisoned_on(DeviceKey::Host),
+        "the host model's failure was not charged to the host"
+    );
+    assert_eq!(consecutive_on(DeviceKey::Host), 1);
+    assert!(
+        !poisoned_on(CUDA0),
+        "the host model's failure was charged to the card"
+    );
+    assert_eq!(consecutive_on(CUDA0), 0);
+}
+
+/// Both ollama-shim paths hold the in-flight claim while their response is
+/// open — streamed and buffered — so an exiting process waits for the
+/// error line it owes either. (Native SSE is pinned above; the WebSocket
+/// in `lib.rs`'s tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_shim_response_counts_as_in_flight_streamed_and_buffered() {
+    let _fx = Fixture::new("shim-in-flight").await;
+    assert_answered(&chat().await);
+    assert_eq!(recovery::in_flight(), 0);
+
+    // Streamed: the body is handed out while the generation stalls.
+    arm(Arm {
+        stall_ms: 400,
+        ..Arm::default()
+    });
+    let response = crate::shim::chat(shim_request(true)).await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_millis(150), body.next()).await;
+    assert!(first.is_err(), "no line yet: the generation is stalled");
+    assert_eq!(
+        recovery::in_flight(),
+        1,
+        "an open streamed shim response is not counted — an exit would not wait for it"
+    );
+    while body.next().await.is_some() {}
+    assert_eq!(recovery::in_flight(), 0, "and it is released at the end");
+
+    // Buffered: no response exists until the generation ends, so the claim
+    // is held inside the handler while it stalls.
+    arm(Arm {
+        stall_ms: 400,
+        ..Arm::default()
+    });
+    let buffered = tokio::spawn(crate::shim::chat(shim_request(false)));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        recovery::in_flight(),
+        1,
+        "a buffered shim response being generated is not counted"
+    );
+    let response = buffered.await.expect("buffered shim chat");
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(recovery::in_flight(), 0, "and it is released at the end");
+}
+
 static REFUSE_EXITS: AtomicU32 = AtomicU32::new(0);
 fn refuse_exit(_: i32) {
     REFUSE_EXITS.fetch_add(1, SeqCst);
