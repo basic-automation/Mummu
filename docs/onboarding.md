@@ -3,14 +3,26 @@
 **Mummu runs only mixtures of experts. There is no dense path, and none may be
 added:** not behind a flag, not as one expert that always runs, not for a test.
 A model whose feed-forward layers have no router that picks among experts is
-refused by the one check, `onboard/mixture.rs`. Bringing such a model in starts
-with converting it to a mixture, outside this library. (An image tower's own
-layers are the one part without a router.)
+refused by the one check, `onboard/mixture.rs`, on every way in: a file's
+header, a checkpoint's tensors and a pack's manifest all pass it before a
+weight is read. Bringing such a model in starts with converting it to a
+mixture (`crate::convert`, below); the converted file is what runs. (An image
+tower's own layers are the one part without a router.)
 
-Mummu has **one code path**. Every mixture is read into the same form: a
-graph of shared blocks whose feed-forward work runs through one expert pool.
-No model keeps a private forward pass, and no optimisation is written for one
-model only.
+Mummu has **one code path** and **one loader**. Every mixture — a GGUF file
+(native or converted), a checkpoint directory, a `.mummu` pack — is read by
+`crate::onboard` into the same form: a graph of shared blocks whose
+feed-forward work runs through one expert pool (`disk::Stored` is the one
+door a server keeps models through). No model keeps a private forward pass,
+and no optimisation is written for one model only. Where the weights then
+run is likewise one decision, `onboard::place`, for every source alike.
+
+This document was written on 12 December 2026 and updated on 29 December.
+What no longer holds from the first version: dense models are not onboarded
+at all (refused since 26 December, converted first instead); conv and LSTM
+layers are not split into experts at load time (the split is written into the
+converted file, and the loader only reads it); and a checkpoint directory is
+not a way around the mixture check.
 
 This document describes how a new model is brought in, and the rule that makes
 the library get better with each one: **every feature a model brings is
@@ -84,7 +96,8 @@ the values: native blocks mapped from the file, floats read.
   needs nothing special has none.
 - A checkpoint directory is the same thing, safetensors or a PyTorch state
   dict (`crate::pytorch`): `onboard::hf` gives its tensors their GGUF names
-  and its `config.json` the GGUF keys.
+  and its `config.json` the GGUF keys. It passes the same mixture check: a
+  dense checkpoint is refused before anything else about it can be wrong.
 - An encoder is other values of the same features: attention both ways,
   learned positions, norms after each part, frames through a stem of
   convolutions in place of a token table. An encoder-decoder file is two
@@ -120,17 +133,65 @@ If the model needs a node that doesn't exist, **write it as a generic node**
 in `nn/` (see "Generalising a feature" below), not inside the model's file.
 
 ### 3. Convert to experts
-Every learned layer is an expert pool entry (the last two are speech models'
-layers, which are not feed-forward):
+Conversion happens before loading, never in it. A dense model is turned into
+a mixture by `crate::convert`: neurons are joined into paths through the
+whole model (splines fitted to how each neuron's firing follows the others),
+one router choice picks a path for every layer of a block, and router and
+experts are trained together against the whole model. The result is written
+as a new file (next section); the loader reads that file like any native
+mixture and splits nothing itself.
+
+Every learned layer of the file is then an expert pool entry:
 - Feed-forward: the experts the file has, plus any shared expert, in one pool.
-  A layer that is not split into experts is refused, never converted here.
-- Conv / transposed conv: balanced groups of output channels (whole groups for
-  grouped and depthwise convs).
-- LSTM: one recurrent expert per direction, with its state carried across
-  calls.
+  A layer that is not split into experts is refused.
+- Conv / transposed conv and LSTM (speech models): the experts the converted
+  file holds, at the widths it states. A voice model loads only from such a
+  file of experts.
 
 Experts are views into the layer's weights, not copies, so running experts one
-by one is the same arithmetic as running the layer.
+by one is the same arithmetic as running the layer, and with every expert on
+a converted model is the model it was split from.
+
+### The converted file: types and layouts
+
+A converted model is a GGUF file in one of three layouts, all read by the one
+loader. In each, every tensor outside the feed-forward parts is the source's
+own, in the source's own type, and the experts stand end to end at their true
+widths (`<arch>.expert_feed_forward_lengths`), never padded to one width.
+
+- **Gated text models (layout v3, `convert::write`).** Per layer: the
+  always-on part as a shared expert (`ffn_gate_shexp`, `ffn_up_shexp`,
+  `ffn_down_shexp`), the experts end to end (`ffn_gate_exps`, `ffn_up_exps`
+  as `[hidden, Σ widths]`; `ffn_down_exps` as `[Σ rounded widths, hidden]`),
+  and the router (`ffn_gate_inp`, f32) at the first layer of each block of
+  `<arch>.expert_route_block` layers. Gate and up keep the source's type and
+  its row bytes — the regrouping only reorders rows. Down keeps a float
+  source's type and values; from a quantized source it is written `Q4_0`,
+  `Q5_0` or `Q8_0`, because regrouping cuts the source's blocks, each expert
+  rounded up to 32 units with zero padding. Search models (embedders,
+  rerankers) use the same layout with every expert on and each tensor in the
+  checkpoint's own type, bf16 included (`convert::rank`).
+- **Ungated parts (Whisper, BERT-class encoders).** One `ffn_up_exps`
+  `[in, units]` with its bias and one `ffn_down_exps` `[units, out]`, units
+  expert after expert unpadded, a shared expert beside them, `ffn_down.bias`
+  added once (principle 2). No gate is made up.
+- **Voice models (voice layout v1, `convert::kokoro::write`).** Each expert
+  site, named by its tensor prefix, keeps its units in expert order at their
+  true widths (`_exps`, `P.expert_feed_forward_lengths`) with its always-on
+  units as a shared expert (`_shexp`); the text encoder stands under `bert.`
+  in text-model names. Parts that cannot have an order of their own are
+  written whole.
+
+A `.mummu` pack is the other converted form: import writes every tensor at
+every stored precision (`q4`, `q8`, `f16`, `f32`; `q2` for ternary sources)
+beside the source header, and placement picks the level each weight is read
+at. A pack of a dense model is refused by the same check as a file.
+
+What the loader keeps as stored, native or converted: the k-quant blocks
+`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` and the 32-value blocks `Q4_0`, `Q5_0` run in
+their own kernels; floats (`f32`, `f16`, `bf16`) are read as floats. A type
+no kernel takes is read as floats or refused by name, never silently
+approximated.
 
 ### 4. Prove parity
 Before the model's old code is deleted, the graph must match it:
@@ -227,7 +288,7 @@ A feature is generalised when any model can use it without new code. Ask:
 ## Rules of thumb
 
 - **No user flags.** Debug output goes through the single `MUMMU_TRACE=<list>`. Tuning can be disabled with `MUMMU_AUTO=off|trace`. Placement, packing, caches and skipping have no variables: the planner and auto decide them.
-- **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. The trunk, its experts, GGUFs and packs all go through `onboard::place`. A server tells it what a request needs, how busy the machine is and when the card is someone else's; it does not decide placement itself.
+- **One placement planner.** Where a weight lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `onboard::place` over `nn::placement`, from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. Every weight's home is the host (the mapped file, for native blocks); what placement puts on a card is a copy, so taking it back needs neither an upload nor an allocation. The trunk and the pool rows are placed by the one plan, and a GGUF, a checkpoint and a pack all go through the same call. A server tells it what a request needs, how busy the machine is and when the card is someone else's; it does not decide placement itself.
 - **Every expert kind stages.** A new `ExpertExec` implements `copy_to` (or `stages_in_place`), so lookahead, the miss split and placement work for it without new code.
 - **Caches and downloads go under Mummu's managed dirs**, `persist::dir()` / `persist::models_dir()`, sized from free space (`diskcache::managed`, the pack beside the model). Hosted weights are verified by sha256.
 - **Auto judges the combination.** Each knob is judged with the earlier picks set, and the final set is judged once more; while it misses the bar, the latest lossy pick goes back to exact.
