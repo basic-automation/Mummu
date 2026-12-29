@@ -59,6 +59,22 @@ pub trait SpecCache: Sized {
     fn bytes(&self) -> u64 {
         0
     }
+    /// This state as bytes that outlive the process (warm session reopen;
+    /// see [`crate::reuse`]). `None`: this state does not persist, and the
+    /// store keeps it in memory only. The bytes must restore the state
+    /// exactly — a resumed decode is the uninterrupted one — so a state
+    /// holding anything that cannot round-trip byte for byte says `None`
+    /// rather than approximate.
+    fn persist(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Take back what [`Self::persist`] wrote, onto `device`. Called on a
+    /// fresh state of the same model; `false` (and the state untouched)
+    /// when the bytes are not this state's shape — another model's, a
+    /// truncated file, a format this build does not know.
+    fn restore(&mut self, _bytes: &[u8], _device: &burn::tensor::Device) -> bool {
+        false
+    }
 }
 
 /// Bytes of one tensor's storage.

@@ -105,6 +105,17 @@ impl QsaState {
             self.truncate(len, dim, ratio);
         }
     }
+
+    /// The keys not read back yet, for persisting the state as it stands.
+    #[must_use]
+    pub fn pending(&self) -> &[Tensor<3>] {
+        &self.pending
+    }
+
+    /// Take back keys [`Self::pending`] handed out (a restored state).
+    pub fn set_pending(&mut self, pending: Vec<Tensor<3>>) {
+        self.pending = pending;
+    }
 }
 
 fn rms_norm(x: &mut [f32], gamma: &[f32], eps: f32) {

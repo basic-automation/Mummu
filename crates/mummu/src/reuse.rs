@@ -49,6 +49,22 @@
 //! are exact continuations of each other — the invariant chunked prefill
 //! and speculative rewind already rely on). Only the chunk boundaries move,
 //! which is the same freedom `prefill_chunk_len` already exercises.
+//!
+//! Warm reopen: a store that knows its weights ([`Store::of`]) also writes
+//! each kept entry to disk — the prompt's tokens, its points, and each
+//! point's state as [`SpecCache::persist`] bytes — under a directory named
+//! for the same key as its verdict, one file per entry named by the hash
+//! of its tokens. A later process loads the entry sharing the longest
+//! prefix with a new prompt back into the store, where the same judging
+//! decides whether it may answer; the bytes restore the state exactly, so
+//! a disk resume is the in-memory resume, one restart later. Writing runs
+//! on a background thread (reading a card's KV back must not stall the
+//! request that just prefilled), entries under [`MIN_PERSIST_TOKENS`]
+//! tokens are not worth a file, and the directory is pruned to
+//! [`MAX_DISK_ENTRIES`] entries / [`MAX_DISK_BYTES`]. `MUMMU_KV_PERSIST=off`
+//! turns the disk half off; `MUMMU_AUTO=off` already turns all of reuse
+//! off. A file whose header hash, checksum, or state shape does not verify
+//! is ignored, never trusted.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -79,6 +95,15 @@ pub const MAX_POINTS: usize = 8;
 /// Hard cap on entries, whatever their measured size (a state that reports
 /// no bytes still cannot grow the store without bound).
 const MAX_ENTRIES: usize = 32;
+
+/// Shortest prompt whose state is written to disk: below this a prefill is
+/// cheaper than the file.
+const MIN_PERSIST_TOKENS: usize = 512;
+/// Entries kept on disk per store, newest first.
+const MAX_DISK_ENTRIES: usize = 8;
+/// Bytes kept on disk per store, newest first. Raw KV is large; this is a
+/// cache, not an archive.
+const MAX_DISK_BYTES: u64 = 8 << 30;
 
 /// A state and how the prompt was read into it.
 #[derive(Clone)]
@@ -186,6 +211,9 @@ pub struct Store {
     tail: AtomicUsize,
     /// What the verdict and the tail are saved under.
     key: Option<String>,
+    /// Disk entries (by token hash) already loaded into this store, so an
+    /// evicted one is not read back on the next request.
+    loaded: Mutex<std::collections::HashSet<u64>>,
 }
 
 /// What is saved of a store.
@@ -227,7 +255,7 @@ impl Store {
         if !flex {
             shelve(false, &inner);
         }
-        Self { inner, flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false), tail: AtomicUsize::new(0), key: None }
+        Self { inner, flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false), tail: AtomicUsize::new(0), key: None, loaded: Mutex::default() }
     }
 
     /// The store of the weights `id` ([`crate::auto::file_id`]) on `device`:
@@ -300,6 +328,9 @@ impl Store {
             return None;
         }
         self.learn_tail::<M::Cache>(prompt);
+        if self.verdict() != Verdict::Rejected {
+            self.load_disk(model, prompt, device);
+        }
         match self.verdict() {
             Verdict::Rejected => None,
             Verdict::Accepted => self.resume::<M::Cache>(prompt),
@@ -446,12 +477,23 @@ impl Store {
     /// Entries the new one covers (their tokens a prefix of `tokens`, every
     /// point of theirs reproducible from the new one) are replaced; the
     /// least recently used go until the store fits its budget.
-    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], mut points: Vec<(usize, Kept<C>)>) {
+    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], points: Vec<(usize, Kept<C>)>) {
+        self.keep_inner(tokens, points, true);
+    }
+
+    fn keep_inner<C: SpecCache + Send + 'static>(&self, tokens: &[u32], mut points: Vec<(usize, Kept<C>)>, to_disk: bool) {
         points.retain(|(p, _)| *p > 0 && *p <= tokens.len());
         if points.is_empty() {
             return;
         }
         points.sort_by_key(|(p, _)| *p);
+        // The disk copy, taken before the points move into the store:
+        // snapshots are handle clones, the read-back happens off-thread.
+        if to_disk && tokens.len() >= MIN_PERSIST_TOKENS && let Some(dir) = self.disk_dir() {
+            let tokens = tokens.to_vec();
+            let points: Vec<(usize, Kept<C>)> = points.iter().map(|(p, c)| (*p, Kept { cache: c.cache.snapshot(), pieces: c.pieces.clone() })).collect();
+            std::thread::spawn(move || write_disk(&dir, &tokens, &points));
+        }
         self.with::<C, _>(|es| {
             let truncatable = points.iter().all(|(_, c)| c.cache.can_truncate());
             // Merge entries this one extends: their points stay valid for it.
@@ -516,13 +558,299 @@ impl Store {
     /// Drop every kept state, keeping auto's verdict.
     pub fn forget(&self) {
         *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.drop_disk();
     }
 
     /// Forget everything (the model's weights or placement changed).
     pub fn clear(&self) {
         *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self.verdict.lock().unwrap_or_else(PoisonError::into_inner) = Verdict::Judging { passed: 0 };
+        self.drop_disk();
     }
+
+    /// Where this store's disk entries live, when it knows its weights and
+    /// the disk half is on.
+    fn disk_dir(&self) -> Option<std::path::PathBuf> {
+        if std::env::var("MUMMU_KV_PERSIST").is_ok_and(|v| v == "off" || v == "0") {
+            return None;
+        }
+        self.key.as_ref().map(|k| crate::persist::dir().join(format!("{}-kv", crate::persist::name_of(k))))
+    }
+
+    fn drop_disk(&self) {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        if let Some(dir) = self.disk_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Load the disk entry sharing the longest prefix with `prompt` into
+    /// the store (warm reopen), when it would resume further than anything
+    /// already held. The entry then faces the same verdict as an in-memory
+    /// one; nothing here answers a request by itself.
+    fn load_disk<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], device: &Device) {
+        let Some(dir) = self.disk_dir() else { return };
+        if prompt.len() < 2 {
+            return;
+        }
+        let held = self.peek::<M::Cache>(prompt).map_or(0, |r| r.at);
+        let Ok(files) = std::fs::read_dir(&dir) else { return };
+        // Scan headers only: the best entry by the resume it would give.
+        let mut best: Option<(usize, u64, std::path::PathBuf, DiskHeader)> = None;
+        for f in files.flatten() {
+            let path = f.path();
+            if path.extension().is_none_or(|e| e != "kv") {
+                continue;
+            }
+            let Some(head) = read_header(&path) else { continue };
+            if self.loaded.lock().unwrap_or_else(PoisonError::into_inner).contains(&head.hash) {
+                continue;
+            }
+            let at = head.resume_at(prompt);
+            if at > held && best.as_ref().is_none_or(|b| at > b.0) {
+                best = Some((at, head.hash, path, head));
+            }
+        }
+        let Some((_, hash, path, head)) = best else { return };
+        let Some(points) = read_entry::<M>(&path, &head, model, device) else {
+            // A file that does not verify is not read again.
+            self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(hash);
+            return;
+        };
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(hash);
+        eprintln!("[mummu] prompt reuse: warm entry of {} tokens loaded from disk", head.tokens.len());
+        self.keep_inner(&head.tokens, points, false);
+    }
+}
+
+/// FNV-1a over the tokens: an entry's name and its header's check.
+fn token_hash(tokens: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for t in tokens {
+        for b in t.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One disk entry's header: everything but the states themselves.
+struct DiskHeader {
+    hash: u64,
+    tokens: Vec<u32>,
+    truncatable: bool,
+    /// `(position, pieces, state offset, state len)` per point.
+    points: Vec<(usize, Vec<(usize, Option<usize>)>, usize, usize)>,
+    sum: u64,
+    header_len: usize,
+}
+
+impl DiskHeader {
+    /// Where a resume from this entry would land for `prompt`, by the
+    /// store's own rule.
+    fn resume_at(&self, prompt: &[u32]) -> usize {
+        let lcp = common(&self.tokens, prompt).min(prompt.len() - 1);
+        self.points
+            .iter()
+            .filter_map(|(pos, ..)| if *pos <= lcp { Some(*pos) } else if self.truncatable { Some(lcp) } else { None })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Write one entry to `dir` (background thread; best effort, atomic by
+/// rename), then prune the directory to its caps, newest kept.
+fn write_disk<C: SpecCache>(dir: &std::path::Path, tokens: &[u32], points: &[(usize, Kept<C>)]) {
+    let mut states: Vec<Vec<u8>> = Vec::with_capacity(points.len());
+    for (_, c) in points {
+        let Some(s) = c.cache.persist() else { return };
+        states.push(s);
+    }
+    let truncatable = points.iter().all(|(_, c)| c.cache.can_truncate());
+    let mut head = Vec::new();
+    head.extend_from_slice(b"MUMMUKV1");
+    head.extend_from_slice(&token_hash(tokens).to_le_bytes());
+    head.push(u8::from(truncatable));
+    head.extend_from_slice(&u32::try_from(tokens.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for t in tokens {
+        head.extend_from_slice(&t.to_le_bytes());
+    }
+    head.extend_from_slice(&u32::try_from(points.len()).unwrap_or(u32::MAX).to_le_bytes());
+    let mut offset = 0usize;
+    for ((pos, c), s) in points.iter().zip(&states) {
+        head.extend_from_slice(&(*pos as u64).to_le_bytes());
+        head.extend_from_slice(&u32::try_from(c.pieces.len()).unwrap_or(u32::MAX).to_le_bytes());
+        for (end, way) in &c.pieces {
+            head.extend_from_slice(&(*end as u64).to_le_bytes());
+            head.extend_from_slice(&way.map_or(-1i64, |w| w as i64).to_le_bytes());
+        }
+        head.extend_from_slice(&(offset as u64).to_le_bytes());
+        head.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        offset += s.len();
+    }
+    let body: Vec<u8> = states.concat();
+    head.extend_from_slice(&checksum(&body).to_le_bytes());
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{:016x}.kv", token_hash(tokens)));
+    let tmp = dir.join(format!(".tmp{}", std::process::id()));
+    let mut file = head;
+    file.extend_from_slice(&body);
+    if std::fs::write(&tmp, file).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    prune_disk(dir);
+}
+
+fn prune_disk(dir: &std::path::Path) {
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = files
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "kv"))
+        .filter_map(|f| {
+            let m = f.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), f.path()))
+        })
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut bytes = 0u64;
+    for (i, (_, len, path)) in entries.into_iter().enumerate() {
+        bytes += len;
+        if i >= MAX_DISK_ENTRIES || bytes > MAX_DISK_BYTES {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Parse a disk entry's header, verifying the token hash against the file
+/// name. Reads only the header: states are fetched by [`read_entry`].
+fn read_header(path: &std::path::Path) -> Option<DiskHeader> {
+    use std::io::Read as _;
+    // Streamed: the header is tokens and pieces, small next to the states
+    // behind it, and a scan must not read those. A header past the cap is
+    // not one of ours.
+    let mut raw = Vec::new();
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = f.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 64 << 20 {
+            return None;
+        }
+        if let Some(head) = parse_header(&raw, path) {
+            return Some(head);
+        }
+        // Not parseable yet may just be short; only the state bytes make
+        // a header long, and those start where parse_header stops.
+        if raw.len() >= 21 && &raw[..8] != b"MUMMUKV1" {
+            return None;
+        }
+    }
+    parse_header(&raw, path)
+}
+
+fn parse_header(raw: &[u8], path: &std::path::Path) -> Option<DiskHeader> {
+    struct R<'a> {
+        b: &'a [u8],
+        at: usize,
+    }
+    impl<'a> R<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let s = self.b.get(self.at..self.at.checked_add(n)?)?;
+            self.at += n;
+            Some(s)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        fn left(&self) -> usize {
+            self.b.len() - self.at
+        }
+    }
+    let mut r = R { b: raw, at: 0 };
+    if r.take(8)? != b"MUMMUKV1" {
+        return None;
+    }
+    let hash = r.u64()?;
+    if path.file_stem().is_none_or(|s| s != format!("{hash:016x}").as_str()) {
+        return None;
+    }
+    let truncatable = match r.take(1)?[0] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let n = usize::try_from(r.u32()?).ok()?;
+    if n > r.left() / 4 {
+        return None;
+    }
+    let tokens: Vec<u32> = (0..n).map(|_| r.u32()).collect::<Option<_>>()?;
+    if token_hash(&tokens) != hash {
+        return None;
+    }
+    let np = usize::try_from(r.u32()?).ok()?;
+    if np == 0 || np > MAX_POINTS {
+        return None;
+    }
+    let mut points = Vec::with_capacity(np);
+    for _ in 0..np {
+        let pos = usize::try_from(r.u64()?).ok()?;
+        if pos == 0 || pos > tokens.len() {
+            return None;
+        }
+        let npc = usize::try_from(r.u32()?).ok()?;
+        if npc > r.left() / 16 {
+            return None;
+        }
+        let mut pieces = Vec::with_capacity(npc);
+        for _ in 0..npc {
+            let end = usize::try_from(r.u64()?).ok()?;
+            let way = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            pieces.push((end, if way < 0 { None } else { Some(usize::try_from(way).ok()?) }));
+        }
+        let offset = usize::try_from(r.u64()?).ok()?;
+        let len = usize::try_from(r.u64()?).ok()?;
+        points.push((pos, pieces, offset, len));
+    }
+    let sum = r.u64()?;
+    Some(DiskHeader { hash, tokens, truncatable, points, sum, header_len: r.at })
+}
+
+/// Read and restore one disk entry's points, verifying the checksum and
+/// every state's shape against a fresh cache.
+fn read_entry<M: CausalLm + ?Sized>(path: &std::path::Path, head: &DiskHeader, model: &M, device: &Device) -> Option<Vec<(usize, Kept<M::Cache>)>> {
+    let raw = std::fs::read(path).ok()?;
+    let body = raw.get(head.header_len..)?;
+    if checksum(body) != head.sum {
+        return None;
+    }
+    let mut points = Vec::with_capacity(head.points.len());
+    for (pos, pieces, offset, len) in &head.points {
+        let bytes = body.get(*offset..offset.checked_add(*len)?)?;
+        let mut cache = model.new_cache();
+        if !cache.restore(bytes, device) {
+            return None;
+        }
+        points.push((*pos, Kept { cache, pieces: pieces.clone() }));
+    }
+    Some(points)
 }
 
 /// May a resume that moved the last logits by `kl` and took `resumed` seconds
@@ -665,6 +993,68 @@ mod tests {
         fn snapshot(&self) -> Self {
             self.clone()
         }
+        fn persist(&self) -> Option<Vec<u8>> {
+            let mut b = (self.len as u64).to_le_bytes().to_vec();
+            b.push(u8::from(self.trunc));
+            Some(b)
+        }
+        fn restore(&mut self, bytes: &[u8], _: &Device) -> bool {
+            let Some((len, [trunc])) = bytes.split_at_checked(8).and_then(|(l, t)| Some((u64::from_le_bytes(l.try_into().ok()?), t.try_into().ok()?))) else { return false };
+            self.len = len as usize;
+            self.trunc = trunc != 0;
+            true
+        }
+    }
+
+    struct ToyModel;
+    impl CausalLm for ToyModel {
+        type Cache = Toy;
+        fn new_cache(&self) -> Toy {
+            Toy { len: 0, trunc: true }
+        }
+        fn forward(&self, _: &[u32], _: usize, _: &mut Toy, _: &Device) -> burn::tensor::Tensor<2> {
+            unreachable!("nothing runs")
+        }
+        fn is_eos(&self, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// Warm reopen: an entry kept by one store is loaded from disk by the
+    /// next store of the same weights and resumes where it left off; a
+    /// corrupted file is ignored, and clearing drops the disk copy.
+    #[test]
+    fn kept_entries_survive_a_restart() {
+        let key = format!("reuse-test-{}", std::process::id());
+        let tokens: Vec<u32> = (0..600).map(|i| i % 97).collect();
+        let s = Store::with_flex(true).saved_as(key.clone());
+        s.drop_disk();
+        keep(&s, &tokens, vec![(600, Toy { len: 600, trunc: true })]);
+        let dir = s.disk_dir().expect("keyed store");
+        let file = dir.join(format!("{:016x}.kv", token_hash(&tokens)));
+        for _ in 0..200 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(file.exists(), "entry written to disk");
+        let d = crate::backend::cpu_device();
+        let mut prompt = tokens.clone();
+        prompt.push(3);
+        let s2 = Store::with_flex(true).saved_as(key.clone());
+        s2.load_disk(&ToyModel, &prompt, &d);
+        let r = s2.resume::<Toy>(&prompt).expect("warm resume");
+        assert_eq!((r.at, r.cache.len), (600, 600));
+        // Corrupt the file: a fresh store must not trust it.
+        let mut raw = std::fs::read(&file).unwrap();
+        *raw.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&file, raw).unwrap();
+        let s3 = Store::with_flex(true).saved_as(key);
+        s3.load_disk(&ToyModel, &prompt, &d);
+        assert!(s3.resume::<Toy>(&prompt).is_none(), "checksum refuses");
+        s3.clear();
+        assert!(!dir.exists(), "clear drops the disk copy");
     }
 
     /// Reads a prompt as a model that magnifies rounding does: its logits

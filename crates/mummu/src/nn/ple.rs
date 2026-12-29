@@ -799,6 +799,19 @@ impl PleConvState {
         &self.hist
     }
 
+    /// `(batch, channels, cols)` of the history.
+    #[must_use]
+    pub fn dims(&self) -> (usize, usize, usize) {
+        (self.batch, self.channels, self.cols)
+    }
+
+    /// A history taken back as it was (a restored state); `None` when the
+    /// length is not `batch * channels * cols`.
+    #[must_use]
+    pub fn from_history(batch: usize, channels: usize, cols: usize, hist: Vec<f32>) -> Option<Self> {
+        (hist.len() == batch * channels * cols).then_some(Self { hist, batch, channels, cols })
+    }
+
     /// Back to the sequence-start state.
     pub fn reset(&mut self) {
         self.hist.fill(0.0);

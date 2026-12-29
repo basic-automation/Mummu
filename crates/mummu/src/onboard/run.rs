@@ -171,6 +171,327 @@ impl SpecCache for GraphCache {
             host: Arc::clone(&self.host),
         }
     }
+
+    /// Every node's state as raw tensor bytes, in state order. Derived
+    /// constants (a DeltaNet's fused-kernel middle) are not written: they
+    /// are extracted again at first use. A tensor whose dtype has no raw
+    /// form here (bool, quantized) makes the whole state unpersistable.
+    fn persist(&self) -> Option<Vec<u8>> {
+        let mut w = PersistWriter::new();
+        w.raw(b"MGC1");
+        w.u32(u32::try_from(self.states.len()).ok()?);
+        for s in &self.states {
+            match s {
+                NodeState::Kv(kv) => {
+                    w.u8(0);
+                    w.kv(kv)?;
+                }
+                NodeState::Delta(d) => {
+                    w.u8(1);
+                    w.opt_tensor(d.conv.as_ref())?;
+                    w.opt_tensor(d.state.as_ref())?;
+                    w.opt_f32s(d.host_conv.as_deref());
+                    w.opt_f32s(d.host_state.as_deref());
+                }
+                NodeState::Conv(c) => {
+                    w.u8(2);
+                    w.opt_tensor(c.as_ref())?;
+                }
+                NodeState::Ple(p) => {
+                    w.u8(3);
+                    match &p.conv {
+                        None => w.u8(0),
+                        Some(c) => {
+                            w.u8(1);
+                            let (b, ch, cols) = c.dims();
+                            w.u64(b as u64);
+                            w.u64(ch as u64);
+                            w.u64(cols as u64);
+                            w.f32s(c.history());
+                        }
+                    }
+                    w.u32(u32::try_from(p.history.len()).ok()?);
+                    for t in &p.history {
+                        w.u32(*t);
+                    }
+                    w.u64(p.seen as u64);
+                }
+                NodeState::Memory(m) => {
+                    w.u8(4);
+                    w.kv(m)?;
+                }
+                NodeState::Index(ix) => {
+                    w.u8(5);
+                    w.f32s(&ix.raw);
+                    w.f32s(&ix.pooled);
+                    w.u32(u32::try_from(ix.pending().len()).ok()?);
+                    for t in ix.pending() {
+                        w.tensor(t)?;
+                    }
+                    match ix.shape {
+                        None => w.u8(0),
+                        Some((dim, ratio)) => {
+                            w.u8(1);
+                            w.u64(dim as u64);
+                            w.u64(ratio as u64);
+                        }
+                    }
+                }
+            }
+        }
+        Some(w.0)
+    }
+
+    fn restore(&mut self, bytes: &[u8], device: &Device) -> bool {
+        let Some(states) = restore_states(bytes, &self.states, device) else { return false };
+        self.states = states;
+        self.tap = None;
+        true
+    }
+}
+
+/// Little-endian writer for [`GraphCache::persist`].
+struct PersistWriter(Vec<u8>);
+
+impl PersistWriter {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn raw(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32s(&mut self, v: &[f32]) {
+        self.u64(v.len() as u64);
+        for x in v {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    fn opt_f32s(&mut self, v: Option<&[f32]>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.f32s(v);
+            }
+        }
+    }
+    fn tensor<const D: usize>(&mut self, t: &Tensor<D>) -> Option<()> {
+        let data = t.clone().into_data();
+        self.u8(dtype_tag(data.dtype)?);
+        self.u8(u8::try_from(D).ok()?);
+        for d in t.dims() {
+            self.u64(d as u64);
+        }
+        self.u64(data.as_bytes().len() as u64);
+        self.raw(data.as_bytes());
+        Some(())
+    }
+    fn opt_tensor<const D: usize>(&mut self, t: Option<&Tensor<D>>) -> Option<()> {
+        match t {
+            None => {
+                self.u8(0);
+                Some(())
+            }
+            Some(t) => {
+                self.u8(1);
+                self.tensor(t)
+            }
+        }
+    }
+    fn kv(&mut self, kv: &LayerKv) -> Option<()> {
+        match kv {
+            None => {
+                self.u8(0);
+                Some(())
+            }
+            Some((k, v)) => {
+                self.u8(1);
+                self.tensor(k)?;
+                self.tensor(v)
+            }
+        }
+    }
+}
+
+/// The tag [`PersistWriter::tensor`] writes for a dtype, or `None` for a
+/// dtype with no raw form here.
+fn dtype_tag(d: burn::tensor::DType) -> Option<u8> {
+    use burn::tensor::DType as D;
+    Some(match d {
+        D::F64 => 0,
+        D::F32 => 1,
+        D::Flex32 => 2,
+        D::F16 => 3,
+        D::BF16 => 4,
+        D::I64 => 5,
+        D::I32 => 6,
+        D::I16 => 7,
+        D::I8 => 8,
+        D::U64 => 9,
+        D::U32 => 10,
+        D::U16 => 11,
+        D::U8 => 12,
+        D::Bool(_) | D::QFloat(_) => return None,
+    })
+}
+
+fn dtype_of(tag: u8) -> Option<burn::tensor::DType> {
+    use burn::tensor::DType as D;
+    Some(match tag {
+        0 => D::F64,
+        1 => D::F32,
+        2 => D::Flex32,
+        3 => D::F16,
+        4 => D::BF16,
+        5 => D::I64,
+        6 => D::I32,
+        7 => D::I16,
+        8 => D::I8,
+        9 => D::U64,
+        10 => D::U32,
+        11 => D::U16,
+        12 => D::U8,
+        _ => return None,
+    })
+}
+
+/// Bounds-checked reader for [`GraphCache::restore`]: every length is
+/// checked against what is left, so a truncated or foreign file is a
+/// refusal, never a panic or a huge allocation.
+struct PersistReader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> PersistReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.at..self.at.checked_add(n)?)?;
+        self.at += n;
+        Some(s)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn count(&mut self, each: usize) -> Option<usize> {
+        let n = usize::try_from(self.u64()?).ok()?;
+        (n.checked_mul(each)? <= self.b.len() - self.at).then_some(n)
+    }
+    fn f32s(&mut self) -> Option<Vec<f32>> {
+        let n = self.count(4)?;
+        let raw = self.take(n * 4)?;
+        Some(raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect())
+    }
+    fn opt_f32s(&mut self) -> Option<Option<Vec<f32>>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => self.f32s().map(Some),
+            _ => None,
+        }
+    }
+    fn tensor<const D: usize>(&mut self, device: &Device) -> Option<Tensor<D>> {
+        let dtype = dtype_of(self.u8()?)?;
+        if usize::from(self.u8()?) != D {
+            return None;
+        }
+        let mut dims = [0usize; D];
+        let mut elems = 1usize;
+        for d in &mut dims {
+            *d = usize::try_from(self.u64()?).ok()?;
+            elems = elems.checked_mul(*d)?;
+        }
+        let want = elems.checked_mul(dtype.size())?;
+        if usize::try_from(self.u64()?).ok()? != want {
+            return None;
+        }
+        let bytes = self.take(want)?.to_vec();
+        Some(Tensor::from_data(TensorData::from_bytes_vec(bytes, dims, dtype), device))
+    }
+    fn opt_tensor<const D: usize>(&mut self, device: &Device) -> Option<Option<Tensor<D>>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => self.tensor(device).map(Some),
+            _ => None,
+        }
+    }
+    fn kv(&mut self, device: &Device) -> Option<LayerKv> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some((self.tensor(device)?, self.tensor(device)?))),
+            _ => None,
+        }
+    }
+}
+
+/// The states [`GraphCache::persist`] wrote, checked against the fresh
+/// cache's own: same count, same kind at every index.
+fn restore_states(bytes: &[u8], fresh: &[NodeState], device: &Device) -> Option<Vec<NodeState>> {
+    let mut r = PersistReader { b: bytes, at: 0 };
+    if r.take(4)? != b"MGC1" || usize::try_from(r.u32()?).ok()? != fresh.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(fresh.len());
+    for want in fresh {
+        let tag = r.u8()?;
+        out.push(match (tag, want) {
+            (0, NodeState::Kv(_)) => NodeState::Kv(r.kv(device)?),
+            (1, NodeState::Delta(_)) => NodeState::Delta(DeltaState {
+                conv: r.opt_tensor(device)?,
+                state: r.opt_tensor(device)?,
+                host_conv: r.opt_f32s()?,
+                host_state: r.opt_f32s()?,
+                middle: None,
+            }),
+            (2, NodeState::Conv(_)) => NodeState::Conv(r.opt_tensor(device)?),
+            (3, NodeState::Ple(_)) => {
+                let conv = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let (b, ch, cols) = (usize::try_from(r.u64()?).ok()?, usize::try_from(r.u64()?).ok()?, usize::try_from(r.u64()?).ok()?);
+                        Some(crate::nn::ple::PleConvState::from_history(b, ch, cols, r.f32s()?)?)
+                    }
+                    _ => return None,
+                };
+                let n = usize::try_from(r.u32()?).ok()?;
+                if n > (r.b.len() - r.at) / 4 {
+                    return None;
+                }
+                let history = (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
+                NodeState::Ple(PleState { conv, history, seen: usize::try_from(r.u64()?).ok()? })
+            }
+            (4, NodeState::Memory(_)) => NodeState::Memory(r.kv(device)?),
+            (5, NodeState::Index(_)) => {
+                let mut ix = crate::nn::qsa::QsaState { raw: r.f32s()?, pooled: r.f32s()?, ..Default::default() };
+                let n = usize::try_from(r.u32()?).ok()?;
+                if n > r.b.len() - r.at {
+                    return None;
+                }
+                ix.set_pending((0..n).map(|_| r.tensor(device)).collect::<Option<Vec<_>>>()?);
+                ix.shape = match r.u8()? {
+                    0 => None,
+                    1 => Some((usize::try_from(r.u64()?).ok()?, usize::try_from(r.u64()?).ok()?)),
+                    _ => return None,
+                };
+                NodeState::Index(ix)
+            }
+            _ => return None,
+        });
+    }
+    (r.at == bytes.len()).then_some(out)
 }
 
 /// Position tables shared by every attention node with the same `RoPE`.
@@ -2018,6 +2339,34 @@ mod chunk_tests {
 
     fn ids(n: usize) -> Vec<u32> {
         (0..n).map(|i| u32::try_from((i * 7 + 3) % 30).unwrap()).collect()
+    }
+
+    /// Warm reopen is byte-identical: a cache persisted after prefill and
+    /// restored into a fresh one decodes the next token to the same
+    /// logits, bit for bit, on every toy graph. A state of another shape
+    /// refuses the bytes.
+    #[test]
+    fn persisted_cache_resumes_byte_identical() {
+        use crate::spec::SpecCache as _;
+        let device = crate::backend::cpu_device();
+        for t in crate::onboard::toys::Toy::all() {
+            let g = t.graph(&device);
+            let prompt = ids(23);
+            let mut a = g.fresh_cache();
+            g.run_pieces(&prompt, 0, &mut a, &device, &Until::Logits, prompt.len()).ok().expect("logits");
+            let Some(bytes) = a.persist() else { continue };
+            let mut b = g.fresh_cache();
+            assert!(b.restore(&bytes, &device), "{}: restore", t.name);
+            assert_eq!(b.persist().expect("persist again"), bytes, "{}: round trip", t.name);
+            let next = [7u32];
+            let la = host(g.run_pieces(&next, prompt.len(), &mut a, &device, &Until::Logits, 1).ok().expect("logits"));
+            let lb = host(g.run_pieces(&next, prompt.len(), &mut b, &device, &Until::Logits, 1).ok().expect("logits"));
+            assert_eq!(la, lb, "{}: resumed logits", t.name);
+            let mut c = g.fresh_cache();
+            c.states.pop();
+            assert!(!c.restore(&bytes, &device), "{}: wrong shape refuses", t.name);
+            assert!(!g.fresh_cache().restore(&bytes[..bytes.len() / 2], &device), "{}: truncated refuses", t.name);
+        }
     }
 
     /// Chunked prefill is the one-shot math, on the host.
