@@ -1002,13 +1002,16 @@ mod tests {
     /// Feed `text` byte-prefix by byte-prefix: every prefix must be
     /// admitted, which is the property decoding relies on.
     fn admits_all(schema: &Schema, text: &str) -> bool {
+        // One machine fed once per byte: at step n the syntax state covers
+        // prefix[..n - 1], so only the new byte is applied. (Replaying the
+        // whole prefix onto the carried state double-applied every earlier
+        // byte and rejected any valid text at its second `{`.)
         let mut syntax = Json::new();
         (0..=text.len()).all(|n| {
-            let prefix = &text.as_bytes()[..n];
-            let mut probe = syntax;
-            let ok = prefix.iter().all(|&b| probe.step(b));
-            syntax = probe;
-            ok && schema.feasible(&schema.root, &parse_partial(prefix))
+            if n > 0 && !syntax.step(text.as_bytes()[n - 1]) {
+                return false;
+            }
+            schema.feasible(&schema.root, &parse_partial(&text.as_bytes()[..n]))
         })
     }
 
