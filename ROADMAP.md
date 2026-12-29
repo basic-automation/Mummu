@@ -8302,6 +8302,8 @@
   everywhere: speech by words understood, text by answers, search by ranking, with closeness to a
   reference only as a diagnostic. The speech tests do it and a question check exists for text since
   28 Dec; the regular speed session still reports perplexity. Done means the nightly table shows
+  questions for text and ranking for search.
+- [x] **One in-place write for every kind of request state, tested by one loop.** Found 22 Dec 2026
   questions for text and ranking for search. (2026-12-29: the session is wired for it —
   `bench/compete.sh` round 1 asks each text model the question sets (`QUESTIONS`, default the rank
   scratch file) through the tuned graph and the table's quality row is `questions_pct` right
@@ -8316,7 +8318,12 @@
   session, and the two recurrent ones wrote to a new buffer, so later requests on CUDA decoded from
   the previous request's state. #157 fixed the fault and gave every kind of state one in-place
   write. Still worth confirming: one reuse test that loops over every kind of state a graph can
-  hold.
+  hold. *(2026-12-29: `reseeding_a_slot_replaces_every_kind_of_state` in `onboard/tests.rs` loops
+  every toy plus the cross-attention decoder — seed a slot from one prompt, step it, reseed the
+  same slot from a shorter different prompt (a different memory for the decoder), and require the
+  steps to match the second prompt's own dynamic continuation; it asserts all six kinds — Kv,
+  Delta, Conv, Ple, Memory, Index — were exercised, so a new kind cannot slip in untested. Written,
+  not run: testing before release.)*
 - [ ] **One draft-head builder.** Qwen3.5 and the Qwen4 family had separate builders for their
   drafting layer over the same `MtpInput` block. The loader reads `nextn` and `mtp.*` names since
   #168; check that one builder remains, and test a dense-trunk Qwen3.5 drafting layer converted to

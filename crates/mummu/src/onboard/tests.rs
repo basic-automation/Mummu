@@ -164,6 +164,83 @@ fn a_decoder_over_a_memory_steps_statically_as_it_does_dynamically() {
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
 
+/// Reseeding a slot that already ran another request replaces every kind
+/// of state the graph holds, in place: the second request decodes from its
+/// own prefill, never the first one's. This is the fault of 22 Dec 2026 —
+/// the recurrent kinds seeded into a new buffer, so a parked session's
+/// recorded graphs kept reading the previous request's state. One loop over
+/// every toy (and the cross-attention decoder, whose memory is reseeded
+/// with a different one), asserting at the end that all six kinds were
+/// actually exercised, so a new kind cannot slip in untested.
+#[test]
+fn reseeding_a_slot_replaces_every_kind_of_state() {
+    use burn::tensor::{Int, TensorData};
+    use super::ir::StateKind;
+    // The tensor DeltaNet path on both sides, as in graph_tests: the fused
+    // host step is a different evaluation order, not a different state.
+    struct RestoreFused;
+    impl Drop for RestoreFused {
+        fn drop(&mut self) {
+            crate::flex::gdn::force_disable(false);
+        }
+    }
+    let _serial = crate::flex::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::flex::gdn::force_disable(true);
+    let _restore = RestoreFused;
+    let device = crate::backend::cpu_device();
+    let memory = |flip: bool| {
+        let v: Vec<f32> = (0u8..=255).cycle().take(16 * 64).enumerate().map(|(i, x)| (f32::from(x) - 128.0) / 128.0 * if (i % 3 == 0) == flip { 1.0 } else { -0.5 }).collect();
+        Tensor::<3>::from_data(TensorData::new(v, [1, 16, 64]), &device)
+    };
+    let mut graphs: Vec<(String, super::Graph, bool)> = Toy::all().into_iter().map(|t| (t.name.to_string(), t.graph(&device), false)).collect();
+    graphs.push(("halves-decoder".to_string(), Toy::halves()[1].graph(&device), true));
+    let (prompt_a, prompt_b, steps) = (&[3u32, 14, 15, 9, 26, 5, 11, 19, 23][..], &[31u32, 4, 18, 27, 8][..], [42u32, 7]);
+    let mut seen: Vec<StateKind> = Vec::new();
+    for (name, g, cross) in &graphs {
+        if !g.static_form_ok(&device) {
+            continue;
+        }
+        for kind in &g.state {
+            if !seen.contains(kind) {
+                seen.push(*kind);
+            }
+        }
+        let prefill = |prompt: &[u32], flip: bool| {
+            let mut cache = g.fresh_cache();
+            if *cross {
+                g.set_memory(&mut cache, &memory(flip));
+            }
+            let _ = g.forward(prompt, 0, &mut cache, &device);
+            cache
+        };
+        let step = |st: &mut super::static_step::GraphStatic, tok: u32, pos: usize| {
+            let int = |v: i32| Tensor::<1, Int>::from_data(TensorData::new(vec![v], [1]), (&device, crate::backend::int_dtype(&device)));
+            let tokens = int(i32::try_from(tok).unwrap()).reshape([1, 1]);
+            let positions = int(i32::try_from(pos).unwrap());
+            let len = st.kv_bucket(pos + 1);
+            host(g.step_static(&tokens, &positions, st, len))
+        };
+        // The first request fills the slot and advances it.
+        let mut st = g.new_static(1, 64, &device);
+        g.seed_static_states(&mut st, 0, &prefill(prompt_a, false).states);
+        let _ = step(&mut st, steps[0], prompt_a.len());
+        // The second request reseeds the same slot; its steps must match
+        // its own dynamic continuation, state kind by state kind.
+        let mut cache_b = prefill(prompt_b, true);
+        g.seed_static_states(&mut st, 0, &cache_b.states);
+        for (i, &tok) in steps.iter().enumerate() {
+            let pos = prompt_b.len() + i;
+            let want = host(g.forward(&[tok], pos, &mut cache_b, &device));
+            let got = step(&mut st, tok, pos);
+            let far = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(far < 1e-4, "{name} step {i}: reseeded slot drifts {far} from its own prefill");
+        }
+    }
+    for kind in [StateKind::Kv, StateKind::Delta, StateKind::Conv, StateKind::Ple, StateKind::Memory, StateKind::Index] {
+        assert!(seen.contains(&kind), "no toy exercised {kind:?} state in the reseed loop");
+    }
+}
+
 /// A real language model (`MUMMU_OLMOE_GGUF`) against the plain forward:
 /// a prompt and greedy steps fed from its argmax.
 #[test]
