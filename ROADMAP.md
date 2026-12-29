@@ -10481,8 +10481,15 @@
   Reproduced on the loader branch alone; a bisect was started and no result was recorded. Much has
   changed since: OLMoE is within 0.45 to 1.4% of llama.cpp's perplexity, and its rounding fault is
   fixed. Repeat the f32 comparison once on main and close it.
-- [ ] **Shown precision of native experts.** ClusterView labelled native weights as F32 because it
-  read the placeholder's type. Reporting only; check on main.
+- [x] **Shown precision of native experts.** ClusterView labelled native weights as F32 because it
+  read the placeholder's type. Reporting only; check on main. (2026-12-29: ClusterView is gone with
+  the cluster layers and no UI label reads a param's dtype on main; the label that remains is an
+  expert's tier. It was frozen at construction, so it went stale when the weights-precision knob
+  moved a native site between native, f32 and Q8, and a device copy kept its home's native label
+  over materialized floats; `precision_of` also called half weights F32. `DeviceExpert::tier` and
+  `PlainExpert::tier` now read the precision live from the gate/up weight — native site first, never
+  the placeholder — and half is shown as F16. Test written, not run:
+  `a_native_experts_shown_precision_is_its_blocks_not_its_placeholder`.)
 - [x] **Tried, not kept: the K-blocked layout for the packed down projection (52bc0cc, 13
   December).** One copy, bit-identical, 32 tests passed. Medians in microseconds, old / new: qwen2.5
   down 234 / 230 whole and 134 / 126 for a quarter of the rows; up 137 / 144 and 89 / 83; OLMoE down
