@@ -318,14 +318,17 @@ impl Weights for FileWeights<'_> {
     fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String> {
         let mut out = Vec::with_capacity(layers.len());
         for &l in layers {
-            // What they read: the table's may be narrower.
-            let hidden = self.wants.get(&format!("blk.{l}.ffn_gate_exps.weight")).map_or(0, |w| w.dims[0]);
+            // What they read: the table's may be narrower. Gate and up may
+            // lie in one fused bank (Gemma 4's mixture).
+            let fused = !self.places.contains_key(&format!("blk.{l}.ffn_gate_exps.weight"));
+            let bank = if fused { "ffn_gate_up_exps.weight" } else { "ffn_gate_exps.weight" };
+            let hidden = self.wants.get(&format!("blk.{l}.{bank}")).map_or(0, |w| w.dims[0]);
             let hidden = usize::try_from(hidden).map_err(|e| e.to_string())?;
             // A draft layer may have a prefix of its own.
-            let gate = &self.f.tensors[self.places[&format!("blk.{l}.ffn_gate_exps.weight")].0].name;
+            let gate = &self.f.tensors[self.places[&format!("blk.{l}.{bank}")].0].name;
             let layer = gate.split_once(".ffn_").ok_or_else(|| format!("'{gate}' names no layer"))?.0;
             out.push(super::bank::expert_row(self.f, layer, n, hidden, act, self.repack)?);
-            for p in ["gate", "up", "down"] {
+            for p in if fused { &["gate_up", "down"][..] } else { &["gate", "up", "down"][..] } {
                 let at = self.places[&format!("blk.{l}.ffn_{p}_exps.weight")].0;
                 self.step(self.f.tensors[at].byte_len());
             }
@@ -509,7 +512,19 @@ impl Weights for Made {
         let mut out = Vec::new();
         for l in layers {
             let bank = |p: &str| self.stored(&format!("blk.{l}.ffn_{p}_exps.weight"));
-            let banks = [bank("gate")?, bank("up")?, bank("down")?];
+            let banks = match bank("gate") {
+                Ok(gate) => [gate, bank("up")?, bank("down")?],
+                // Gate and up in one bank: each expert's gate units, then up.
+                Err(_) => {
+                    let (d, v) = bank("gate_up")?;
+                    let half = |h: usize| {
+                        let unit = v.len() / (2 * n);
+                        let kept: Vec<f32> = (0..n).flat_map(|e| v[(e * 2 + h) * unit..(e * 2 + h + 1) * unit].iter().copied()).collect();
+                        (vec![d[0], d[1] / 2, d[2]], kept)
+                    };
+                    [half(0), half(1), bank("down")?]
+                }
+            };
             let one = |e: usize| {
                 let [gate, up, down] = [0, 1, 2].map(|p| {
                     let (d, v) = &banks[p];

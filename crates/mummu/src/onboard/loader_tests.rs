@@ -2144,7 +2144,7 @@ fn ungated_layer(d: &Device, within: f64) {
                 top_k,
                 by: By::Router(Router {
                     linear: crate::nn::linear_from(tensor(&router, [hidden, e]), Some(crate::import::device_tensor(router_bias.clone(), [e], d))),
-                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false, off: Vec::new() },
+                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false, off: Vec::new() }, scale: None, per_expert: None, eps: 0.0,
                 }),
             },
         };
@@ -2313,10 +2313,10 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
                 width: 32,
                 experts: 4,
                 top_k: 4,
-                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
+                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false, scaled: false }),
                 act: crate::nn::Activation::Gelu,
                 shared: Some(super::features::SharedExpert { width: 8, count: 1, gated: false }),
-                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
+                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }), beside: None,
             };
         }
         t.x.expert_widths = vec![vec![4, 12, 8, 8], vec![16, 4, 8, 4]];
@@ -2515,10 +2515,10 @@ fn uneven_encoder(top_k: usize) -> Toy {
             width: w.iter().sum(),
             experts: 4,
             top_k,
-            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
+            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false, scaled: false }),
             act: crate::nn::Activation::Gelu,
             shared: Some(super::features::SharedExpert { width: 12, count: 1, gated: false }),
-            ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
+            ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }), beside: None,
         };
     }
     t.x.expert_widths = widths;
