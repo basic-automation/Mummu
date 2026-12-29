@@ -9252,12 +9252,16 @@
   merged without: a picture model in 16-bit on a full card, the idle prompt-batch race in a live
   server, attention picks on other models than Qwen, the speed gain of #205, and proof that some new
   tests fail without their fix. #222's own speed is also unmeasured.
-- [ ] **Give rows back by an exact choice, not by seconds per byte.** Proved in the proofs
+- [x] **Give rows back by an exact choice, not by seconds per byte.** Proved in the proofs
   repository: `shed` in nn/placement.rs takes the least loss per byte first, which can send one big
   row home where a small one was enough (example: five times the loss), and it does not price
   crossings, so it can leave a hole in a run of layers. Still so on main 4d797cb8. Fix: solve it
   with the same chain solver, options "stay" and "home"; or first drop what the last item made
-  unnecessary.
+  unnecessary. Done 2026-12-29 by the proofs-recommendations item above: both `shed` paths are the
+  exact solve now — `place_chain` with "stay"/"home" options where the trunk is placed, so a part
+  sent home between two on the device is charged its crossings, and the plain knapsack over the
+  same groups elsewhere, the free `shed` included. This tick is only true once that change is on
+  main.
 - [ ] **Remember an amount of card memory that failed.** `onboard/place.rs` halves the extra room it
   learned from running out after every 8 clean requests, even below an amount that is known to fail,
   so steady long prompts fail again for good every second step (proof: halving_forgets_the_need;
