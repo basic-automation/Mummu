@@ -718,6 +718,14 @@ pub struct Tuning {
     launches: Launches,
     /// The captured step was on already: only its launches are raced.
     on: bool,
+    /// A model split across devices batches on the static step whatever a
+    /// one-sequence race says (several sequences share each host layer's
+    /// weight read), so the race's speed leg does not decide here. Its
+    /// quality leg still does: the loss is measured, entered in the ledger
+    /// like any other, and a step that does not fit beside the model's
+    /// other choices goes off. Forcing it on without that check was one of
+    /// the losses the shared budget did not count (roadmap, 23 Dec 2026).
+    forced: bool,
 }
 
 /// Why a piece ended early.
@@ -743,7 +751,12 @@ impl Tuning {
     pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
         let key = verdict_key(id, cut_of(g, device), device);
         let ledger = Ledger::of(id, device);
-        if let Some(on) = saved(&key, &ledger) {
+        // Split across devices: the step batches whatever the race says
+        // ([`Self::forced`]). A saved "off" may only mean one sequence was
+        // slower, with no loss measured, so it does not settle a split
+        // model: race again and let the quality leg decide.
+        let forced = g.leaves(device);
+        if let Some(on) = saved(&key, &ledger).filter(|on| *on || !forced) {
             // With every expert on the card this takes milliseconds, and the
             // step can then be recorded whole from the first request on. A
             // split model's is settled by its first steps.
@@ -754,20 +767,22 @@ impl Tuning {
             let framed = crate::persist::read(&launches_key(&key)).map(|v| v.trim() == "1");
             set_framed(g, framed.unwrap_or(true));
             let open = on && framed.is_none() && crate::nn::kquant_gpu::supported(device) && g.nodes.iter().any(|n| matches!(n.block, Block::Experts(_)));
-            return if open { Err(Self::new(key, ledger, prompt, steps, device, true)) } else { Ok(StaticVerdict { on, tok_s: None, cached: true }) };
+            return if open { Err(Self::new(key, ledger, prompt, steps, device, true, forced)) } else { Ok(StaticVerdict { on, tok_s: None, cached: true }) };
         }
         g.static_on.store(true, Ordering::Relaxed);
         let ok = g.static_ok(device);
-        g.static_on.store(false, Ordering::Relaxed);
+        // A split model batches meanwhile; the race still measures what
+        // that costs and can turn it off ([`Self::decide`]).
+        g.static_on.store(forced && ok, Ordering::Relaxed);
         if !ok {
             crate::persist::write(&key, "0");
             return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
         }
         eprintln!("[mummu] static decode step: racing ordinary vs captured");
-        Err(Self::new(key, ledger, prompt, steps, device, false))
+        Err(Self::new(key, ledger, prompt, steps, device, false, forced))
     }
 
-    fn new(key: String, ledger: Ledger, prompt: &[u32], steps: usize, device: &Device, on: bool) -> Self {
+    fn new(key: String, ledger: Ledger, prompt: &[u32], steps: usize, device: &Device, on: bool, forced: bool) -> Self {
         Self {
             key,
             ledger,
@@ -781,6 +796,7 @@ impl Tuning {
             last: Default::default(),
             launches: Launches::default(),
             on,
+            forced,
         }
     }
 
@@ -842,14 +858,15 @@ impl Tuning {
     /// there is more to do. `stop` is asked at every token; once it says so
     /// the piece is dropped, to be run again, and the finished pairs stay.
     /// `g` is on the ordinary step whenever this returns without a verdict,
-    /// unless a saved one had the captured step on.
+    /// unless a saved one had the captured step on, or the model is split
+    /// and batches on it meanwhile ([`Self::forced`]).
     ///
     /// # Errors
     /// A decode fails: the step stays off and nothing is cached.
     pub fn advance(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<Option<StaticVerdict>, String> {
         g.static_on.store(true, Ordering::Relaxed);
         let r = self.piece(g, stop);
-        if !matches!(r, Ok(Some(_))) && !self.on {
+        if !matches!(r, Ok(Some(_))) && !self.on && !self.forced {
             g.static_on.store(false, Ordering::Relaxed);
         }
         match r {
@@ -976,8 +993,10 @@ impl Tuning {
         if self.d.is_empty() {
             eprintln!("[mummu] static decode step off: every sampled text ended early, nothing to time");
             // Not a verdict: nothing is cached, and the next load races again.
-            g.static_on.store(false, Ordering::Relaxed);
-            return Ok(Some(StaticVerdict { on: false, tok_s: None, cached: false }));
+            // A split model keeps batching meanwhile, its loss still
+            // unmeasured; the next load's race is the one that enters it.
+            g.static_on.store(self.forced, Ordering::Relaxed);
+            return Ok(Some(StaticVerdict { on: self.forced, tok_s: None, cached: false }));
         }
         let r = Race::judge(&self.d, &self.c, NOISE_FLOOR);
         let (text, dyn_ids, st_ids) = &self.last;
@@ -1016,7 +1035,10 @@ impl Tuning {
         let loss = crate::auto::charged(lost);
         // Inside one sigma of a resolved sample: as good.
         let tie = lost.1 <= crate::auto::RESOLVED_SIGMA && lost.0 <= lost.1;
-        let on = self.ledger.fits(CAPTURED_STEP, loss) && r.captured_wins() && (tie || loss <= 0.0 || crate::auto::take_faster(r.ratio - 1.0, Some(loss), 0.0));
+        // A split model batches on the step whatever one sequence timed
+        // ([`Self::forced`]); only the budget can turn it off, and its
+        // loss is entered either way.
+        let on = self.ledger.fits(CAPTURED_STEP, loss) && (self.forced || (r.captured_wins() && (tie || loss <= 0.0 || crate::auto::take_faster(r.ratio - 1.0, Some(loss), 0.0))));
         crate::persist::write(&self.key, &if on { format!("1 {loss}") } else { "0".to_string() });
         self.ledger.debit(CAPTURED_STEP, if on { loss } else { 0.0 });
         on
@@ -1142,6 +1164,7 @@ mod race_tests {
             last: Default::default(),
             launches: Launches::default(),
             on: false,
+            forced: false,
         }
     }
 
@@ -1191,6 +1214,30 @@ mod race_tests {
         // Refused: it is not in use and loses nothing.
         assert!(!t.decide(&Race::judge(&[1.0; 5], &[2.0; 5], 0.01), (0.0, 0.0)));
         assert!(!t.ledger.entries().contains_key(CAPTURED_STEP));
+    }
+
+    /// A split model batches on the static step whatever one sequence
+    /// timed, but the step is not free: its loss is measured and entered,
+    /// and one that does not fit beside the other choices goes off. Before
+    /// this, the server switched it on and cancelled the race, so the loss
+    /// was never counted (roadmap, 23 Dec 2026).
+    #[test]
+    fn a_split_models_step_is_counted_even_though_it_batches_anyway() {
+        let slower = Race::judge(&[1.0; 5], &[2.0; 5], 0.01);
+        let mut t = race("static-split");
+        t.forced = true;
+        // One sequence slower, a real loss: on anyway, and entered.
+        assert!(t.decide(&slower, (0.02, 0.0)));
+        assert_eq!(t.ledger.entries()[CAPTURED_STEP], 0.02);
+        assert_eq!(saved(&t.key, &t.ledger), Some(true));
+        // The others spend the budget: the same step no longer fits, and
+        // batching does not overrule that.
+        t.ledger.debit(KNOBS, 0.02);
+        assert!(!t.decide(&slower, (0.02, 0.0)));
+        assert!(!t.ledger.entries().contains_key(CAPTURED_STEP));
+        // Unforced, the slower step was never on in the first place.
+        let t = race("static-split-unforced");
+        assert!(!t.decide(&slower, (0.0, 0.0)));
     }
 
     #[test]

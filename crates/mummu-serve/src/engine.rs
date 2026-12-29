@@ -634,16 +634,19 @@ fn load_any(
             });
         }
     };
-    let mut racing = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue).unwrap_or_else(|e| {
+    let racing = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue).unwrap_or_else(|e| {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
         mummu::auto::Races::default()
     });
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
-    // weight read, which is where a split model's token goes.
+    // weight read, which is where a split model's token goes. The race is
+    // not cancelled, though: it still measures what the step loses, enters
+    // it in the shared quality ledger, and turns the step off if it does
+    // not fit beside the model's other choices. Switching it on unchecked
+    // was a loss the budget never counted.
     if lm.graph.leaves(device) {
         lm.graph.static_on().store(true, SeqCst);
-        racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
 }

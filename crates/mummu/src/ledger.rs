@@ -12,11 +12,24 @@
 //! repeated race replaces its own. The losses are also saved with the
 //! choices themselves, and a choice that no longer fits beside the others
 //! is judged again before it is used.
+//!
+//! Every entry is a loss against Mummu's own exact path. The gap between
+//! that path and llama.cpp on the same file is not an entry: it is measured
+//! per model by `examples/xkl` and assumed parity within its sigma (see
+//! [`crate::auto::QUALITY_BUDGET`]), so a model whose exact path is worse
+//! than llama.cpp's spends budget nobody entered. That, and the forced
+//! precision drop in [`LEVELS`], are the two losses still outside this
+//! ledger (roadmap, 23 Dec 2026).
 
 use crate::auto::QUALITY_BUDGET;
 use std::collections::BTreeMap;
 
-/// The level the weights of a file with several run at.
+/// The level the weights of a file with several run at, below the best one
+/// this machine can hold. The drop to that best level itself, when the
+/// exact weights do not fit, is not entered here: the race's baseline is
+/// the best level, so nothing measures exact against it. That forced loss
+/// is still uncounted (roadmap, 23 Dec 2026); entering it wants a judge
+/// run of the exact weights somewhere they do fit, e.g. a host copy.
 pub const LEVELS: &str = "levels";
 /// Where the weights of a model that does not fit the card run.
 pub const PLACEMENT: &str = "placement";
