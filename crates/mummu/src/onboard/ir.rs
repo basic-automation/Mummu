@@ -44,9 +44,10 @@ pub enum AttnKind {
     /// The same over the keys and values the attention that owns the state
     /// made of this call's rows: it has no projection for either.
     Borrowed,
-    /// Full bidirectional, no cache (encoders): turned by the node's
-    /// `rope` where it has one (nomic-bert), plain where positions were
-    /// learned into the rows.
+    /// Bidirectional, no cache (encoders): turned by the node's `rope`
+    /// where it has one, its `window` then reaching half its width either
+    /// side (Gemma's embedding model) and full where it has none
+    /// (nomic-bert); plain where positions were learned into the rows.
     Bidirectional,
     /// The same with every row's q and k rotated by the cosines and sines of
     /// two inputs beside the main one ([`Block::Side`]), `[1, t, head]`.

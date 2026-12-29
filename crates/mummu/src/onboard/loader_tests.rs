@@ -150,7 +150,7 @@ fn answers(g: &Graph, plain: bool) -> Vec<f32> {
 fn encoders_are_found_and_built_like_any_model() {
     let _path = steady();
     let [enc, dec] = Toy::halves();
-    for t in [Toy::sentence(), Toy::shared(), Toy::rotary_encoder(), enc, dec] {
+    for t in [Toy::sentence(), Toy::shared(), Toy::embedding(), Toy::rotary_encoder(), enc, dec] {
         let path = t.file(false);
         let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
         assert_eq!(told(&x), told(&t.x), "{}", t.arch);

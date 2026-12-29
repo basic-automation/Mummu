@@ -229,6 +229,22 @@ impl Toy {
         t
     }
 
+    /// [`Self::windowed`] read both ways as an encoder: Gemma's embedding
+    /// model, its windows reaching half their width either side, hidden
+    /// states out and no head.
+    pub fn embedding() -> Self {
+        let mut t = Self { arch: "gemma-embedding", ..Self::windowed() };
+        t.x.causal = false;
+        t.x.output = Output::Hidden;
+        t.x.caps.logits = None;
+        for l in &mut t.x.layers {
+            if let FeedForward::Routed { act, .. } = &mut l.ffn {
+                *act = Activation::GeluTanh;
+            }
+        }
+        t.endless()
+    }
+
     /// The same with bounded scores, no norms on q and k, one rotation, and
     /// every other layer over the whole text.
     pub fn capped() -> Self {

@@ -8105,6 +8105,11 @@
   - [ ] Gemma 3n: several parallel residuals, low-rank paths past its layers and gates that keep
     only the largest activations.
   - [ ] Gemma's embedding model: attention windows that reach both ways.
+    *(2026-12-29, still open: `gemma-embedding` now loads as Gemma 3's trunk read both ways —
+    rotary rows, no cache, its window reaching half its width either side (`both_ways_mask`),
+    padding masked as keys; synthetic toy + mask tests written, not run. Left: a real file
+    compared with the original, its dense projection head and pooling, and the Hugging Face
+    directory form, whose sliding window is still refused there.)*
   - [ ] Gemma 4's own mixture version: refused when Gemma support landed.
   - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel. (2026-12-29:
     the format computes now — type 39 read, dequantized, and dotted natively on the processor
