@@ -805,11 +805,16 @@ fn voice(spec: &ModelSpec) -> Result<Arc<Template>, String> {
     let Some(file) = spec.file.as_ref().filter(|_| spec.task() == Task::Generate) else {
         return template(spec.architecture).map(Arc::new);
     };
-    let mut voices = VOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, t)) = voices.iter().find(|(f, _)| Arc::ptr_eq(f, file)) {
+    if let Some((_, t)) = VOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(f, _)| Arc::ptr_eq(f, file)) {
         return Ok(Arc::clone(t));
     }
+    // Compiled outside the lock, then kept: whoever else asks meanwhile
+    // does not wait on a template compile.
     let t = Arc::new(own_voice(spec.architecture, &spec.name, file));
+    let mut voices = VOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, kept)) = voices.iter().find(|(f, _)| Arc::ptr_eq(f, file)) {
+        return Ok(Arc::clone(kept));
+    }
     voices.retain(|(f, _)| Arc::strong_count(f) > 1);
     voices.push((Arc::clone(file), Arc::clone(&t)));
     Ok(t)

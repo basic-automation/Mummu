@@ -7012,8 +7012,31 @@
   The last recorded one covered 08bd196 to 0eab5c8 (24 to 25 December: 13 findings, all 13 held).
   Not reviewed that way since: v0.9.0, #237 to #267, and #270 and #272 as a whole. Done means a
   review of 0eab5c8 to current main with its findings on the follow-up list.
-- [ ] **Two older doubts from reviews.** `styled.rs:287` may panic if 8-bit is dropped for a later
+- [x] **Two older doubts from reviews.** `styled.rs:287` may panic if 8-bit is dropped for a later
   stack but kept for the first one (not confirmed). Look also for other locks that are held across
+  the thread pool, the cause of two freezes. *(2026-12-29, done: the panic was real inside one
+  stack — `ResStack::host()` checked only the first conv while `fwd_tm` expects every conv's 8-bit
+  weights — fixed by M-379 (a part-quantised stack runs float whole), with the across-stacks leg
+  covered by M-438's test; this tick is true once those merge. The lock audit read every
+  `lock`/`read`/`write`/`get_or_init` site in `crates/*/src` against the two freeze shapes (#153:
+  a global lock across parallel expert loops; #233: a weight lock held while unpacking on the pool,
+  whose waiting worker takes up work needing the same lock). Already safe, by the
+  make-outside-the-lock pattern: `Site::materialized`, `Site::coarse`, precision `set_mode`, flex
+  registry `resolve`, head `meta_for`, attention/linear verdict caches, grain/ways state, the
+  panel buffers (`try_lock`), `kquant_shared` work (`try_lock`), and `init::once`'s existing users.
+  Held deliberately and not re-entered by pool tasks: `Home`'s turn (one stream at a time), the
+  judge's `more` lock (it also guards the exact-knob draw), batch/capture input locks, discovery's
+  per-folder read, the status `/proc` lock. Fixed here, all make-outside-then-store: `Laid::words`
+  (parallel layout was inside `get_or_init`), grouped/packed shared acts and conv `wsum` (now
+  `init::once`), conv float taps (reload was under the write lock; a `let_go` during the reload
+  still wins, by epoch), the shared-GPU shader pipes (compile was under the lock), Whisper's `asr`
+  (load was under the lock; `forget_asr` during it still wins, by generation), and the server's
+  voice templates (compile was under the lock). Two makers at once now waste work instead of
+  waiting, as with the earlier fixes. Test
+  `a_slow_reload_neither_blocks_nor_undoes_let_go` written, not run (testing before release);
+  the audit is by reading, so a lock shape nobody wrote down as a lock (a channel, a team wait)
+  is outside what it can promise.)*
+- [ ] **A warning in the edits of the placement code.** The plans of 25 December named conditions
   the thread pool, the cause of two freezes.
 - [x] **A warning in the edits of the placement code.** The plans of 25 December named conditions
   that still count for whoever continues: moves between requests must use the same use counts, or

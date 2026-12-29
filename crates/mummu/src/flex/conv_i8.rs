@@ -225,7 +225,7 @@ impl QConv1d {
 
     /// See the field.
     fn wsum(&self) -> &[f32] {
-        self.wsum.get_or_init(|| {
+        crate::init::once(&self.wsum, || {
             let (ci, cip, cop) = (self.ci, self.cip, self.co_padded());
             let mut sums = vec![0.0f32; cop * ci];
             for o in 0..self.co {

@@ -76,21 +76,24 @@ pub fn whisper_dir() -> Option<PathBuf> {
 }
 
 /// [`asr`]'s; `None`: not looked for yet.
-static ASR: Mutex<Option<Option<Arc<Whisper>>>> = Mutex::new(None);
+/// The generation counts `forget_asr`s, so a load that started before one
+/// does not put the model back after it.
+static ASR: Mutex<(u64, Option<Option<Arc<Whisper>>>)> = Mutex::new((0, None));
 
 /// Let go of [`asr`]'s Whisper (~170 MiB) once a clip is judged; the next
 /// caller loads it again. Whoever still holds it keeps it.
 pub(crate) fn forget_asr() {
     let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if matches!(*w, Some(Some(_))) {
-        *w = None;
+    w.0 += 1;
+    if matches!(w.1, Some(Some(_))) {
+        w.1 = None;
     }
 }
 
 /// What [`asr`] would take: its weights and, about as much again, what it
 /// computes on 30 s of audio. 0 without one, or with it loaded.
 pub(crate) fn asr_bytes() -> u64 {
-    if ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
+    if ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.is_some() {
         return 0;
     }
     whisper_dir().and_then(|d| std::fs::metadata(d.join("model.safetensors")).ok()).map_or(0, |m| 2 * m.len())
@@ -101,12 +104,21 @@ pub(crate) fn asr_bytes() -> u64 {
 /// disables it.
 #[must_use]
 pub fn asr() -> Option<Arc<Whisper>> {
-    let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    w.get_or_insert_with(|| {
-        if std::env::var("MUMMU_ASR").is_ok_and(|v| v == "off" || v == "0") {
-            return None;
-        }
-        let dir = whisper_dir()?;
+    let (generation, kept) = {
+        let w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (w.0, w.1.clone())
+    };
+    if let Some(kept) = kept {
+        return kept;
+    }
+    // Loaded outside the lock: loading unpacks weights on the pool, and a
+    // worker waiting in it may take up work that asks for this same model
+    // — held across that, the lock is the freeze of 2026-12-25. Two that
+    // load at once waste the work, no more; a `forget_asr` during the
+    // load still wins, and the verdict (loaded or not) is kept as before.
+    let loaded = if std::env::var("MUMMU_ASR").is_ok_and(|v| v == "off" || v == "0") {
+        None
+    } else if let Some(dir) = whisper_dir() {
         match Whisper::load(&dir, &crate::backend::cpu_device()) {
             Ok(w) => Some(Arc::new(w)),
             Err(e) => {
@@ -114,8 +126,14 @@ pub fn asr() -> Option<Arc<Whisper>> {
                 None
             }
         }
-    })
-    .clone()
+    } else {
+        None
+    };
+    let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if w.0 == generation && w.1.is_none() {
+        w.1 = Some(loaded.clone());
+    }
+    w.1.clone().unwrap_or(loaded)
 }
 
 /// Transcript of mono `pcm` at `rate` Hz (resampled to 16 kHz; split into
