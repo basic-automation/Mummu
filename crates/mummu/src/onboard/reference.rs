@@ -10,7 +10,7 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 use super::ir::{AttnKind, Block, Graph, Head};
 use super::run::{GraphCache, NodeState, PleState};
 use crate::models::CausalLm;
-use crate::nn::{ExpertWeights, PositionTables, band_mask, causal_mask};
+use crate::nn::{ExpertWeights, PositionTables, band_mask, both_ways_mask, causal_mask};
 
 /// A graph, run the plain way.
 pub struct Reference<'a>(pub &'a Graph);
@@ -188,12 +188,15 @@ impl Reference<'_> {
                     let d = gate.dims()[2];
                     l.norm.forward(crate::nn::linear(&l.up, gate.mul(x(1).narrow(2, l.start, d))))
                 }
-                Block::Attn { attn, kind: AttnKind::Bidirectional, shape, rope: Some(rope), had, .. } => {
-                    // Turned both ways, no cache and no mask: the plain
-                    // forward of a rotary encoder.
+                Block::Attn { attn, kind: AttnKind::Bidirectional, shape, rope: Some(rope), had, window, .. } => {
+                    // Turned both ways, no cache: its window half its width
+                    // either side where it has one (Gemma's embedding
+                    // model), full and unmasked where it has none
+                    // (nomic-bert).
                     let (cos, sin) = rope.tables(t, past, device);
+                    let mask = window.map(|w| both_ways_mask(t, w, device));
                     let had = had.as_ref().map(|h| h.on(device));
-                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false, window: None }, &mut None, had.as_ref())
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, had.as_ref())
                 }
                 Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);

@@ -89,6 +89,33 @@ pub fn band_mask(t: usize, past: usize, window: Option<usize>, device: &Device) 
         .reshape([1, 1, t, kcols])
 }
 
+/// Additive mask `[1, 1, t, t]` of a window that reaches both ways
+/// (Gemma's embedding model): row `i` sees the keys within `window / 2`
+/// places of it on either side, the header's window being the whole width
+/// a causal layer would see behind it. No past: an encoder reads its text
+/// in one call.
+///
+/// # Panics
+///
+/// Panics if `t == 0`, `window == 0`, or `t` exceeds
+/// [`MAX_CONTEXT_TOKENS`].
+#[must_use]
+pub fn both_ways_mask(t: usize, window: usize, device: &Device) -> Tensor<4> {
+    assert!(t >= 1 && window >= 1, "both_ways_mask: t={t} window={window}");
+    assert!(t <= MAX_CONTEXT_TOKENS, "both_ways_mask: {t} exceeds MAX_CONTEXT_TOKENS ({MAX_CONTEXT_TOKENS})");
+    let reach = window / 2;
+    let mut m = vec![0f32; t * t];
+    for i in 0..t {
+        for j in 0..t {
+            if i.abs_diff(j) > reach {
+                m[i * t + j] = -1e4;
+            }
+        }
+    }
+    let dtype = crate::backend::float_dtype(device);
+    Tensor::<2>::from_data(TensorData::new(m, [t, t]), (device, dtype)).reshape([1, 1, t, t])
+}
+
 /// Additive key-padding mask `[b, 1, 1, t]` for right-padded rows: row
 /// `i` holds `lens[i]` real tokens, and the padding past them gets the
 /// same large negative [`band_mask`] gives a future key, so no query of
@@ -116,7 +143,8 @@ pub struct Sight {
     /// Row `i` of `t` over `kv` keys sees none past `kv - t + i`; else every
     /// row sees every key.
     pub causal: bool,
-    /// Of those, the last so many only (causal rows).
+    /// Of those, the last so many only (causal rows); both ways, the keys
+    /// within half so many places either side ([`both_ways_mask`]).
     pub window: Option<usize>,
     /// Scores become `cap * tanh(score / cap)`.
     pub cap: Option<f32>,
@@ -132,7 +160,10 @@ impl Sight {
     #[must_use]
     pub fn keys(&self, at: usize, kv: usize) -> std::ops::Range<usize> {
         if !self.causal {
-            return 0..kv;
+            return match self.window {
+                Some(w) => at.saturating_sub(w / 2)..(at + w / 2 + 1).min(kv),
+                None => 0..kv,
+            };
         }
         self.window.map_or(0, |w| (at + 1).saturating_sub(w))..(at + 1).min(kv)
     }
@@ -1488,6 +1519,29 @@ mod tests {
                 .iter()
                 .all(|&x| x == 0.0)
         );
+    }
+
+    #[test]
+    fn both_ways_mask_reaches_half_the_window_either_side() {
+        let device = crate::backend::cpu_device();
+        // A window of 4 reaches 2 places each way; the mask is its own
+        // transpose, unlike the causal band.
+        let m = both_ways_mask(6, 4, &device);
+        assert_eq!(m.dims(), [1, 1, 6, 6]);
+        let v = m.into_data().try_to_vec::<f32>().unwrap();
+        for i in 0..6 {
+            for j in 0..6 {
+                let expect = if i.abs_diff(j) > 2 { -1e4 } else { 0.0 };
+                assert_eq!(v[i * 6 + j], expect, "row {i} col {j}");
+                assert_eq!(v[i * 6 + j], v[j * 6 + i], "symmetric at {i},{j}");
+            }
+        }
+        // Sight agrees with the mask, row by row.
+        let sight = Sight { causal: false, window: Some(4), cap: None };
+        assert_eq!(sight.keys(0, 6), 0..3);
+        assert_eq!(sight.keys(3, 6), 1..6);
+        assert_eq!(sight.keys(5, 6), 3..6);
+        assert_eq!(Sight::ALL.keys(3, 6), 0..6);
     }
 
     #[test]

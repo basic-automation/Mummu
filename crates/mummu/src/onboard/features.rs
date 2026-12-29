@@ -848,6 +848,9 @@ impl Features {
         let types = names.dims("token_types.weight").map(|d| d.get(1).and_then(|&n| usize::try_from(n).ok()).unwrap_or(1));
         // `token_embd_norm` norms the rows going in, unless it is the only
         // norm a causal model keeps and stands at its end (below).
+        // Attention both ways over rotary positions runs, windowed or full
+        // (Gemma's embedding model, nomic-bert): no cache, every row turned
+        // at its own position.
         let emb_normed = names.index.contains_key("token_embd_norm.weight") && (positions.is_some() || post || !causal);
         let heads = m.per_layer("attention.head_count", 0).filter(|&h| h > 0).ok_or("the header has no attention.head_count")?;
         let head_dim = m.size("attention.key_length").unwrap_or(hidden / heads);
@@ -1063,8 +1066,8 @@ impl Features {
         if out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(a) if a.window.is_some() && a.indexer.is_some())) {
             return Err("attention windows under a sparse indexer are not implemented".into());
         }
-        if windowed && (!out.causal || out.positions.is_some() || out.given) {
-            return Err("attention windows without causal rotary attention are not implemented".into());
+        if windowed && (out.positions.is_some() || out.given) {
+            return Err("attention windows without rotary attention are not implemented".into());
         }
         if out.blocks().any(|(_, l)| l.twice) && (out.streams.is_some() || out.scales.part.to_bits() != 1f32.to_bits()) {
             return Err("parts normed twice beside residual streams or scaled parts are not implemented".into());

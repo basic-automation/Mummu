@@ -170,7 +170,22 @@ pub fn facts(arch: &str) -> Facts {
         },
         // Every feature of it runs, but no file of it has been compared.
         "gemma" => Facts { unsupported: Some("numerics that have not been compared with a real file"), space_before: false, ..d },
-        "gemma-embedding" => Facts { unsupported: Some("windows that reach both ways"), space_before: false, ..d },
+        // Gemma 3's trunk read both ways as an encoder: the same windows,
+        // normed-twice parts and scaled rows, no causal mask, and no
+        // stretch of positions (its texts are short). The window in its
+        // header is the whole width; a row sees half of it either side
+        // (`both_ways_mask`).
+        "gemma-embedding" => Facts {
+            causal: false,
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            space_before: false,
+            windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
+            rms_eps: Some(1e-6),
+            theta: 1_000_000.0,
+            ..d
+        },
         "gemma4" => Facts {
             gate: Activation::GeluTanh,
             scaled_rows: true,

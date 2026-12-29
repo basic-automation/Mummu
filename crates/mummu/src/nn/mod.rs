@@ -35,7 +35,7 @@ mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, KvEntry, LayerKv, PositionTables, Sight, band_mask, causal_mask, in_reach, key_padding_mask, kv_append, kv_append_as, soft_cap,
+    GqaAttention, GqaAttentionConfig, HeadShape, KvEntry, LayerKv, PositionTables, Sight, band_mask, both_ways_mask, causal_mask, in_reach, key_padding_mask, kv_append, kv_append_as, soft_cap,
     repeat_kv,
 };
 pub use conv::{
