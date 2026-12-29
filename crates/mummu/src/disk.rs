@@ -25,7 +25,7 @@ use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, kquant};
 use crate::nn::ple::PleInput;
 use crate::onboard::features::{Features, Kind};
 use crate::onboard::source::Sources;
-use crate::onboard::weights::{Rows, Weights};
+use crate::onboard::weights::{End, Rows, Weights};
 use crate::onboard::ir::ExpertLayer;
 use crate::onboard::{Block, Graph};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
@@ -375,6 +375,78 @@ impl Weights for Fill<'_> {
         layers.iter().map(|&l| (0..n).map(|e| one(l, e)).collect()).collect()
     }
 
+    /// Experts end to end in the file are members of their own in the pack
+    /// (cut at their widths on import), so they are read as a bank's are.
+    /// The always-on expert beside them is three linears, its down matrix
+    /// holding whole blocks of units: only its first `width` rows are its.
+    fn packed_experts(&mut self, l: usize, part: &str, widths: &[usize], of: End) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        if !of.gated || of.bias {
+            return Err(format!("{} cannot give blk.{l}'s '{part}' without a gate", self.whose()));
+        }
+        match part {
+            "exps" => {
+                let x = self.experts.ok_or("the pack stores no experts")?;
+                for (e, &w) in widths.iter().enumerate() {
+                    let at = x.at.get(&(l, e)).ok_or_else(|| format!("the pack has no expert ({l}, {e})"))?;
+                    let shape = |i: usize| x.pack.manifest.tensors[at[i]].shape.clone();
+                    if shape(0).get(1) != Some(&w) || shape(1).get(1) != Some(&w) || shape(2).first() != Some(&w) {
+                        return Err(format!("the pack's expert ({l}, {e}) is not {w} wide: gate {:?}, up {:?}, down {:?}", shape(0), shape(1), shape(2)));
+                    }
+                }
+                Ok(self.experts(&[l], widths.len(), of.act)?.into_iter().next().expect("one row"))
+            }
+            "shexp" => {
+                let &[width] = widths else { return Err(format!("blk.{l}'s shared expert is {widths:?} wide")) };
+                let host = crate::backend::cpu_device();
+                let mut proj = |p: &str| -> Result<Param<Tensor<2>>, String> {
+                    let name = format!("blk.{l}.ffn_{p}_shexp.weight");
+                    let entry = self.entry(&name)?;
+                    let &[inp, out] = entry.shape.as_slice() else { return Err(format!("'{name}' is {:?}, not a matrix", entry.shape)) };
+                    // Down's rows are its units, rounded up to whole blocks.
+                    let rows = if p == "down" { width } else { inp };
+                    if rows > inp {
+                        return Err(format!("'{name}' holds {inp} units, the shared expert is {width} wide"));
+                    }
+                    let param = match self.now {
+                        None => Param::from_tensor(kquant::blank::<2>(&host).expand([rows, out])),
+                        Some((device, choose)) => {
+                            let level = stored_level(entry, choose).ok_or_else(|| format!("'{name}' has no stored level"))?;
+                            let t = crate::backend::persistent(device, || self.pack.tensor::<2>(entry, level, device))?;
+                            Param::from_tensor(if rows == inp { t } else { t.narrow(0, 0, rows) })
+                        }
+                    };
+                    self.note(param.id, &name);
+                    Ok(param)
+                };
+                let weights = ExpertWeights { gate: proj("gate")?, up: proj("up")?, down: proj("down")?, act: of.act };
+                let bytes = weights.device_bytes().unwrap_or(0);
+                Ok(vec![Arc::new(DeviceExpert::new(weights, host, Tier { device: 0, precision: Precision::F32 }, bytes))])
+            }
+            _ => Err(format!("{} cannot give blk.{l}'s '{part}' end to end", self.whose())),
+        }
+    }
+
+    /// A matrix with columns of zeros behind it up to `rows` units: stored
+    /// `[in, out]`, so the zeros are columns. Placement reads it back at
+    /// the filled shape ([`crate::onboard::source::Sources`]).
+    fn matrix_filled(&mut self, name: &str, rows: usize) -> Result<Param<Tensor<2>>, String> {
+        let entry = self.entry(name)?;
+        let &[inp, out] = entry.shape.as_slice() else { return Err(format!("'{name}' is {:?}, not a matrix", entry.shape)) };
+        if rows < out {
+            return Err(format!("'{name}' has {out} units, more than {rows}"));
+        }
+        let p = match self.now {
+            None => Param::from_tensor(kquant::blank::<2>(&crate::backend::cpu_device()).expand([inp, rows])),
+            Some((device, choose)) => {
+                let level = stored_level(entry, choose).ok_or_else(|| format!("'{name}' has no stored level"))?;
+                let t = crate::backend::persistent(device, || self.pack.tensor::<2>(entry, level, device))?;
+                Param::from_tensor(if rows == out { t } else { Tensor::cat(vec![t.clone(), Tensor::<2>::zeros([inp, rows - out], device).cast(t.dtype())], 1) })
+            }
+        };
+        self.note(p.id, name);
+        Ok(p)
+    }
+
     fn ngram(&mut self, _: usize) -> Result<PleInput, String> {
         Err("a pack holds no n-gram rows".into())
     }
@@ -587,6 +659,26 @@ mod tests {
             let d = apart(&want, &logits(&got.graph));
             assert!(d < 1e-3, "{arch}: {d}");
         }
+    }
+
+    /// A layout v3 file (experts end to end at widths of their own, an
+    /// always-on expert beside them) packs and loads with the same answers:
+    /// cut at their widths on import, read back as members.
+    #[test]
+    fn a_v3_pack_opens_as_its_gguf_does() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = Toy::end_to_end().file(false);
+        let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
+        let dir = import(&path);
+        let pack = Pack::open(&dir).unwrap();
+        let widths: Vec<Vec<usize>> = (0..2).map(|l| (0..4).map(|e| pack.entry(&format!("blk.{l}.ffn_gate_exps.weight/e{e}")).expect("a member").shape[1]).collect()).collect();
+        assert_eq!(widths, [[8, 16, 24, 16], [24, 8, 4, 28]]);
+        let got = open(&dir, &|_| Precision::F32);
+        let d = apart(&want, &logits(&got.graph));
+        assert!(d < 1e-3, "read as told: {d}");
+        let placed = Stored::open_pack(&dir, "v3-pack", &crate::backend::cpu_device()).expect("a v3 pack places");
+        let d = apart(&want, &logits(&placed.graph));
+        assert!(d < 1e-3, "placed: {d}");
     }
 
     /// A pack of a dense model is refused, and so is one of neuron clusters,

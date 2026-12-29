@@ -475,6 +475,24 @@ impl Toy {
         Self::borrowing().gelu().blocks_of(2)
     }
 
+    /// Experts end to end with a gate at widths of their own, the router
+    /// only choosing and an always-on expert beside them: layout v3, what
+    /// the converter writes a dense model as. Widths add up to 64 a layer.
+    pub fn end_to_end() -> Self {
+        let ffn = FeedForward::Routed {
+            width: 64,
+            experts: 4,
+            top_k: 2,
+            by: Chosen::Router(Route { renormalize: false, weighted: false, ..SOFTMAX }),
+            act: Activation::Silu,
+            shared: Some(SharedExpert { width: 12, gated: false }),
+            ungated: None,
+        };
+        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), ffn); 2]);
+        t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 28]];
+        t
+    }
+
     /// Experts without a gate, as Whisper's and ALBERT's feed-forward parts
     /// split: exact `GELU` between two matrices with biases, the units of a
     /// layer stored expert after expert at widths of their own, a bias on the
@@ -638,8 +656,11 @@ impl Toy {
             g = g.kv_u32(&k("full_attention_interval"), n(every));
         }
         if let Some((width, experts, top_k)) = x.layers.iter().find_map(|l| if let FeedForward::Routed { width, experts, top_k, .. } = l.ffn { Some((width, experts, top_k)) } else { None }) {
+            // The always-on part's width, where every layer's is the same.
+            let shared: Vec<usize> = x.layers.iter().filter_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.width) } else { None }).collect();
+            let shared = shared.first().filter(|w| shared.iter().all(|o| o == *w)).copied().unwrap_or(width);
             g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
-            g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
+            g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(shared));
         }
         // What the family has is not said again.
         let act = x.layers.iter().find_map(|l| if let FeedForward::Routed { act, .. } = l.ffn { Some(act) } else { None }).unwrap_or(Activation::Silu);
@@ -651,13 +672,13 @@ impl Toy {
                 _ => "gelu_pytorch_tanh",
             });
         }
-        if ungated {
+        if x.expert_widths.iter().any(|w| !w.is_empty()) {
             let all: Vec<i32> = x.expert_widths.iter().flatten().map(|&w| i32::try_from(w).expect("small")).collect();
             g = g.kv_i32_array(&k("expert_feed_forward_lengths"), &all);
         }
-        if let Some(count) = x.layers.iter().find_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.count) } else { None }) {
-            g = g.kv_u32(&k("expert_shared_count"), n(count));
-        }
+        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Router(r), ungated: None, .. } if !r.weighted)) {
+            g = g.kv_bool(&k("expert_selection_only"), true);        if let Some(count) = x.layers.iter().find_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.count) } else { None }) {
+            g = g.kv_u32(&k("expert_shared_count"), n(count));        }
         let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
         let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
         if block > 1 {
