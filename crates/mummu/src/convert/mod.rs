@@ -20,6 +20,7 @@ pub mod angles;
 pub mod group;
 pub mod learn;
 pub mod train;
+pub mod adjust;
 pub mod splines;
 pub mod trace;
 pub mod util;
