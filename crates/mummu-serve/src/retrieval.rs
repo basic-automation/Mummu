@@ -29,13 +29,18 @@
 //! memory on a card it had planned to fit. Measured on this change, twice.
 //! So each retrieval model is placed when it loads:
 //!
-//! - on the **accelerator** only while no chat model holds or is loading
-//!   onto it ([`engine::chat_on_accelerator`]) and the measured card budget
-//!   ([`engine::accelerator_room`]) holds its f32 weights plus working room;
-//!   its loads and forwards then run *holding the chat slot*
-//!   ([`engine::hold_slot`]), so no chat load can start under them, and give
-//!   their pool pages back before letting go. A chat model that is about to
-//!   load evicts it from the card first ([`evict_from_accelerator`]);
+//! - on the **accelerator**, split by the one placement plan
+//!   ([`mummu::onboard::place`]) like a chat model, only while no chat model
+//!   holds or is loading onto it ([`engine::chat_on_accelerator`]) and the
+//!   measured card budget ([`engine::accelerator_room`]) covers a forward's
+//!   working room beside some of its weights — the rest stays home on the
+//!   host, which must hold the whole model. Its loads and forwards then run
+//!   *holding the chat slot* ([`engine::hold_slot`]), so no chat load can
+//!   start under them, and give their pool pages back before letting go. A
+//!   chat model about to load, or another program wanting the card, takes
+//!   its card weights back ([`evict_from_accelerator`]) and it stays
+//!   resident on the host; the placement watch lets it take room again
+//!   when there is some ([`follow`]);
 //! - on the **CPU** otherwise, concurrently with chat, when free RAM holds
 //!   it; refused by name when it does not.
 //!
@@ -108,9 +113,14 @@ struct Resident<T> {
     /// The files it was loaded from.
     source: SourceId,
     name: String,
-    model: Arc<T>,
+    /// Behind a mutex so placement can move it between requests; a
+    /// forward holds it (and [`RUN`]) for its whole run.
+    model: Arc<Mutex<T>>,
     backend: BackendChoice,
     bytes: u64,
+    /// Bytes of its weights the plan has on the accelerator now; `None`
+    /// when it was loaded whole (nothing placed it).
+    held: Option<u64>,
     used: Instant,
     /// [`recovery::fault_epoch`] when the load began. A device failure
     /// since then may have left these weights pointing at memory that was
@@ -135,6 +145,10 @@ trait Retrieval: Send + Sync + Sized + 'static {
     fn tune_now(&mut self, id: &str, device: &Device) -> Result<(), String>;
     /// Put it at its cached picks; whether it had any.
     fn apply_cached(&mut self, id: &str, device: &Device) -> bool;
+    /// Bytes of its weights on the accelerator; `None` when unplaced.
+    fn held_on_card(&self) -> Option<u64>;
+    /// Follow the machine between requests ([`Embedder::follow`]).
+    fn follow(&mut self, most: u64, host_slow: f64, card_slow: f64) -> bool;
 }
 
 static EMBEDDER: Mutex<Option<Resident<Embedder>>> = Mutex::new(None);
@@ -160,6 +174,12 @@ impl Retrieval for Embedder {
     fn apply_cached(&mut self, id: &str, device: &Device) -> bool {
         self.apply_picks(id, device)
     }
+    fn held_on_card(&self) -> Option<u64> {
+        Embedder::held_on_card(self)
+    }
+    fn follow(&mut self, most: u64, host_slow: f64, card_slow: f64) -> bool {
+        Embedder::follow(self, most, host_slow, card_slow)
+    }
 }
 
 impl Retrieval for Reranker {
@@ -176,6 +196,12 @@ impl Retrieval for Reranker {
     }
     fn apply_cached(&mut self, id: &str, device: &Device) -> bool {
         self.apply_picks(id, device)
+    }
+    fn held_on_card(&self) -> Option<u64> {
+        Reranker::held_on_card(self)
+    }
+    fn follow(&mut self, most: u64, host_slow: f64, card_slow: f64) -> bool {
+        Reranker::follow(self, most, host_slow, card_slow)
     }
 }
 
@@ -255,23 +281,41 @@ pub fn drop_idle() {
     one(&RERANKER);
 }
 
-/// Drop the retrieval models that are on an accelerator: a chat model is
-/// about to load there, and the card is its (see the module docs). A
-/// request mid-forward keeps its own `Arc` and finishes first.
+/// The card is wanted whole — a chat model is about to load there, or
+/// another program is using it (see the module docs). A placed retrieval
+/// model gives its card weights back and stays resident on the host, to
+/// take room again when there is some ([`follow`]); one loaded whole
+/// there, or mid-forward, is dropped as before and reloads on its next
+/// request.
 pub fn evict_from_accelerator() {
-    if let Some(r) = take_if_on_card(&EMBEDDER) {
-        eprintln!(
-            "[mummu-serve] retrieval: {} leaves the card to the chat model",
-            r.name
-        );
-        release(r);
+    give_card_back(&EMBEDDER);
+    give_card_back(&RERANKER);
+}
+
+fn give_card_back<T: Retrieval>(slot: &Mutex<Option<Resident<T>>>) {
+    // Not while a request uses it: that request holds RUN, and its
+    // weights must not move under it.
+    if RUN.try_lock().is_err() {
+        if let Some(r) = take_if_on_card(slot) {
+            eprintln!("[mummu-serve] retrieval: {} leaves the card to the chat model", r.name);
+            release(r);
+        }
+        return;
     }
-    if let Some(r) = take_if_on_card(&RERANKER) {
-        eprintln!(
-            "[mummu-serve] retrieval: {} leaves the card to the chat model",
-            r.name
-        );
+    let mut g = lock(slot);
+    let Some(r) = g.as_mut().filter(|r| r.backend != BackendChoice::Cpu) else { return };
+    if r.held.is_none() {
+        let r = g.take().expect("checked above");
+        drop(g);
+        eprintln!("[mummu-serve] retrieval: {} leaves the card to the chat model", r.name);
         release(r);
+        return;
+    }
+    let moved = mummu::home::HOME.run(|| lock(&r.model).follow(0, 1.0, 1.0));
+    r.held = lock(&r.model).held_on_card();
+    if moved {
+        eprintln!("[mummu-serve] retrieval: {} gives the card back and stays on the host", r.name);
+        mummu::backend::return_memory(&engine::device_of(r.backend));
     }
 }
 
@@ -282,6 +326,33 @@ fn take_if_on_card<T>(slot: &Mutex<Option<Resident<T>>>) -> Option<Resident<T>> 
     } else {
         None
     }
+}
+
+/// One idle look at the resident retrieval models, from the placement
+/// watch: `yielded` (another program wants the card) or a chat model
+/// holding it keeps their weights home; otherwise they follow the room
+/// there is, priced by how much slower other programs make each device —
+/// the chat model's own follow, for the tenants beside it. A model
+/// mid-forward is left alone; its next look moves it.
+pub fn follow(yielded: bool, host_slow: f64, card_slow: f64) {
+    let most = if yielded || engine::chat_on_accelerator() { 0 } else { u64::MAX };
+    fn one<T: Retrieval>(slot: &Mutex<Option<Resident<T>>>, most: u64, host_slow: f64, card_slow: f64) {
+        if RUN.try_lock().is_err() {
+            return;
+        }
+        let mut g = lock(slot);
+        let Some(r) = g.as_mut().filter(|r| r.backend != BackendChoice::Cpu && r.held.is_some()) else { return };
+        let moved = mummu::home::HOME.run(|| lock(&r.model).follow(most, host_slow, card_slow));
+        r.held = lock(&r.model).held_on_card();
+        if moved {
+            eprintln!("[mummu-serve] retrieval: {} now holds {:.1} GiB on the card", r.name, gib(r.held.unwrap_or(0)));
+            if most == 0 {
+                mummu::backend::return_memory(&engine::device_of(r.backend));
+            }
+        }
+    }
+    one(&EMBEDDER, most, host_slow, card_slow);
+    one(&RERANKER, most, host_slow, card_slow);
 }
 
 /// Drop every retrieval model now (`/api/unload`). A request mid-forward
@@ -302,21 +373,19 @@ pub fn unload_all() {
 #[must_use]
 pub fn resident() -> Vec<(String, Task, &'static str, u64)> {
     let mut out = Vec::new();
+    // A placed model whose weights are all home runs on the host,
+    // whatever device it was placed for.
+    fn label<T: Retrieval>(r: &Resident<T>) -> &'static str {
+        match r.held {
+            Some(0) => engine::label_of(BackendChoice::Cpu),
+            _ => engine::label_of(r.backend),
+        }
+    }
     if let Some(r) = lock(&EMBEDDER).as_ref() {
-        out.push((
-            r.name.clone(),
-            Task::Embed,
-            engine::label_of(r.backend),
-            r.bytes,
-        ));
+        out.push((r.name.clone(), Task::Embed, label(r), r.bytes));
     }
     if let Some(r) = lock(&RERANKER).as_ref() {
-        out.push((
-            r.name.clone(),
-            Task::Rerank,
-            engine::label_of(r.backend),
-            r.bytes,
-        ));
+        out.push((r.name.clone(), Task::Rerank, label(r), r.bytes));
     }
     out
 }
@@ -362,14 +431,19 @@ fn place(need: u64) -> Result<BackendChoice, String> {
 
 /// [`place`] on given readings: `room` is the card budget left beside the
 /// chat model, `ram` the host bytes free to spend (`None`: unknown, which
-/// is not a reason to refuse).
+/// is not a reason to refuse). The card need not hold the whole model:
+/// placement splits it, what the room does not take staying home — but
+/// only where the room covers a forward's working bytes beside some
+/// weights, and the host can hold the whole model at home (a placed
+/// model's home weights never leave). Where the card holds it whole, RAM
+/// is not asked.
 fn place_with(
     chat: BackendChoice,
     room: u64,
     ram: Option<u64>,
     need: u64,
 ) -> Result<BackendChoice, String> {
-    if chat != BackendChoice::Cpu && room >= need {
+    if chat != BackendChoice::Cpu && room >= WORKING_BYTES && (room >= need || ram.is_none_or(|free| free >= need)) {
         return Ok(chat);
     }
     match ram {
@@ -413,7 +487,7 @@ fn would_place(spec: &ModelSpec, root: &Path) -> Option<BackendChoice> {
 async fn acquire<T: Retrieval>(
     spec: &ModelSpec,
     root: &Path,
-) -> Result<(Arc<T>, BackendChoice, Duration), String> {
+) -> Result<(Arc<Mutex<T>>, BackendChoice, Duration), String> {
     let (dir, source) = (spec.dir(root), engine::source_of(spec, root));
     {
         let mut slot = lock(T::slot());
@@ -475,7 +549,8 @@ async fn acquire<T: Retrieval>(
         engine::label_of(backend),
         gib(bytes)
     );
-    let model = Arc::new(model);
+    let held = model.held_on_card();
+    let model = Arc::new(Mutex::new(model));
     *lock(T::slot()) = Some(Resident {
         dir,
         source,
@@ -483,6 +558,7 @@ async fn acquire<T: Retrieval>(
         model: Arc::clone(&model),
         backend,
         bytes,
+        held,
         used: Instant::now(),
         epoch,
     });
@@ -559,7 +635,7 @@ where
         let started = Instant::now();
         let result = crate::blocking(move || {
             let device = engine::device_of(backend);
-            let out = work(&model, &device);
+            let out = work(&lock(&model), &device);
             // Give the forward's activation pages back before the chat slot
             // is released. The pool keeps freed pages reserved, and the chat
             // planner's budget counts only bytes IN USE: pages a 1000-token
@@ -1849,8 +1925,9 @@ mod tests {
         assert!(docs_of(&[json!({"id": "no text"})]).is_err());
     }
 
-    /// The accelerator only with room beside the chat model; the CPU when
-    /// RAM holds it (or nobody can say); refused by name otherwise.
+    /// The accelerator with room beside the chat model — the whole model
+    /// or a split of it; the CPU when RAM holds it (or nobody can say);
+    /// refused by name otherwise.
     #[test]
     fn placement_takes_the_card_only_with_room_and_refuses_by_name() {
         let gpu = BackendChoice::Wgpu;
@@ -1858,8 +1935,17 @@ mod tests {
         assert_eq!(place_with(gpu, 4 * gb, Some(64 * gb), 3 * gb), Ok(gpu));
         assert_eq!(
             place_with(gpu, 2 * gb, Some(64 * gb), 3 * gb),
+            Ok(gpu),
+            "room for part of it splits it: the rest stays home"
+        );
+        assert_eq!(
+            place_with(gpu, gb, Some(64 * gb), 3 * gb),
             Ok(BackendChoice::Cpu),
-            "a card the chat model filled sends it to the host"
+            "room under a forward's working bytes is no room at all"
+        );
+        assert!(
+            place_with(gpu, 2 * gb, Some(2 * gb), 3 * gb).is_err(),
+            "a split still needs the whole model at home in RAM"
         );
         assert_eq!(
             place_with(BackendChoice::Cpu, 64 * gb, Some(64 * gb), 3 * gb),

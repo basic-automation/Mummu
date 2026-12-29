@@ -2728,7 +2728,23 @@ fn an_embedder_without_its_untied_head_loads() {
     let want = of(&t.graph(&host()));
     near("a directory", &want, &of(&onboard_trunk(&dir, &host()).unwrap()));
     assert!(onboard_dir(&dir, &host()).err().expect("no head").to_string().contains("not tied"));
-    near("a GGUF", &want, &of(&super::trunk_of(&GgufFile::open(&write(t.header(), headless, false)).unwrap(), &host()).unwrap()));
+    near("a GGUF", &want, &of(&super::trunk_of(&GgufFile::open(&write(t.header(), headless, false)).unwrap(), "toy", &host()).unwrap()));
+}
+
+/// A trunk loaded for the host is not placed — nothing to move, and the
+/// follow a retrieval model gets between requests moves nothing. (On an
+/// accelerator the same load is placed and split; that wants a card.)
+#[test]
+fn a_host_trunk_is_unplaced_and_follows_nowhere() {
+    let _path = steady();
+    let mut t = Toy::plain();
+    t.arch = "qwen3";
+    let headless: Vec<_> = stored(&t).into_iter().filter(|(n, ..)| n != "output.weight").collect();
+    let dir = checkpoint_of(&t, headless, &config(&t, r#", "architectures": ["Qwen3Model"], "tie_word_embeddings": false"#));
+    let mut g = onboard_trunk(&dir, &host()).unwrap();
+    assert_eq!(super::place::held(&g), None);
+    super::place::limit(&mut g, 0);
+    assert!(!super::place::after_request(&mut g), "nothing placed, nothing moved");
 }
 
 /// The tokenizers of the published search models, written with the keys a

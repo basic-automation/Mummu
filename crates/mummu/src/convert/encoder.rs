@@ -828,7 +828,7 @@ pub(crate) mod tests {
     pub(crate) fn refused_by_the_runtime(f: &crate::gguf::GgufFile) {
         let dense = |e: String| assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
         dense(crate::onboard::features::Features::of(f).err().expect("Features::of refused a dense source"));
-        dense(crate::onboard::trunk_of(f, &crate::backend::cpu_device()).err().expect("trunk_of refused a dense source"));
+        dense(crate::onboard::trunk_of(f, "dense-source", &crate::backend::cpu_device()).err().expect("trunk_of refused a dense source"));
     }
 
     /// The same checkpoint directory is refused by the runtime's ways in from disk.
