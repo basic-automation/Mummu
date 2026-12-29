@@ -3622,7 +3622,11 @@ impl ExpertPool {
     /// expert is kept. With carried state (recurrent experts), or under
     /// [`set_experts_only`], each active expert runs alone
     /// ([`ExpertExec::run_seq`]); experts are views run by the same grouped
-    /// executor over their own channels, so the result is the same bits.
+    /// executor over their own channels. On the processor that is the same
+    /// bits; on a card the grouped product's tiles differ from an expert's
+    /// own, so the two agree only to rounding — that is the rule, and the
+    /// card test states the tolerance
+    /// (`gpu_experts_alone_agree_with_grouped_to_rounding`).
     ///
     /// # Panics
     /// An expert's output disagrees with its channel list.
@@ -3661,8 +3665,8 @@ impl ExpertPool {
         let device = x.device();
         let src = vec![usize::MAX; out_dim];
         // Each way of running the active experts: (output block, where each
-        // output channel sits in it, block width). All give the same bits
-        // (experts are views run by the grouped executor).
+        // output channel sits in it, block width). The same bits on the
+        // processor; on a card, the same to rounding (see above).
         let per_expert = |state: &mut SeqState| {
             let mut src = vec![usize::MAX; out_dim];
             let mut parts = Vec::with_capacity(active.len());

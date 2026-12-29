@@ -810,7 +810,9 @@ impl Conv {
     /// `[b, ci, t]` → `[b, Σ len, n]`. The grouped executor of a subset of
     /// the layer's experts: ONE kernel call over the layer's own weights
     /// (views, no copies kept), every output channel the same arithmetic as
-    /// in [`Self::forward`]. Grouped convs take whole groups.
+    /// in [`Self::forward`] — the same bits on the processor; on a card the
+    /// narrower product tiles differently, so a channel agrees with the
+    /// whole layer's only to rounding. Grouped convs take whole groups.
     ///
     /// # Panics
     /// A range splits a group (grouped convs) or an int8 lane group.

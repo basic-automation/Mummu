@@ -9,8 +9,9 @@
 //!   runs: the dense layer, bit for bit;
 //! - [`crate::nn::set_experts_only`] (a check hook for tests, not a
 //!   setting): every expert runs on its own and the pool scatters their
-//!   channels: the dense layer again (the test below and the parity test
-//!   check it);
+//!   channels: the dense layer again — bit for bit on the processor, and
+//!   on a card to rounding only, since the grouped product's tiles differ
+//!   from an expert's own (the tests below and the parity test check both);
 //! - keep < 1: the coverage router drops experts (their channels are zero).
 //!
 //! Experts are contiguous, balanced runs of output channels (whole groups
@@ -66,7 +67,8 @@ pub fn split_aligned(units: usize, experts: usize) -> Vec<Range<usize>> {
 /// experts) in ONE call over the layer's whole weights, in the layer's
 /// [`SeqLayout`]. All channels: the dense layer. Every expert is a view that
 /// runs this same executor over its own channels, so experts alone and
-/// grouped are the same arithmetic.
+/// grouped are the same arithmetic — the same bits on the processor, the
+/// same to rounding on a card, where the product's tiles differ.
 pub trait Dense: Send + Sync {
     fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3>;
 }
@@ -598,7 +600,9 @@ mod tests {
         assert!(d < 1e-5, "experts vs dense: {d}");
     }
 
-    /// Bit-identical: the experts alone are the grouped arithmetic.
+    /// Bit-identical: the experts alone are the grouped arithmetic. On the
+    /// processor, that is; on a card see
+    /// `gpu_experts_alone_agree_with_grouped_to_rounding`.
     fn exact(a: Tensor<3>, b: Tensor<3>, what: &str) {
         assert_eq!(a.dims(), b.dims());
         let (a, b) = (a.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"), b.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"));
@@ -688,5 +692,48 @@ mod tests {
         let b = m.forward_with(x.narrow(1, 3, 3), &mut s);
         // Forward direction streams exactly.
         close(Tensor::cat(vec![a, b], 1).narrow(2, 0, h), dense.narrow(2, 0, h));
+    }
+
+    /// On a card the grouped product's tiles differ from an expert's own, so
+    /// experts alone agree with grouped only to rounding (exact on the
+    /// processor: `every_kind_is_dense_exact`). The tolerance: an output
+    /// sums ci·k products, and the card may round both factors to 16 bits —
+    /// half a unit in the last place each, over products of mean size 1/4
+    /// (as in `gpu_convs_run_every_length`); two roundings of the same sum
+    /// differ by at most twice that. A projection is exact even here: its
+    /// executor runs the whole call and slices it (`linear_channels`).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_experts_alone_agree_with_grouped_to_rounding() {
+        let card = crate::backend::cuda_device();
+        let (co, ci, k, t) = (256usize, 192usize, 3usize, 161usize);
+        let spec = ConvSpec::new(k).with_pad(Pad::Same);
+        let c = Conv::new(rnd([co, ci, k], 1, &card), Some(rnd([co], 2, &card)), spec);
+        let x = rnd([1, ci, t], 3, &card);
+        let m = conv(c, 8);
+        let _hook = crate::nn::moe::experts_only_lock();
+        let grouped = m.forward(x.clone());
+        crate::nn::set_experts_only(true);
+        let alone = m.forward(x);
+        crate::nn::set_experts_only(false);
+        let read = |y: Tensor<3>| y.into_data().convert::<f32>().try_to_vec::<f32>().expect("host");
+        let (g, a) = (read(grouped), read(alone));
+        assert_eq!(g.len(), a.len());
+        let worst = g.iter().zip(&a).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+        let peak = g.iter().fold(0.0, |p, v| p.max(v.abs()));
+        eprintln!("conv experts alone vs grouped on the card: worst {worst:.2e} of peak {peak:.2}");
+        assert!(peak > 0.0);
+        let limit = 2.0 * (ci * k) as f32 / 4.0 * 2.0 * 2.0f32.powi(-11);
+        assert!(worst < limit, "experts alone vs grouped: {worst} of {peak}, limit {limit}");
+        // A projection's experts slice the whole call: exact on the card too.
+        let l = crate::nn::linear_from(rnd([64, 96], 7, &card), Some(rnd([96], 8, &card)));
+        let x = rnd([1, t, 64], 9, &card);
+        let m = linear(l, 3);
+        let grouped = m.forward(x.clone());
+        crate::nn::set_experts_only(true);
+        let alone = m.forward(x);
+        crate::nn::set_experts_only(false);
+        exact(alone, grouped, "linear on the card");
     }
 }
