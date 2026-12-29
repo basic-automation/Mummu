@@ -324,8 +324,10 @@ mod tests {
         // scales for 3 outputs beside a qweight of 2.
         let p = Packed { qweight: &[0, 0], qweight_shape: [1, 2], qzeros: Some((&[0], [1, 1])), scales: &[1.0; 3], scales_shape: [1, 3], g_idx: None };
         assert!(dequantize(&quant(Kind::Gptq, 4, None, false), "x.qweight", &p).unwrap_err().contains("scales shape"));
-        // No qzeros and not symmetric.
-        let p = Packed { qweight: &[0], qweight_shape: [1, 1], qzeros: None, scales: &[1.0], scales_shape: [1, 1], g_idx: None };
+        // No qzeros and not symmetric. AWQ packs the outputs into each word, so
+        // one [1, 1] qweight is one input beside eight outputs: the scales have
+        // to describe that matrix already, or their shape is refused first.
+        let p = Packed { qweight: &[0], qweight_shape: [1, 1], qzeros: None, scales: &[1.0; 8], scales_shape: [1, 8], g_idx: None };
         assert!(dequantize(&quant(Kind::Awq, 4, None, false), "x.qweight", &p).unwrap_err().contains("no qzeros"));
     }
 }

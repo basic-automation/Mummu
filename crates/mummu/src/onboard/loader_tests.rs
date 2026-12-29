@@ -772,7 +772,9 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
     let t = Toy::tied();
     let why = |more: &str| onboard_dir(&checkpoint(&t, &config(&t, more)), &host()).err().expect("refused").to_string();
     for (more, says) in [
-        (r#", "rope_scaling": {"type": "dynamic", "factor": 2.0}"#, "dynamic"),
+        // Dynamic is a supported stretch now; what it still refuses by name is
+        // the factor-less mode. The accepted shapes' arithmetic is pinned in attn_config.
+        (r#", "rope_scaling": {"type": "dynamic"}"#, "dynamic"),
         (r#", "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}"#, "yarn"),
         (r#", "rope_parameters": {"rope_type": "default", "rope_theta": 5000.0}"#, "twice"),
         (r#", "sliding_window": 128"#, "128"),
@@ -910,8 +912,11 @@ fn layers_without_rotary_positions_are_the_ones_named() {
 #[test]
 fn family_names_appear_in_the_table_only() {
     // By task or format, not by architecture: the model catalogue, chat
-    // formats, tokenizer splits, image projectors; and what is not a language model.
-    let apart = ["onboard/arch.rs", "registry.rs", "chat.rs", "tokenizer.rs", "template.rs", "tok_config.rs", "manage.rs", "vision.rs"];
+    // formats, tokenizer splits, image projectors; and what is not a language
+    // model. The conversion harnesses under convert/ name a family by design —
+    // judged chat templates, model_type detection, per-architecture activation
+    // tables and the GGUF tokenizer metadata of a written file.
+    let apart = ["onboard/arch.rs", "registry.rs", "chat.rs", "tokenizer.rs", "template.rs", "tok_config.rs", "manage.rs", "vision.rs", "convert/judge.rs", "convert/rank.rs", "convert/teacher.rs", "convert/rank/write.rs"];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let (mut dirs, mut seen) = (vec![root.clone()], 0);
     while let Some(dir) = dirs.pop() {

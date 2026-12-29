@@ -3061,10 +3061,12 @@ mod tests {
             },
             "a restart five seconds ago must stop the next one"
         );
-        // A CPU load does not clear the record of a card failure...
+        // The note says "nothing is loaded yet": a clean load anywhere retires
+        // it, while a device that failed in THIS process keeps its own poison
+        // until a load proves that device works. This scenario's failure was the
+        // previous process's, so even a CPU load clears what is shown here.
         load_succeeded("m", &[DeviceKey::Host]);
-        assert!(current().is_some_and(|e| e.previous_process));
-        // ...a load on the card does.
+        assert!(current().is_none(), "a clean load retires the previous process's note");
         register_device(CUDA0, "GPU (cuda)");
         load_succeeded("m", &[CUDA0]);
         assert_eq!(current(), None);
