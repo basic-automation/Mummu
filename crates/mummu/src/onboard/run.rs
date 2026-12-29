@@ -724,6 +724,7 @@ impl Graph {
                 if smaller {
                     chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
                 }
+                super::place::note_did_not_fit();
                 eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights ({e}): {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
             }
         })
