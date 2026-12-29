@@ -879,8 +879,8 @@
         *(2026-12-28, done: The status object carries `placement` — trunk parts and expert rows per device, the parts histogram by level, card capacity/guard/residual, and the last hold reason, retained by the placement watch where the model is held so the poll never waits on the slot.)*
         object should carry layers-per-device, the parts histogram, capacity/guard/residual, and the last
         hold reason.
-- [ ] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is
-  *(2026-12-28, still open: Main still has two rings, 2,000 ordinary and 500 quiet lines, and no reserved room for errors, so a flood of failed requests can still push out the lines of a load.)*
+- [x] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is
+  *(2026-12-28, done: A third 500-line error ring holds 4xx/5xx request entries, so a scanner sweep cycles its own slots and cannot evict the load (server output never lands there); `logs.html` trim now caps each row class against its own ring wherever its rows sit, so loud trimming no longer drops the quiet rows in front; `dropped` is bounded by the page's own cursor, so a small-`limit` pager hears about each loss once; guards pin `oldest` as the minimum over all three rings and drive the middleware through a real router to prove it decides quietness from the real status. The quiet rule also gained a latency clause: a polled read slower than 1 s is loud.)*
       a way the page can still lose or misstate history. (1) **A LOUD flood still evicts the load**: 404s
       stay loud by design, so one scanner sweep of more than 2000 paths on the public shim pushes the
       cold-load lines out of the main ring — the thing v0.3.1 fixed for polling, still open for probing.
