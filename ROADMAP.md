@@ -4876,6 +4876,16 @@
       North Star this is a library call (`with_adapter`), not a server route; per-request LoRA
       *serving* stays consumer glue.
 - [ ] On-device fine-tune loop (Burn supports training) — learn-by-format / personalization
+      *(2026-12-29, loop in, item open: `onboard::finetune` trains LoRA A/B on-device against the frozen
+      graph — deltas injected into the plain forward at its `Linear` nodes (`Reference::forward_deltas`),
+      Burn autodiff to the A/B leaves only, Adam with global-norm clipping, loss on the completion only
+      (`Example::train_from`, so learn-by-format never trains on its prompt), A small-random/B zero so step
+      zero is the base model. `Trainer::export` writes the PEFT artifact (`adapter_config.json` +
+      `adapter_model.safetensors`) that `Adapter::open` reads back, round-trip pinned by a test; a second
+      test trains a tower toy and asserts the loss falls. Tests written, not run. Still open: attention and
+      expert projections live inside their blocks and get targets when hot-swap gives nodes module names;
+      no gradient crosses the plain forward's host expert path (the residual carries it around); a real-model
+      personalization run is release testing.)*
       on-device, producing exactly the PEFT-shaped artifacts the two items above consume.
 
 ### P11 — Vision & OCR (retire Candle)
