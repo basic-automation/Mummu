@@ -12139,9 +12139,16 @@
 - [ ] **Shorten the knob race of a 35B file.** One knob alone did not finish in more than 25
   minutes. The race continues where it stopped, but a server needs that much idle time. No complete
   tune of a 35B file has been recorded.
-- [ ] **Put a long 35B prompt into the shared tests.** They contain no 4,096-token prompt on a 35B
+- [x] **Put a long 35B prompt into the shared tests.** They contain no 4,096-token prompt on a 35B
   file, which is why #206 and #219 reached main with failed allocations and slowdowns. The test
   should fail on "did not fit beside the weights" and on a large slowdown.
+  *(2026-12-29, done: `crates/mummu/tests/real_long_prompt.rs` — 4,096 tokens of real text on a
+  35B file (`MUMMU_35B_GGUF`, first shard), read twice beside the weights on the card. It fails if
+  any forward did not fit and ran again — now counted process-wide as `place::did_not_fit`, since
+  the recovery was only an eprintln before — and if the repeated prompt takes over 40 s (twice the
+  slowest good repeated time above; `MUMMU_35B_PROMPT_BUDGET_S` overrides on a slower card).
+  Written, not run: no card or 35B file on the buildout machine, so its first run is release
+  testing on the card machine.)*
 - [x] **Prompts lend experts to the card, split models are tuned (#206, 24 Dec 2026).** Meant to
   close the gap of 20 to 25 s to 3.8 s. Its pieces of 1,024 tokens ran the card out of memory: in
   the 11:37 session Qwen4-35B took 116 and 37 s and wrote more slowly because 550 MB more were kept

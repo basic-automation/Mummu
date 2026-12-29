@@ -1901,6 +1901,23 @@ pub fn recovering() -> bool {
     RECOVERING.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
+/// Forwards that did not fit beside the weights and ran again (a prompt in
+/// smaller pieces, a decode step read again). The recovery is right for a
+/// server and wrong to pass unnoticed in a test: #206 and #219 reached main
+/// failing allocations on long 35B prompts because nothing counted these.
+static DID_NOT_FIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many forwards have not fit beside the weights in this process.
+#[must_use]
+pub fn did_not_fit() -> usize {
+    DID_NOT_FIT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// One more forward that did not fit beside the weights.
+pub(crate) fn note_did_not_fit() {
+    DID_NOT_FIT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Run `f` and wait for its work on `device`: `Err` when something of it
 /// failed there. The device works again after: reporting a queue of errors
 /// empties it, and what never got memory is dropped with `f`'s result. A tune

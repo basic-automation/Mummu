@@ -349,6 +349,7 @@ pub(crate) fn capture_rewound<'a, S: StaticState>(
 
 /// What a step that found no memory did about it.
 pub(crate) fn say_again(sequences: usize, sent: bool, e: &str) {
+    crate::onboard::place::note_did_not_fit();
     let short: String = e.chars().take(160).collect();
     eprintln!("[mummu] a decode step did not fit beside the weights ({short}): {}{sequences} sequence(s) read again", if sent { "experts went home, " } else { "" });
 }
