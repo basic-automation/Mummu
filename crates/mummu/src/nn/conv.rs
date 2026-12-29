@@ -229,6 +229,14 @@ pub fn causal_conv(
 // (depthwise included), with bias. It runs as K accumulated *shifted GEMMs*
 // through the shared linear path ([`super::linear::project`]): tap `j` reads
 // the padded input `dil * j` steps along, so no im2col matrix is ever built.
+// A size-3 dense conv may instead run Winograd F(2,3) ([`run_winograd`]):
+// four half-length products for two outputs, a third fewer multiplies,
+// transforms on both sides. It is a raced arm, never a default
+// (`conv-winograd`, [`crate::flex::switches::winograd_knob`]): setting 0
+// is the direct form below, and the judge scores the transform's rounding
+// on the model's own sample before the arm can be picked. Float only —
+// in int8 the transform error grows, so [`Conv`]'s int8 backend is
+// untouched — and depthwise convs stay direct (no product to save).
 // A transposed conv is lowered to an exact polyphase form: `stride` sub-convs
 // over the *un-dilated* input, fused into one conv with `stride × co` output
 // channels that a reshape interleaves. Weight-norm and batch-norm fold into
@@ -362,8 +370,11 @@ enum Taps {
     /// One input channel per group: tap `j` is a `[1, co, 1]` column (`mult`
     /// = outputs per input channel; the input is repeated that many times).
     Depthwise { taps: Vec<Tensor<3>>, mult: usize },
-    /// `[ci/g, co/g]` matrices, index `g * k + j`.
-    Dense { taps: Vec<Tensor<2>>, groups: usize },
+    /// `[ci/g, co/g]` matrices, index `g * k + j`. `wino` is the same
+    /// weights under Winograd F(2,3)'s `G` (index `g * 4 + i`), prepared
+    /// beside the taps when `k == 3` so a forward never transforms
+    /// weights; it costs a third again of the tap memory.
+    Dense { taps: Vec<Tensor<2>>, groups: usize, wino: Option<Vec<Tensor<2>>> },
 }
 
 impl Taps {
@@ -383,7 +394,21 @@ impl Taps {
                 taps.push(wg.clone().narrow(2, j, 1).reshape([cog, cig]).transpose());
             }
         }
-        Self::Dense { taps, groups }
+        // G·g for g = (w0, w1, w2): (w0, (w0+w1+w2)/2, (w0-w1+w2)/2, w2).
+        let wino = (k == 3).then(|| {
+            (0..groups)
+                .flat_map(|g| {
+                    let (w0, w1, w2) = (&taps[g * 3], &taps[g * 3 + 1], &taps[g * 3 + 2]);
+                    [
+                        w0.clone(),
+                        (w0.clone() + w1.clone() + w2.clone()).mul_scalar(0.5),
+                        (w0.clone().sub(w1.clone()) + w2.clone()).mul_scalar(0.5),
+                        w2.clone(),
+                    ]
+                })
+                .collect()
+        });
+        Self::Dense { taps, groups, wino }
     }
 
     /// Every tap in a buffer of its own (row-major), so each forward
@@ -395,7 +420,11 @@ impl Taps {
         }
         match self {
             Self::Depthwise { taps, mult } => Self::Depthwise { taps: taps.into_iter().map(own).collect(), mult },
-            Self::Dense { taps, groups } => Self::Dense { taps: taps.into_iter().map(own).collect(), groups },
+            Self::Dense { taps, groups, wino } => Self::Dense {
+                taps: taps.into_iter().map(own).collect(),
+                groups,
+                wino: wino.map(|w| w.into_iter().map(own).collect()),
+            },
         }
     }
 }
@@ -547,7 +576,10 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
             }
             acc.expect("kernel >= 1")
         }
-        Taps::Dense { taps, groups } => {
+        Taps::Dense { taps, groups, wino } => {
+            if let Some(wino) = wino.as_ref().filter(|_| winograd_applies(spec, ci / groups, taps[0].dims()[1], n)) {
+                run_winograd(x, wino, *groups, (l, r), n)
+            } else {
             let cig = ci / groups;
             // Time-major, padded: tap j's rows are a contiguous run.
             let xp = pad_dim(time_major(x), 1, l, r + tp - padded);
@@ -583,6 +615,7 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
                 })
                 .collect();
             if ys.len() == 1 { ys.into_iter().next().expect("one batch") } else { Tensor::cat(ys, 0) }
+            }
         }
     };
     match bias {
@@ -592,6 +625,58 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
         }
         None => y,
     }
+}
+
+/// May this conv take the Winograd arm: the shape F(2,3) fits (dense
+/// size-3, stride and dilation 1), the running model's judged pick says
+/// so, and the products are wide enough that the multiplies saved
+/// (`2·ci·co` a tile) outweigh the transform adds (`4·ci + 4·co` a tile)
+/// twice over. The race decides per model; this gate only keeps shapes
+/// the arithmetic cannot pay for on the direct form.
+fn winograd_applies(spec: &ConvSpec, cig: usize, cog: usize, n: usize) -> bool {
+    spec.kernel == 3 && spec.stride == 1 && spec.dilation == 1 && n >= 2 && cig * cog >= 4 * (cig + cog) && crate::flex::switches::winograd_on()
+}
+
+/// Winograd F(2,3): `x [b, ci, t]` → `[b, co, n]` (no bias; the caller
+/// adds it), padded `(l, r)`, `wino` the `G`-transformed weights of
+/// [`Taps::Dense`] (index `g * 4 + i`). Tiles of two outputs read four
+/// inputs `d`; `Bᵀd = (d0-d2, d1+d2, d2-d1, d1-d3)`, the four products
+/// `m` come back through `Aᵀm = (m0+m1+m2, m1-m2-m3)`. An odd `n` pads
+/// one extra zero input and drops the last output.
+fn run_winograd(x: Tensor<3>, wino: &[Tensor<2>], groups: usize, (l, r): (usize, usize), n: usize) -> Tensor<3> {
+    let [b, ci, t] = x.dims();
+    let cig = ci / groups;
+    let m = n.div_ceil(2);
+    // Exactly the 2m+2 rows the tiles read (one past the padded input
+    // when n is odd).
+    let xp = pad_dim(time_major(x), 1, l, r + (2 * m + 2).saturating_sub(t + l + r));
+    let ys: Vec<Tensor<3>> = (0..b)
+        .map(|bi| {
+            let xb = xp.clone().narrow(0, bi, 1).reshape([m + 1, 2, ci]);
+            let even = xb.clone().narrow(1, 0, 1).reshape([m + 1, ci]);
+            let odd = xb.narrow(1, 1, 1).reshape([m + 1, ci]);
+            let (e0, e1) = (even.clone().narrow(0, 0, m), even.narrow(0, 1, m));
+            let (o0, o1) = (odd.clone().narrow(0, 0, m), odd.narrow(0, 1, m));
+            let v = [e0.sub(e1.clone()), o0.clone() + e1.clone(), e1.sub(o0.clone()), o0.sub(o1)];
+            let parts: Vec<Tensor<2>> = (0..groups)
+                .map(|g| {
+                    let p: Vec<Tensor<2>> = (0..4)
+                        .map(|i| {
+                            let rows = if groups == 1 { v[i].clone() } else { v[i].clone().narrow(1, g * cig, cig) };
+                            super::linear::project(rows, wino[g * 4 + i].clone())
+                        })
+                        .collect();
+                    let cog = p[0].dims()[1];
+                    let y0 = p[0].clone() + p[1].clone() + p[2].clone();
+                    let y1 = p[1].clone().sub(p[2].clone()).sub(p[3].clone());
+                    Tensor::cat(vec![y0.reshape([m, 1, cog]), y1.reshape([m, 1, cog])], 1).reshape([2 * m, cog]).narrow(0, 0, n)
+                })
+                .collect();
+            let y = if parts.len() == 1 { parts.into_iter().next().expect("one group") } else { Tensor::cat(parts, 1) };
+            y.swap_dims(0, 1).unsqueeze_dim::<3>(0)
+        })
+        .collect();
+    if ys.len() == 1 { ys.into_iter().next().expect("one batch") } else { Tensor::cat(ys, 0) }
 }
 
 /// One-off conv over a PyTorch-layout weight `w [co, ci/g, k]`: `x [b, ci, t]`
@@ -789,7 +874,7 @@ impl Conv {
                 };
                 run(cat(inputs, 1), &sub, bias.as_ref(), &self.spec.with_groups(sel), self.spec.pads())
             }
-            Taps::Dense { taps, groups } if *groups > 1 => {
+            Taps::Dense { taps, groups, wino } if *groups > 1 => {
                 let k = self.spec.kernel;
                 let cig = ci / groups;
                 let mut gs = Vec::new();
@@ -797,20 +882,23 @@ impl Conv {
                     assert!(r.start % cog == 0 && r.end % cog == 0, "grouped conv channels: whole groups");
                     gs.extend(r.start / cog..r.end / cog);
                 }
-                let sub = Taps::Dense { taps: gs.iter().flat_map(|&gi| taps[gi * k..(gi + 1) * k].iter().cloned()).collect(), groups: gs.len() };
+                let sub = Taps::Dense {
+                    taps: gs.iter().flat_map(|&gi| taps[gi * k..(gi + 1) * k].iter().cloned()).collect(),
+                    groups: gs.len(),
+                    wino: wino.as_ref().map(|w| gs.iter().flat_map(|&gi| w[gi * 4..(gi + 1) * 4].iter().cloned()).collect()),
+                };
                 let xi = cat(gs.iter().map(|&gi| x.clone().narrow(1, gi * cig, cig)).collect(), 1);
                 run(xi, &sub, bias.as_ref(), &self.spec.with_groups(gs.len()), self.spec.pads())
             }
-            Taps::Dense { taps, .. } => {
+            Taps::Dense { taps, wino, .. } => {
+                let cols = |w: &Tensor<2>| {
+                    let p: Vec<Tensor<2>> = ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect();
+                    if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 1) }
+                };
                 let sub = Taps::Dense {
-                    taps: taps
-                        .iter()
-                        .map(|w| {
-                            let p: Vec<Tensor<2>> = ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect();
-                            if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 1) }
-                        })
-                        .collect(),
+                    taps: taps.iter().map(cols).collect(),
                     groups: 1,
+                    wino: wino.as_ref().map(|w| w.iter().map(cols).collect()),
                 };
                 run(x, &sub, bias.as_ref(), &self.spec, self.spec.pads())
             }
@@ -890,7 +978,7 @@ impl Conv {
                 let cols: Vec<Vec<f32>> = taps.iter().map(|t| host(t.clone())).collect();
                 (0..co * k).map(|i| cols[i % k][i / k]).collect()
             }
-            Taps::Dense { taps, groups } => {
+            Taps::Dense { taps, groups, .. } => {
                 let (cig, cog) = (self.ci / groups, co / groups);
                 let mats: Vec<Vec<f32>> = taps.iter().map(|t| host(t.clone())).collect();
                 let mut w = vec![0.0; co * cig * k];
@@ -1385,6 +1473,66 @@ mod general_tests {
                 }
             }
         }
+    }
+
+    /// Winograd F(2,3) is a raced arm: off by default, and where the
+    /// pick turns it on it matches the definition to transform rounding
+    /// (well above the 20 dB floor the roadmap item names), for odd and
+    /// even lengths, every padding, grouped, and through channel subsets.
+    /// Shapes it does not fit stay on the direct form bit for bit.
+    #[test]
+    fn winograd_matches_naive_where_it_applies() {
+        let profile = std::sync::Arc::new(crate::flex::switches::Profile::default());
+        let (_, set) = crate::flex::switches::winograd_knob(&profile);
+        set(1);
+        crate::flex::switches::scoped(Some(profile), || {
+            assert!(crate::flex::switches::winograd_on());
+            let mut seed = 400;
+            for &(ci, co, g) in &[(32usize, 32usize, 1usize), (32, 48, 2), (64, 16, 1)] {
+                for pad in [Pad::Causal, Pad::Same, Pad::Explicit(1, 1), Pad::Explicit(0, 0), Pad::Explicit(2, 0)] {
+                    for t in [37usize, 38] {
+                        seed += 1;
+                        let spec = ConvSpec::new(3).with_groups(g).with_pad(pad);
+                        let (b, x, w, bias) = (2, rand(2 * ci * t, seed), rand(co * (ci / g) * 3, seed + 100), rand(co, seed + 200));
+                        let want = naive(&x, b, ci, t, &w, co, &bias, &spec);
+                        let layer = Conv::new(t3(&w, [co, ci / g, 3]), Some(t1(&bias)), spec);
+                        let got = vec3(layer.forward(t3(&x, [b, ci, t])));
+                        let (mut sig, mut err) = (0f64, 0f64);
+                        for (a, c) in got.iter().zip(&want) {
+                            sig += f64::from(*c) * f64::from(*c);
+                            err += f64::from(a - c) * f64::from(a - c);
+                        }
+                        let db = 10.0 * (sig / err.max(1e-30)).log10();
+                        assert!(db > 30.0, "ci{ci} co{co} g{g} {pad:?} t{t}: {db:.1} dB");
+                    }
+                }
+            }
+            // A channel subset takes the same arm over its own columns.
+            let (ci, co, t) = (32usize, 32usize, 37usize);
+            let spec = ConvSpec::new(3).with_pad(Pad::Same);
+            let (x, w, bias) = (rand(ci * t, 501), rand(co * ci * 3, 502), rand(co, 503));
+            let want = naive(&x, 1, ci, t, &w, co, &bias, &spec);
+            let layer = Conv::new(t3(&w, [co, ci, 3]), Some(t1(&bias)), spec);
+            let got = vec3(layer.forward_channels(t3(&x, [1, ci, t]), &[0..16, 24..32]));
+            let n = spec.out_len(t);
+            let sliced: Vec<f32> = (0..16).chain(24..32).flat_map(|o| want[o * n..(o + 1) * n].iter().copied()).collect();
+            close(&got, &sliced, "winograd channels");
+            // Too small to pay, strided, dilated: direct, bit for bit.
+            for (ci, co, spec) in [
+                (8usize, 8usize, ConvSpec::new(3).with_pad(Pad::Same)),
+                (32, 32, ConvSpec::new(3).with_stride(2).with_pad(Pad::Same)),
+                (32, 32, ConvSpec::new(3).with_dilation(2).with_pad(Pad::Same)),
+            ] {
+                let (x, w) = (rand(ci * 37, 601), rand(co * ci * 3, 602));
+                let layer = Conv::new(t3(&w, [co, ci, 3]), None, spec);
+                let on = vec3(layer.forward(t3(&x, [1, ci, 37])));
+                set(0);
+                let off = vec3(layer.forward(t3(&x, [1, ci, 37])));
+                set(1);
+                assert_eq!(on, off, "ci{ci} {spec:?} stays direct");
+            }
+        });
+        assert!(!crate::flex::switches::winograd_on(), "the pick does not leak");
     }
 
     /// Whatever matrix kernel the tuner picks must run every length, whether

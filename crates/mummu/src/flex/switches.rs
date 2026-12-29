@@ -34,6 +34,12 @@
 //!   reads every logit, and a sentinel is not one.
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
+//! - `conv-winograd`: size-3 dense convs in the shared convolution by
+//!   Winograd F(2,3) (four half-length products for two outputs, a third
+//!   fewer multiplies, transforms on both sides) vs the direct shifted
+//!   products. Float only: in int8 the transform error grows, so an int8
+//!   conv never takes it, and a model whose convs all run int8 races a
+//!   tie and keeps the direct side.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -64,6 +70,7 @@ pub const MICRO_BATCH_DEFAULT: usize = 512;
 pub struct Profile {
     no_gdn: AtomicBool,
     sdot: AtomicBool,
+    winograd: AtomicBool,
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
     device_batch: AtomicUsize,
@@ -85,6 +92,7 @@ impl Default for Profile {
         Self {
             no_gdn: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
+            winograd: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
             device_batch: AtomicUsize::new(usize::MAX),
@@ -330,6 +338,14 @@ pub fn conv_prefers_sdot() -> bool {
     read(|p| p.sdot.load(Ordering::Relaxed), false)
 }
 
+/// May the running model's size-3 dense convs run Winograd F(2,3) in
+/// the shared convolution (auto's judged pick; untuned: no, the direct
+/// shifted products are the reference)?
+#[must_use]
+pub fn winograd_on() -> bool {
+    read(|p| p.winograd.load(Ordering::Relaxed), false)
+}
+
 /// Does this chip have both conv kernels to choose between?
 #[must_use]
 pub fn conv_kernel_choice() -> bool {
@@ -421,6 +437,15 @@ pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-conv-kernel".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.sdot.store(s == 1, Ordering::Relaxed)))
 }
 
+/// `conv-winograd` on `p`: 0 direct shifted products, 1 Winograd F(2,3)
+/// where the shared convolution applies it (dense, kernel 3, stride and
+/// dilation 1, float; see [`crate::nn::conv`]).
+#[must_use]
+pub fn winograd_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "conv-winograd".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.winograd.store(s == 1, Ordering::Relaxed)))
+}
+
 /// The host-path switches a graph on `device` exposes, writing `p`.
 /// `has_gdn`: the graph has a gated-delta-net block. Accelerator-resident
 /// graphs expose only the accelerator prefill switch ([`half_prefill_knob`]).
@@ -501,6 +526,7 @@ mod tests {
         for (make, read) in [
             (fused_gdn_knob as fn(&Arc<Profile>) -> Switch, (|| usize::from(!gdn_on())) as fn() -> usize),
             (conv_kernel_knob, || usize::from(conv_prefers_sdot())),
+            (winograd_knob, || usize::from(winograd_on())),
             (gpu_share_knob, || usize::from(gpu_share_on())),
         ] {
             // The alternative is faster and as good: picked, and left applied.
@@ -511,7 +537,7 @@ mod tests {
             assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, |s| s == 1)), (0, 0));
         }
         // Nothing leaked to this thread or the process.
-        assert!(gdn_on() && !conv_prefers_sdot());
+        assert!(gdn_on() && !conv_prefers_sdot() && !winograd_on());
     }
 
     #[test]
