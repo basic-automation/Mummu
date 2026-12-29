@@ -256,8 +256,12 @@ impl ResStack {
 
     /// On the int8 host path once its convs are quantised (never while a
     /// file's router may leave experts out: that is the float path's).
+    /// Every conv must hold its 8-bit weights: calibration may keep them
+    /// for one conv and drop them for a later one (a conv that cannot take
+    /// them, a cached verdict that releases one site), and `fwd_tm` reads
+    /// them all — a stack quantised in part runs float, whole.
     fn host(&self) -> bool {
-        self.convs1[0].int8().is_some() && self.gates.iter().all(Option::is_none)
+        self.convs1.iter().chain(&self.convs2).all(|c| c.int8().is_some()) && self.gates.iter().all(Option::is_none)
     }
 
     /// Int8 path on a time-major `[t][c]` host buffer with moments `st`:

@@ -7788,9 +7788,15 @@
   to another file identity and another channel order, so main does not use them (its texts say so)
   and a user of the converted file tunes from nothing. Tune it on the machines at hand and offer the
   result the way known tunes are offered.
-- [ ] **A possible crash in the vocoder when 8-bit weights are dropped for a later stack but kept
+- [x] **A possible crash in the vocoder when 8-bit weights are dropped for a later stack but kept
   for the first** (`styled.rs` around line 287). Seen by reading older code, not confirmed. Write a
-  test that drops them that way.
+  test that drops them that way. Done 2026-12-29: confirmed by reading — a later *stack* was safe
+  (`Stacks::forward` takes the int8 path only when every stack is quantised), but inside one stack
+  `ResStack::host()` checked only the first conv while `fwd_tm` expects every conv's 8-bit weights,
+  so keeping them for the first conv and dropping a later one panicked. `host()` now requires every
+  conv quantised; a part-quantised stack runs float whole. Test
+  `a_stack_quantised_in_part_runs_float_whole` drops them that way (1 of 4, then 3 of 4 convs) and
+  holds the run bit for bit to the unquantised one; written, not run (testing before release).
 - [ ] **Kokoro's duration step as a general building block.** Asked for by the user in December: the
   predictor's per-token count, rounding and speed should be ordinary steps, with one general "repeat
   each row by its count" block that shares the gather code of the expert pool, so that Kokoro is
