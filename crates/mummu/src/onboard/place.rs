@@ -29,6 +29,30 @@
 //! by the same plan, which picks the level of each part with its device, among
 //! the levels [`set_level`] allows. Auto races and judges that setting like
 //! any lossy knob; on the host alone it is all there is to plan.
+//!
+//! Conditions the plans of 25 December named, for whoever edits this (the
+//! roadmap's warning item, audited 2026-12-29):
+//!
+//! - Moves between requests use the same use counts, or they undo each
+//!   other: [`fold`] is the one door counts enter by, [`hold`] folds once
+//!   before a race and [`release`] drops what the race counted, and
+//!   [`stay_put`] keeps a split row's residents where the arm leaves who
+//!   fills them to the last tokens.
+//! - New counts need a new key for saved values: [`use_key`]'s version is
+//!   bumped whenever what a count means changes, and [`race_id`]'s whenever
+//!   the arms or the counts they are raced under do.
+//! - An unconfirmed swap is never recorded as done: [`plan::apply`] records
+//!   a row only as the device confirms it, [`settle`] says whether the whole
+//!   plan landed, and a move's trial is kept only where it did.
+//! - A failed allocation can fall between the two stages of a swap: tested
+//!   in [`plan`] (`a_failed_allocation_between_the_stages_of_a_swap…`).
+//! - The race between whole and split rows runs again with new counts:
+//!   [`hold`] folds the counts measured so far before the arms are timed,
+//!   and nothing folds while they are.
+//! - Split models keep [`PIECE`]-token pieces and their reserve; larger
+//!   pieces only between requests and only if the reserve still fits:
+//!   [`fit_piece`] widens only where its caller says no request is running
+//!   and the wider reserve fits beside the weights ([`beside_kept`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -1084,6 +1108,13 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
     out
 }
 
+/// What the saved use counts are under. The version is bumped whenever what
+/// a count means changes (how runs are counted, faded or read back), so
+/// counts of the old meaning are never planned from as if they were new.
+fn use_key(id: &str) -> String {
+    format!("expert-use-v1-{id}")
+}
+
 fn rates_key(id: &str, device: &Device) -> String {
     format!("place-rates-v10-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
@@ -1150,7 +1181,9 @@ fn more_extra(before: u64, total: u64) -> u64 {
     (before * 2).clamp(total / 16, total / 2)
 }
 
-/// What auto's race of the arms is saved under.
+/// What auto's race of the arms is saved under. The version is bumped
+/// whenever the arms, or the counts they are raced under, change meaning:
+/// the race then runs again instead of answering from the old counts.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
     format!("graph-{id}-place12-{}", crate::backend::runtime_name(device))
@@ -1347,7 +1380,7 @@ pub fn retime(g: &mut Graph, stop: &dyn Fn() -> bool) -> bool {
             eprintln!("[mummu] placement: {e}");
         }
         (st.rates, st.cross_s, st.guessed) = (rates, cross_s, true);
-        served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
+        served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room).map(|_| ()));
         false
     })
     .unwrap_or(false)
@@ -1446,7 +1479,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         beside: 0,
         most,
         looked: (0, 0.0),
-        usage: read(&format!("expert-use-v1-{id}")).filter(|u: &Usage| u.fits(&units)).unwrap_or_default(),
+        usage: read(&use_key(id)).filter(|u: &Usage| u.fits(&units)).unwrap_or_default(),
         id: id.to_string(),
         device: device.clone(),
         held: vec![None; rows.len()],
@@ -1512,7 +1545,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         }
         None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
     };
-    settle(g, st, plan, room)
+    settle(g, st, plan, room).map(|_| ())
 }
 
 /// The best level this machine can hold `g`'s weights at, and the level to
@@ -1630,11 +1663,14 @@ fn with<R>(g: &mut Graph, f: impl FnOnce(&mut Graph, &mut State) -> R) -> Option
     Some(r)
 }
 
-/// Apply `plan` and record what came of it.
+/// Apply `plan` and record what came of it; whether it landed whole. A plan
+/// that stopped early is not recorded as done: what is held is what the
+/// device confirmed, and the caller keeps no trial of a move that did not
+/// happen.
 ///
 /// # Errors
 /// As [`bring_home`].
-fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<(), String> {
+fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<bool, String> {
     let rows = st.rows.clone();
     // The drafting graph shares the head's copy: it leaves before the head.
     let head = st.parts.iter().rposition(|(of, _)| *of == Of::Main);
@@ -1663,6 +1699,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
         card.there = there(&held, card.parts.len());
         if let Err(e) = plan::apply(&mut card, &rows, &mut held, &plan.rows) {
             eprintln!("[mummu] placement stopped early, the rest runs on the host: {e}");
+            st.last_hold = Some("a move stopped early; the rest runs on the host");
         }
         let sent = card.sent;
         if sent.1 > 0.0 {
@@ -1685,7 +1722,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     st.predicted_s = if st.rates.is_empty() { 0.0 } else { st.problem(&now, &[]).predict(&st.costs(), &st.held) };
     st.arm = plan.arm;
     st.settled_now();
-    Ok(())
+    Ok(st.held == plan.rows)
 }
 
 /// Bytes a request of `ctx` tokens may need beside the weights: the graph's
@@ -1995,7 +2032,7 @@ pub fn set_arm(g: &mut Graph, s: usize) {
         let room = st.racing.or_else(|| st.room()).unwrap_or(0);
         let rows = st.items();
         let p = st.problem(&rows, &[room]).solve(RACED[s.min(RACED.len() - 1)], &st.costs());
-        served(settle(g, st, p, room));
+        served(settle(g, st, p, room).map(|_| ()));
     });
 }
 
@@ -2113,7 +2150,7 @@ fn fold(pool: Option<&ExpertPool>, st: &mut State) {
     st.unsaved += most;
     if st.unsaved >= 1024 {
         st.unsaved = 0;
-        write(&format!("expert-use-v1-{}", st.id), &st.usage);
+        write(&use_key(&st.id), &st.usage);
     }
 }
 
@@ -2159,7 +2196,7 @@ pub fn after_request(g: &mut Graph) -> bool {
             }
             if now > was * SLOWER && plan::held_bytes(&held, &st.rows, 0) <= room {
                 eprintln!("[mummu] placement: tokens went from {:.1} to {:.1} ms, the move is undone", was * 1e3, now * 1e3);
-                served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
+                served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room).map(|_| ()));
                 st.still = st.steps + plan::HORIZON as u64;
                 st.last_hold = Some("the last move made tokens slower and was undone");
                 st.say();
@@ -2176,8 +2213,13 @@ pub fn after_request(g: &mut Graph) -> bool {
             // Of several moves in a row the first one's start is what the
             // last is held to.
             let was = st.trial.take().or_else(|| Some((st.held.clone(), st.pace.token_s()?)));
-            served(settle(g, st, want, room));
-            st.trial = was;
+            let landed = settle(g, st, want, room).unwrap_or_else(|e| {
+                served(Err(e));
+                false
+            });
+            // A move that did not land whole has no pace to judge: keeping
+            // its trial would undo, or keep, a move that never happened.
+            st.trial = landed.then_some(was).flatten();
             st.say();
         }
         trunk_held(st) != before
@@ -2369,7 +2411,7 @@ fn give_back(g: &mut Graph, st: &mut State, room: u64) {
     out.into_iter().for_each(|l| want[l] = None);
     // The plan before no longer fits: nothing to go back to.
     st.trial = None;
-    served(settle(g, st, Plan { arm: st.arm, rows: want, predicted_s: 0.0 }, room));
+    served(settle(g, st, Plan { arm: st.arm, rows: want, predicted_s: 0.0 }, room).map(|_| ()));
     eprintln!("[mummu] placement: the card has less room, weights went home");
     st.say();
 }

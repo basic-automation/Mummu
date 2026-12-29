@@ -849,11 +849,24 @@ mod tests {
         puts: usize,
         /// This row's upload fails without a word; the check finds it.
         silent: Option<usize>,
+        /// How an in-place swap answers: it lands, it is refused with
+        /// nothing changed, or a write fails and the row holds nothing.
+        swap: Option<Swap>,
+        /// Room left when the releases are done: another program took the
+        /// rest between the two stages of a swap.
+        shrink: Option<u64>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Swap {
+        Lands,
+        Refused,
+        Lost,
     }
 
     impl Fake {
         fn new(rooms: &[u64], rows: &[Row]) -> Self {
-            Self { rooms: rooms.to_vec(), rows: rows.to_vec(), on: vec![None; rows.len()], puts: 0, silent: None }
+            Self { rooms: rooms.to_vec(), rows: rows.to_vec(), on: vec![None; rows.len()], puts: 0, silent: None, swap: None, shrink: None }
         }
         fn check(&self) {
             for (d, &room) in self.rooms.iter().enumerate() {
@@ -880,6 +893,25 @@ mod tests {
         fn release(&mut self, row: usize) -> Result<(), String> {
             self.on[row] = None;
             Ok(())
+        }
+        fn exchange(&mut self, d: usize, row: usize, experts: &[u16]) -> bool {
+            match self.swap {
+                Some(Swap::Lands) => {
+                    self.on[row] = Some((d, experts.to_vec()));
+                    self.check();
+                    true
+                }
+                Some(Swap::Lost) => {
+                    self.on[row] = None;
+                    false
+                }
+                _ => false,
+            }
+        }
+        fn settle(&mut self) {
+            if let Some(room) = self.shrink.take() {
+                self.rooms[0] = room;
+            }
         }
     }
 
@@ -1150,6 +1182,59 @@ mod tests {
         let e = apply(&mut f, &rows, &mut held, &plan.rows).unwrap_err();
         assert!(e.contains("row 2"), "{e}");
         assert_eq!(held.iter().filter(|h| h.is_some()).count(), 1, "the one before stays, it and what follows run at home");
+    }
+
+    /// A swap is recorded only as the device confirms it: refused, the old
+    /// residents are released and the new ones uploaded; lost mid-write,
+    /// the row holds nothing until the upload lands; and where that upload
+    /// then fails, nothing is recorded as resident.
+    #[test]
+    fn an_unconfirmed_swap_is_never_recorded_as_done() {
+        let rows = vec![row(8, 2); 2];
+        let (was, want): (Held, Held) = (vec![Some((0, vec![0, 1])), None], vec![Some((0, vec![2, 3])), None]);
+        for swap in [Swap::Lands, Swap::Refused, Swap::Lost] {
+            let (mut f, mut held) = (Fake::new(&[16 * MIB], &rows), was.clone());
+            f.on.clone_from(&held);
+            f.swap = Some(swap);
+            apply(&mut f, &rows, &mut held, &want).unwrap();
+            assert_eq!(held, want);
+            assert_eq!(held, f.on, "held is what the device holds");
+        }
+        // The write is lost and the upload after it fails too.
+        let (mut f, mut held) = (Fake::new(&[16 * MIB], &rows), was);
+        f.on.clone_from(&held);
+        f.swap = Some(Swap::Lost);
+        f.silent = Some(0);
+        assert!(apply(&mut f, &rows, &mut held, &want).is_err());
+        assert_eq!(held, vec![None, None], "neither the old nor the new residents are recorded");
+        assert_eq!(held, f.on);
+    }
+
+    /// A failed allocation can fall between the two stages of a swap: the
+    /// old row has left, the new one cannot arrive. What is recorded is
+    /// neither, the rest stay home, and a later try lands the whole plan.
+    #[test]
+    fn a_failed_allocation_between_the_stages_of_a_swap_records_neither_side() {
+        let rows = vec![row(8, 2); 2];
+        let (was, want): (Held, Held) = (vec![Some((0, (0..8).collect())), None], vec![None, Some((0, (0..8).collect()))]);
+        // The upload itself fails after the release.
+        let (mut f, mut held) = (Fake::new(&[8 * MIB], &rows), was.clone());
+        f.on.clone_from(&held);
+        f.silent = Some(1);
+        assert!(apply(&mut f, &rows, &mut held, &want).is_err());
+        assert_eq!(held, vec![None, None]);
+        assert_eq!(held, f.on);
+        f.silent = None;
+        apply(&mut f, &rows, &mut held, &want).unwrap();
+        assert_eq!(held, want, "the retry lands it");
+        // The room goes between the release and the arrival instead.
+        let (mut f, mut held) = (Fake::new(&[8 * MIB], &rows), was);
+        f.on.clone_from(&held);
+        f.shrink = Some(4 * MIB);
+        let e = apply(&mut f, &rows, &mut held, &want).unwrap_err();
+        assert!(e.contains("room"), "{e}");
+        assert_eq!(held, vec![None, None], "what left is not recorded as back, what could not arrive is not recorded as there");
+        assert_eq!(held, f.on);
     }
 
     #[test]
