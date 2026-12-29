@@ -4850,7 +4850,7 @@
 
 ### P10 — Training & adapters
 - [ ] *(2026-08-21, fleshed out by the mistral.rs scan — was one line.)*
-- [ ] **LoRA adapter inference** *(mistral.rs parity)* — load a HF PEFT adapter
+- [x] **LoRA adapter inference** *(2026-12-28, done: `onboard::lora` reads PEFT adapters — merge-on-load via `hf::open_with_adapter` (f32 merge into a held shard, modules_to_save, embedding, fan_in_fan_out, rank/alpha patterns, rsLoRA; DoRA refused by name) and unmerged `LoraLinear` beside the base matmul. Graph wiring of the unmerged form is the hot-swap item below; the peft reference-logits gate waits for release testing.)* *(mistral.rs parity)* — load a HF PEFT adapter
       (`adapter_config.json` + `adapter_model.safetensors`) onto a zoo model. Two application modes,
       both wanted: **merge-on-load** (W ← W + (α/r)·B·A at import — zero per-token cost; the default
       "no config" path) and **unmerged** (keep A/B beside the base matmul — a small per-token cost

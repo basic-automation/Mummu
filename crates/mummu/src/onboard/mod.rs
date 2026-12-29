@@ -27,6 +27,7 @@ pub mod hf;
 pub(crate) mod ir;
 pub mod knobs;
 pub mod layers;
+pub mod lora;
 pub mod moe;
 mod mixture;
 pub mod mtp;

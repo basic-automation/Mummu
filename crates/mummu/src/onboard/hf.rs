@@ -126,7 +126,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// The GGUF name of a checkpoint's tensor; `None` when it has none here.
-fn gguf_name(name: &str) -> Option<String> {
+pub(crate) fn gguf_name(name: &str) -> Option<String> {
     let name = bare(name);
     // BERT's only stack is its encoder; an encoder-decoder's names say which.
     let one = |n: &&str| ["layer.", "albert_layer_groups.", "embedding_hidden_mapping_in."].iter().any(|p| n.starts_with(p));
@@ -261,6 +261,18 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
 /// without a GGUF name, or of a type a GGUF cannot hold.
 pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
     read_dir(dir, generates, false)
+}
+
+/// [`open`] with a PEFT LoRA adapter merged on load (`W ← W + (α/r)·B·A`,
+/// [`super::lora`]): the default adapter path, zero per-token cost.
+///
+/// # Errors
+/// As [`open`], plus an adapter that does not fit this checkpoint.
+pub fn open_with_adapter(dir: &Path, adapter_dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
+    let mut f = read_dir(dir, generates, false)?;
+    let adapter = super::lora::Adapter::open(adapter_dir).map_err(|reason| ImportError::Parse { file: adapter_dir.to_path_buf(), reason })?;
+    adapter.merge_into(&mut f).map_err(|reason| ImportError::Parse { file: adapter_dir.to_path_buf(), reason })?;
+    Ok(f)
 }
 
 /// A dense checkpoint's header and tensors for the dense-to-MoE converter
