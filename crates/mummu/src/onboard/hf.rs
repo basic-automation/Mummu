@@ -281,6 +281,7 @@ fn read_dir(dir: &Path, generates: bool, dense_source: bool) -> Result<GgufFile,
     let config: Value = serde_json::from_slice(&bytes).map_err(|e| parse(&path, e.to_string()))?;
     let arch = config.get("model_type").and_then(Value::as_str).ok_or_else(|| parse(&path, "no model_type".into()))?;
     let metadata = metadata(arch, &config).map_err(|e| parse(&path, e))?;
+    let quant = super::gptq::config(dir, &config).map_err(|e| parse(&path, e))?;
 
     // Safetensors, else the state dict older checkpoints shipped.
     let dict = dir.join("pytorch_model.bin");
@@ -292,8 +293,15 @@ fn read_dir(dir: &Path, generates: bool, dense_source: bool) -> Result<GgufFile,
     };
     let mut f = GgufFile { path: shards[0].clone(), version: 3, metadata, tensors: Vec::new(), alignment: 1, data_offset: 0, shards: Vec::new() };
     let mut read = Ok(());
-    for path in shards {
-        read = read.and(if path.extension().is_some_and(|e| e == "safetensors") { shard(&mut f, path) } else { state_dict(&mut f, path) });
+    if let Some(quant) = &quant {
+        if shards.iter().any(|p| p.extension().is_none_or(|e| e != "safetensors")) {
+            return Err(parse(dir, "a quantized checkpoint in a PyTorch state dict is not read here".into()));
+        }
+        read = quant_shards(&mut f, shards, quant);
+    } else {
+        for path in shards {
+            read = read.and(if path.extension().is_some_and(|e| e == "safetensors") { shard(&mut f, path) } else { state_dict(&mut f, path) });
+        }
     }
     // A dense model is refused as one, whatever else no block takes of it;
     // but experts may be in the tensors that have no name here.
@@ -394,5 +402,146 @@ fn entry(f: &mut GgufFile, name: &str, shape: &[u64], dtype: GgmlType, offset: u
         return Err(format!("'{name}' is there twice"));
     }
     f.tensors.push(GgufTensorInfo { name: gguf, dims: shape.iter().rev().copied().collect(), dtype, offset });
+    Ok(())
+}
+
+/// The shards of a calibration-quantized checkpoint: float tensors as they
+/// lie, each packed linear dequantized into held bytes under its `.weight`
+/// name. Companions may sit in another shard than their `qweight`, so every
+/// header is read before any tensor is placed; a companion with no packed
+/// linear, or a float `.weight` beside one, is refused by name.
+fn quant_shards(f: &mut GgufFile, shards: Vec<PathBuf>, quant: &super::gptq::Quant) -> Result<(), ImportError> {
+    use std::collections::{HashMap, HashSet};
+    let bad = |path: &Path, reason: String| ImportError::Parse { file: path.to_path_buf(), reason };
+    let mut headers = Vec::new();
+    for path in &shards {
+        headers.push(SafetensorsHeader::open(path).map_err(|e| bad(path, e.to_string()))?);
+    }
+    // name → (shard, entry)
+    let mut at: HashMap<&str, (usize, &crate::safetensors::TensorEntry)> = HashMap::new();
+    for (i, h) in headers.iter().enumerate() {
+        for (name, t) in &h.tensors {
+            if at.insert(name, (i, t)).is_some() {
+                return Err(bad(&shards[i], format!("'{name}' is there twice")));
+            }
+        }
+    }
+    let packed = quant.kind.packed();
+    let companions = [".qzeros", ".scales", ".g_idx", ".weight_scale", ".weight_zero_point", ".weight_shape"];
+    let mut consumed: HashSet<&str> = HashSet::new();
+    let mut linears: Vec<(&str, usize)> = Vec::new(); // (prefix, shard of the packed tensor)
+    for (name, (i, _)) in &at {
+        if let Some(prefix) = name.strip_suffix(packed) {
+            linears.push((prefix, *i));
+            consumed.insert(name);
+            for c in companions {
+                if let Some((full, _)) = at.get_key_value(format!("{prefix}{c}").as_str()) {
+                    consumed.insert(*full);
+                }
+            }
+            if at.contains_key(format!("{prefix}.weight").as_str()) {
+                return Err(bad(&shards[*i], format!("'{prefix}' has both a packed tensor and a float .weight")));
+            }
+        }
+    }
+    if linears.is_empty() {
+        return Err(bad(&shards[0], format!("the quant config names a packed layout, and no tensor ends in {packed}")));
+    }
+    for name in at.keys() {
+        if companions.iter().any(|c| name.ends_with(c)) && !consumed.contains(name) {
+            return Err(bad(&shards[at[name].0], format!("'{name}' is a quant companion with no packed linear beside it")));
+        }
+    }
+    linears.sort();
+    let read = |name: &str| -> Result<Vec<u8>, ImportError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (i, t) = at[name];
+        let path = &shards[i];
+        let mut file = std::fs::File::open(path).map_err(|e| bad(path, e.to_string()))?;
+        file.seek(SeekFrom::Start(headers[i].data_offset + t.offsets.0)).map_err(|e| bad(path, e.to_string()))?;
+        let mut bytes = vec![0u8; usize::try_from(t.byte_len()).map_err(|_| bad(path, format!("'{name}' is wider than memory")))?];
+        file.read_exact(&mut bytes).map_err(|e| bad(path, e.to_string()))?;
+        Ok(bytes)
+    };
+    let words = |name: &str| -> Result<Vec<i32>, ImportError> {
+        let (i, t) = at[name];
+        if t.dtype != "I32" {
+            return Err(bad(&shards[i], format!("'{name}' is {}, not I32", t.dtype)));
+        }
+        Ok(read(name)?.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().expect("4 bytes"))).collect())
+    };
+    let floats = |name: &str| -> Result<Vec<f32>, ImportError> {
+        let (i, t) = at[name];
+        let bytes = read(name)?;
+        match t.dtype.as_str() {
+            "F32" => Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect()),
+            "F16" => Ok(bytes.chunks_exact(2).map(|c| f32::from(half::f16::from_bits(u16::from_le_bytes(c.try_into().expect("2 bytes"))))).collect()),
+            "BF16" => Ok(bytes.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes(c.try_into().expect("2 bytes"))) << 16)).collect()),
+            other => Err(bad(&shards[i], format!("'{name}' is {other}, not a float type"))),
+        }
+    };
+    let shape2 = |name: &str| -> Result<[usize; 2], ImportError> {
+        let (i, t) = at[name];
+        match t.shape.as_slice() {
+            [a, b] => Ok([usize::try_from(*a).unwrap_or(usize::MAX), usize::try_from(*b).unwrap_or(usize::MAX)]),
+            s => Err(bad(&shards[i], format!("'{name}' shape {s:?} is not a matrix"))),
+        }
+    };
+    for (i, h) in headers.iter().enumerate() {
+        let path = &shards[i];
+        let start = f.tensors.len();
+        let mut placed = Ok(());
+        for (name, t) in h.tensors.iter().filter(|(n, _)| !beside(n) && !consumed.contains(n.as_str())) {
+            let dtype = match t.dtype.as_str() {
+                "F32" => Ok(GgmlType::F32),
+                "F16" => Ok(GgmlType::F16),
+                "BF16" => Ok(GgmlType::BF16),
+                other => Err(format!("'{name}' is {other}, not a float type")),
+            };
+            placed = placed.and(dtype.and_then(|dtype| entry(f, name, &t.shape, dtype, t.offsets.0)));
+        }
+        f.shards.push(GgufShard { path: path.clone(), data_offset: h.data_offset, tensors: start..f.tensors.len(), held: None });
+        placed.map_err(|e| bad(path, e))?;
+        // This shard's packed linears, dequantized into one held payload.
+        let start = f.tensors.len();
+        let mut bytes: Vec<u8> = Vec::new();
+        for (prefix, _) in linears.iter().filter(|(_, s)| *s == i) {
+            let (scales_name, zeros_name) = match quant.kind {
+                super::gptq::Kind::Compressed => (format!("{prefix}.weight_scale"), format!("{prefix}.weight_zero_point")),
+                _ => (format!("{prefix}.scales"), format!("{prefix}.qzeros")),
+            };
+            if !at.contains_key(scales_name.as_str()) {
+                return Err(bad(path, format!("'{prefix}' has no {}", scales_name.rsplit('.').next().unwrap_or("scales"))));
+            }
+            let qweight = words(&format!("{prefix}{packed}"))?;
+            let scales = floats(&scales_name)?;
+            let qzeros = at.contains_key(zeros_name.as_str()).then(|| words(&zeros_name)).transpose()?;
+            let g_idx = at.contains_key(format!("{prefix}.g_idx").as_str()).then(|| words(&format!("{prefix}.g_idx"))).transpose()?;
+            let p = super::gptq::Packed {
+                qweight: &qweight,
+                qweight_shape: shape2(&format!("{prefix}{packed}"))?,
+                qzeros: match &qzeros {
+                    Some(z) => Some((z.as_slice(), shape2(&zeros_name)?)),
+                    None => None,
+                },
+                scales: &scales,
+                scales_shape: if scales.len() == 1 { [1, 1] } else { shape2(&scales_name)? },
+                g_idx: g_idx.as_deref(),
+            };
+            let (weight, [out, input]) = super::gptq::dequantize(quant, &format!("{prefix}{packed}"), &p).map_err(|e| bad(path, e))?;
+            if at.contains_key(format!("{prefix}.weight_shape").as_str()) {
+                let want = words(&format!("{prefix}.weight_shape"))?;
+                if want.len() != 2 || want[0] as usize != out || want[1] as usize != input {
+                    return Err(bad(path, format!("'{prefix}.weight_shape' {want:?} is not [{out}, {input}]")));
+                }
+            }
+            let offset = bytes.len() as u64;
+            bytes.extend(weight.iter().flat_map(|v| v.to_le_bytes()));
+            entry(f, &format!("{prefix}.weight"), &[out as u64, input as u64], GgmlType::F32, offset).map_err(|e| bad(path, e))?;
+        }
+        if f.tensors.len() > start {
+            f.shards.push(GgufShard { path: path.clone(), data_offset: 0, tensors: start..f.tensors.len(), held: Some(Arc::new(bytes)) });
+        }
+    }
     Ok(())
 }
