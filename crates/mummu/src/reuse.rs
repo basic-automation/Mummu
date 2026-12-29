@@ -35,7 +35,10 @@
 //! resume's perplexity loss (its KL to the reference) is inside
 //! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
 //! quality; one over the budget rejects reuse for the store (until it is
-//! cleared). The request itself is answered by a whole prefill meanwhile. The
+//! cleared). The request itself is answered by a whole prefill meanwhile.
+//! A program embedding Mummu without its server can instead settle the
+//! verdict between requests with [`Store::judge_idle`], one kept entry at
+//! a time, so its first follow-ups do not pay for the check. The
 //! reference has the kept state's pieces, and its experts at the same places
 //! ([`crate::nn::moe::lent_as`]), because some models magnify rounding:
 //! Qwen4-35B moves by a KL of 0.003 to 0.046 with where a prompt is cut and by
@@ -342,6 +345,37 @@ impl Store {
                 None
             }
         }
+    }
+
+    /// One judging step in quiet time, for a program that embeds Mummu
+    /// without its server: judge a kept entry against its own prompt, so
+    /// the first follow-ups need not pay for the check inside the request.
+    /// Call it between requests until it stops returning
+    /// [`Verdict::Judging`]; each call judges at most one hit, and a call
+    /// with nothing kept (or a verdict already reached) does nothing.
+    /// The same entry may be judged more than once when it is all the
+    /// store holds — weaker evidence than separate chats, and the request
+    /// path's judging remains for whatever this leaves unsettled.
+    pub fn judge_idle<M: CausalLm + ?Sized>(&self, model: &M, device: &Device) -> Verdict {
+        if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") || !matches!(self.verdict(), Verdict::Judging { .. }) {
+            return self.verdict();
+        }
+        // The kept prompt whose resume saves the most, held to the request
+        // path's rule: judging runs what is not shared twice, so only for
+        // a hit that saves as much.
+        let prompt = self.with::<M::Cache, _>(|es| {
+            es.list
+                .iter()
+                .filter(|e| e.tokens.len() >= 2)
+                .max_by_key(|e| e.points.iter().map(|(p, _)| (*p).min(e.tokens.len() - 1)).max().unwrap_or(0))
+                .map(|e| e.tokens.clone())
+        });
+        if let Some(prompt) = prompt
+            && let Some(r) = self.lookup::<M::Cache>(&prompt, false).filter(|r| 2 * r.at >= prompt.len())
+        {
+            self.judge(model, &prompt, r, device);
+        }
+        self.verdict()
     }
 
     /// Judge one hit (see the module docs) and fold it into the verdict.
@@ -1117,6 +1151,30 @@ mod tests {
         let s = store();
         s.judge(&Cuts, &prompt, Resume { at: 90, cache: read(&other[..90], &[]).1, pieces: vec![(90, None)] }, &d);
         assert_eq!(s.verdict(), Verdict::Rejected);
+    }
+
+    /// An embedding program settles the verdict between requests: idle
+    /// steps judge the kept entry, and the follow-up then resumes without
+    /// paying for the check inside the request.
+    #[test]
+    fn judging_can_run_between_requests() {
+        let d = crate::backend::cpu_device();
+        let prompt: Vec<u32> = (0..100).map(|i| i * 5 + 3).collect();
+        let s = store();
+        assert_eq!(s.judge_idle(&Cuts, &d), Verdict::Judging { passed: 0 }, "nothing kept, nothing judged");
+        let mut c = Cuts.new_cache();
+        Cuts.forward_advance(&prompt[..40], 0, &mut c, &d);
+        Cuts.forward_advance(&prompt[40..90], 40, &mut c, &d);
+        s.keep(&prompt, vec![(90, Kept { cache: c, pieces: vec![(40, None), (90, None)] })]);
+        for n in 1..=JUDGE_HITS {
+            let want = if n == JUDGE_HITS { Verdict::Accepted } else { Verdict::Judging { passed: n } };
+            assert_eq!(s.judge_idle(&Cuts, &d), want);
+        }
+        assert_eq!(s.judge_idle(&Cuts, &d), Verdict::Accepted, "a reached verdict is left alone");
+        let mut next = prompt.clone();
+        next.push(7);
+        let r = s.resume_for(&Cuts, &next, &d).expect("the follow-up resumes");
+        assert_eq!(r.at, 90);
     }
 
     /// Prompts go over in the pieces the model takes, unless states are kept on
