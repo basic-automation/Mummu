@@ -183,7 +183,7 @@ async function refresh() {
   const failed = h.status === "error";
   dev.classList.toggle("bad", failed);
   if (failed) {
-    dev.textContent = `${h.device} — GPU failed`;
+    dev.textContent = `${h.error && h.error.device ? h.error.device : h.device} — failed`;
     if (h.error) dev.title = h.error.message;
   }
   // textContent, not innerHTML: these come off the wire like everything else.
@@ -408,7 +408,7 @@ function makeProgress() {
       // is exactly when an empty bubble would be the worst answer.
       if (st.phase !== "error" && !st.error) return false;
       label.textContent = st.phase === "error"
-        ? `error — the GPU backend failed; ${recoveryText(st.error)}`
+        ? `error — ${st.error && st.error.device ? st.error.device : "the GPU backend"} failed; ${recoveryText(st.error)}`
         : "";
       track.className = "track rest";
       fill.style.width = "0%";
