@@ -145,6 +145,7 @@ const HEAD: &str = "cls.output.weight";
 const HEAD_BIAS: &str = "cls.output.bias";
 
 /// Where the answers' logits come from.
+#[derive(Clone)]
 enum Head {
     /// Rows of the language model's own head.
     Vocabulary { yes: u32, no: u32 },
@@ -419,6 +420,58 @@ impl Reranker {
         Ok((relevance, ids.len()))
     }
 
+    /// Tune this reranker's graph for this machine ([`crate::auto::tune_retrieval`]):
+    /// its knobs raced and judged on [`crate::auto::RETRIEVAL_PROBES`]
+    /// scored as requests score them — by ranking (the right document
+    /// first) and by the answer logits against the exact ones. `id` is the
+    /// weights' [`crate::auto::file_id`]. A load that finds the picks
+    /// cached applies them with [`Self::apply_picks`] instead of racing
+    /// again.
+    ///
+    /// # Errors
+    /// A probe pair does not tokenize, or the sample fails.
+    pub fn tune(&mut self, id: &str, device: &Device) -> Result<Vec<usize>, String> {
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for probe in crate::auto::RETRIEVAL_PROBES {
+            for doc in probe.docs {
+                rows.push(self.prompt_ids(probe.query, doc, None)?.0);
+            }
+        }
+        let head = self.head.clone();
+        let device = device.clone();
+        crate::auto::tune_retrieval(&mut self.lm, id, "rerank", &device, move |graph| {
+            let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
+            let logits = pair_logits(graph, &head, &refs, &device)?;
+            let vocab = logits.first().map_or(0, Vec::len);
+            let yes = match &head {
+                Head::Vocabulary { .. } => 1,
+                Head::Labels { yes, .. } => *yes,
+            };
+            let mut scores = Vec::with_capacity(crate::auto::RETRIEVAL_PROBES.len());
+            let mut at = 0;
+            for probe in crate::auto::RETRIEVAL_PROBES {
+                scores.push(logits[at..at + probe.docs.len()].iter().map(|row| share(row, yes)).collect());
+                at += probe.docs.len();
+            }
+            let (mrr, top1) = crate::auto::retrieval_ranking(&scores);
+            if crate::auto::trace_on() {
+                eprintln!("mummu::auto: retrieval sample MRR {mrr:.4}");
+            }
+            Ok(crate::auto::Output::Parts(vec![
+                crate::auto::Output::Task { correct: top1 },
+                crate::auto::Output::Logits { rows: logits.concat(), vocab },
+            ]))
+        })
+    }
+
+    /// Put this reranker at its cached tune picks, if it has them
+    /// ([`crate::auto::apply_retrieval_picks`]): whether it did, so a load
+    /// without them queues [`Self::tune`] behind it instead of waiting.
+    #[must_use]
+    pub fn apply_picks(&mut self, id: &str, device: &Device) -> bool {
+        crate::auto::apply_retrieval_picks(&mut self.lm, id, "rerank", device)
+    }
+
     /// Score every document against `query`, most relevant first (ties keep
     /// the caller's order). Pairs go through the trunk in padded batches
     /// ([`pool::pooled_batch`]) where the graph batches, each alone where
@@ -519,6 +572,32 @@ fn share(logits: &[f32], yes: usize) -> f32 {
     let most = rest().fold(f32::NEG_INFINITY, f32::max);
     let others = if logits.len() < 2 { 0.0 } else { most + rest().map(|v| (v - most).exp()).sum::<f32>().ln() };
     relevance(logits[yes], others)
+}
+
+/// The answer logits of every pair in `rows`, in order: one padded
+/// batch's last-token states through the head, read back here (the tune
+/// sample's synchronous form of [`Reranker::score_rows`]).
+fn pair_logits(graph: &Graph, head: &Head, rows: &[&[u32]], device: &Device) -> Result<Vec<Vec<f32>>, String> {
+    let hidden = pool::pooled_batch(graph, rows, Pooling::LastToken, device);
+    let width = hidden.dims()[1];
+    let read = match head {
+        Head::Vocabulary { yes, no } => graph.head_rows(hidden, &[*no, *yes], device),
+        Head::Labels { .. } => hidden,
+    };
+    let read = read.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("rerank readback: {e:?}"))?;
+    let stride = match head {
+        Head::Vocabulary { .. } => 2,
+        Head::Labels { .. } => width,
+    };
+    Ok(read
+        .chunks_exact(stride)
+        .map(|row| match head {
+            Head::Vocabulary { .. } => row.to_vec(),
+            Head::Labels { rows: weights, bias, .. } => {
+                weights.chunks(width).zip(bias).map(|(w, b)| w.iter().zip(row).map(|(w, x)| w * x).sum::<f32>() + b).collect()
+            }
+        })
+        .collect())
 }
 
 /// Most relevant first; equal scores keep their input order.

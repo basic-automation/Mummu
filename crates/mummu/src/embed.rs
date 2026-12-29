@@ -558,6 +558,60 @@ impl Embedder {
         self.embed_rows(&rows, device).await
     }
 
+    /// Tune this embedder's graph for this machine ([`crate::auto::tune_retrieval`]):
+    /// its knobs raced and judged on [`crate::auto::RETRIEVAL_PROBES`]
+    /// embedded as requests embed them — the query with its prompt, the
+    /// documents with theirs — by ranking (the right document first) and
+    /// by cosine against the exact vectors. `id` is the weights'
+    /// [`crate::auto::file_id`]. A load that finds the picks cached applies
+    /// them with [`Self::apply_picks`] instead of racing again.
+    ///
+    /// # Errors
+    /// A probe text does not tokenize, or the sample fails.
+    pub fn tune(&mut self, id: &str, device: &Device) -> Result<Vec<usize>, String> {
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for probe in crate::auto::RETRIEVAL_PROBES {
+            rows.push(self.tokenize(&self.prompted(probe.query, TextKind::Query, None))?.0);
+            for doc in probe.docs {
+                rows.push(self.tokenize(&self.prompted(doc, TextKind::Document, None))?.0);
+            }
+        }
+        let (pooling, normalize, dim) = (self.pooling, self.normalize, self.dims());
+        let device = device.clone();
+        crate::auto::tune_retrieval(&mut self.encoder, id, "embed", &device, move |graph| {
+            let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
+            let flat = crate::onboard::pool::embed_batch(graph, &refs, pooling, normalize, &device)
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .map_err(|e| format!("embedding readback: {e:?}"))?;
+            let vectors: Vec<&[f32]> = flat.chunks_exact(dim).collect();
+            let mut scores = Vec::with_capacity(crate::auto::RETRIEVAL_PROBES.len());
+            let mut at = 0;
+            for probe in crate::auto::RETRIEVAL_PROBES {
+                let query = vectors[at];
+                scores.push(probe.docs.iter().enumerate().map(|(i, _)| cosine(query, vectors[at + 1 + i])).collect());
+                at += 1 + probe.docs.len();
+            }
+            let (mrr, top1) = crate::auto::retrieval_ranking(&scores);
+            if crate::auto::trace_on() {
+                eprintln!("mummu::auto: retrieval sample MRR {mrr:.4}");
+            }
+            Ok(crate::auto::Output::Parts(vec![
+                crate::auto::Output::Task { correct: top1 },
+                crate::auto::Output::Embeddings { rows: flat, dim },
+            ]))
+        })
+    }
+
+    /// Put this embedder at its cached tune picks, if it has them
+    /// ([`crate::auto::apply_retrieval_picks`]): whether it did, so a load
+    /// without them queues [`Self::tune`] behind it instead of waiting.
+    #[must_use]
+    pub fn apply_picks(&mut self, id: &str, device: &Device) -> bool {
+        crate::auto::apply_retrieval_picks(&mut self.encoder, id, "embed", device)
+    }
+
     async fn embed_rows(&self, rows: &[Vec<u32>], device: &Device) -> Result<Vec<Vec<f32>>, String> {
         if rows.is_empty() {
             return Ok(Vec::new());

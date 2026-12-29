@@ -3357,6 +3357,194 @@ fn tune_graph_knobs(
     picks
 }
 
+/// One retrieval probe: a query, its candidate documents, and which of them
+/// answers it. The set is small and fixed, so a tune's sample is the same
+/// work a request does — embed a query and its documents, or score the
+/// pairs — and its ranking is judged, not only its numbers' closeness:
+/// a setting that keeps every vector within cosine of exact but puts a
+/// wrong document first has lost what the model is for.
+pub struct RetrievalProbe {
+    pub query: &'static str,
+    pub docs: &'static [&'static str],
+    /// Index of the document that answers `query`.
+    pub correct: usize,
+}
+
+/// The probes a retrieval tune is judged on ([`tune_retrieval`]): distinct
+/// topics, the right document in a different place each time, distractors
+/// that share words with the query without answering it.
+pub const RETRIEVAL_PROBES: &[RetrievalProbe] = &[
+    RetrievalProbe {
+        query: "How does water move between the oceans, the air and the land?",
+        docs: &[
+            "Ocean tides rise and fall twice a day as the Moon's gravity pulls on the seas.",
+            "Water evaporates from oceans and land, condenses into clouds, falls as rain, and runs back to the sea.",
+            "Rivers carry dissolved salts to the ocean, which is why seawater is salty.",
+        ],
+        correct: 1,
+    },
+    RetrievalProbe {
+        query: "Why does the Moon change shape in the sky over a month?",
+        docs: &[
+            "The Moon's phases come from sunlight lighting different parts of its face as it orbits Earth.",
+            "A lunar eclipse happens when Earth's shadow falls across the Moon.",
+            "The Moon is slowly drifting away from Earth, a few centimetres a year.",
+        ],
+        correct: 0,
+    },
+    RetrievalProbe {
+        query: "What makes bread dough rise before it is baked?",
+        docs: &[
+            "Kneading dough develops gluten, the protein network that gives bread its chew.",
+            "A hot oven sets the crust first, which is why loaves are scored before baking.",
+            "Yeast feeds on sugars in the flour and releases carbon dioxide, inflating the dough.",
+        ],
+        correct: 2,
+    },
+    RetrievalProbe {
+        query: "How do vaccines train the immune system?",
+        docs: &[
+            "Antibiotics kill bacteria directly and do nothing against viruses.",
+            "A vaccine shows the immune system a harmless form of a germ, so it learns to recognise the real one.",
+            "Fever is the body raising its temperature to slow an infection down.",
+        ],
+        correct: 1,
+    },
+    RetrievalProbe {
+        query: "Why do we see lightning before we hear thunder?",
+        docs: &[
+            "Light travels far faster than sound, so the flash arrives long before the thunder does.",
+            "Thunder is the sound of air expanding explosively around a lightning bolt.",
+            "Lightning forms when charge builds up between a storm cloud and the ground.",
+        ],
+        correct: 0,
+    },
+    RetrievalProbe {
+        query: "What causes the seasons on Earth?",
+        docs: &[
+            "Earth's distance from the Sun changes slightly over its elliptical orbit.",
+            "Ocean currents carry warm water toward the poles and cold water back.",
+            "Earth's axis is tilted, so each hemisphere leans toward the Sun for part of the year.",
+        ],
+        correct: 2,
+    },
+];
+
+/// Place of the right document (1 first) in `scores`: ahead of it every
+/// document scored higher, and those scored the same that come before it.
+#[must_use]
+pub fn retrieval_rank(scores: &[f32], correct: usize) -> usize {
+    let c = scores[correct];
+    1 + scores.iter().enumerate().filter(|&(j, &s)| j != correct && (s > c || (s == c && j < correct))).count()
+}
+
+/// Mean reciprocal rank of the right document over the probes, and whether
+/// it came first in each: the ranking a retrieval tune is judged by beside
+/// the closeness of its numbers ([`Output::Task`]).
+#[must_use]
+pub fn retrieval_ranking(scores: &[Vec<f32>]) -> (f64, Vec<bool>) {
+    let mut mrr = 0.0;
+    let mut top1 = Vec::with_capacity(scores.len());
+    for (probe, s) in RETRIEVAL_PROBES.iter().zip(scores) {
+        let rank = retrieval_rank(s, probe.correct);
+        mrr += 1.0 / rank as f64;
+        top1.push(rank == 1);
+    }
+    (if scores.is_empty() { 0.0 } else { mrr / scores.len() as f64 }, top1)
+}
+
+/// The cache id a retrieval model's tune is kept under: its own, so the
+/// same file loaded as a chat model (or as the other retrieval kind) keeps
+/// that tune apart from this one. The knobs themselves are offered under
+/// the plain weights id, where the file's native precision sites are
+/// registered.
+fn retrieval_id(id: &str, kind: &str) -> String {
+    format!("retrieval-{kind}-{id}")
+}
+
+/// [`AutoModel`] for a retrieval graph (an embedder's or reranker's trunk):
+/// the graph's knobs ([`graph_knobs`]), judged on the sample its owner
+/// runs over [`RETRIEVAL_PROBES`]. No ledger: what it may lose is the
+/// sample's own bar (cosine, ranking), not a share of a language model's
+/// perplexity budget, and no placement: where a retrieval model runs is
+/// its server's decision, made against the chat model's card.
+struct GraphKnobs<'a> {
+    graph: &'a crate::onboard::Graph,
+    id: String,
+    knobs: Vec<(Knob, Box<dyn Fn(usize)>)>,
+    sample: Box<dyn Fn(&crate::onboard::Graph) -> Result<Output, String> + 'a>,
+}
+
+impl AutoModel for GraphKnobs<'_> {
+    fn weights_id(&self) -> String {
+        self.id.clone()
+    }
+    fn run_sample(&self) -> Result<Output, String> {
+        (self.sample)(self.graph)
+    }
+    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+        Vec::new()
+    }
+    fn set_pool(&mut self, _pool: Option<Arc<rayon::ThreadPool>>) {}
+    fn knobs(&self) -> Vec<Knob> {
+        self.knobs.iter().map(|(k, _)| k.clone()).collect()
+    }
+    fn set_knob(&mut self, knob: usize, setting: usize) {
+        crate::init::checkpoint();
+        if let Some((_, f)) = self.knobs.get(knob) {
+            f(setting);
+        }
+    }
+}
+
+/// Tune a retrieval model's graph: every knob it is offered
+/// ([`graph_knobs`] — precision, the host kernels' switches, a routed
+/// pool's), raced and judged on `sample`, which runs [`RETRIEVAL_PROBES`]
+/// through the model as a request would and answers with its ranking
+/// ([`Output::Task`]) beside its numbers ([`Output::Embeddings`] or the
+/// answer logits). Picks are cached under the weights' retrieval id, so a
+/// later load applies them without racing ([`apply_retrieval_picks`]).
+/// `id` is the weights' [`file_id`].
+///
+/// The sample is timed where it runs; picks timed on the host are applied
+/// on an accelerator too (their quality was judged, and a precision or
+/// top-k pick does not run slower there), while a knob only one side is
+/// offered keeps its exact setting on the other.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_retrieval(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    kind: &str,
+    device: &burn::tensor::Device,
+    sample: impl Fn(&crate::onboard::Graph) -> Result<Output, String>,
+) -> Result<Vec<usize>, String> {
+    let knobs = graph_knobs(graph, id, device);
+    let mut m = GraphKnobs { graph: &*graph, id: retrieval_id(id, kind), knobs, sample: Box::new(sample) };
+    tune_knobs(&mut m)
+}
+
+/// Put a retrieval graph at its cached picks ([`tune_retrieval`]) without
+/// timing anything, a knob the cache lacks at exact. Whether a tune is
+/// cached at all: `false` leaves every knob exact, and the caller queues
+/// the tune behind the load ([`crate::init::tune_in_background`]), as a
+/// served chat model's first load does. `MUMMU_AUTO=off` counts as cached:
+/// nothing is to be queued.
+#[must_use]
+pub fn apply_retrieval_picks(graph: &mut crate::onboard::Graph, id: &str, kind: &str, device: &burn::tensor::Device) -> bool {
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        return true;
+    }
+    let knobs = graph_knobs(graph, id, device);
+    let cached = saved_knobs(&retrieval_id(id, kind), "").filter(|c| c.distance.is_none_or(|d| d <= 1.0));
+    for (k, set) in &knobs {
+        let pick = cached.as_ref().and_then(|c| c.picks.iter().find(|(n, _)| *n == k.name)).map_or(0, |(_, s)| if *s < k.settings { *s } else { 0 });
+        set(pick);
+    }
+    cached.is_some()
+}
+
 /// Every setting `graph` is offered, by the blocks and weights it has and
 /// where they are; what they belong to is not asked:
 ///
@@ -3976,6 +4164,71 @@ mod knob_tests {
         assert!(audio_verdict(&spectral, &[]) > 1.0);
         // Damage the spectrum does not show still counts.
         assert!(audio_verdict(&[0.5; 2], &[0.0, 5.0]) > 1.0);
+    }
+
+    /// The retrieval sample's ranking: MRR and top-1 from per-probe scores,
+    /// ties counting against the document that comes later.
+    #[test]
+    fn retrieval_ranking_counts_mrr_and_top1() {
+        // Every probe's right document first, by construction of the scores.
+        let first: Vec<Vec<f32>> = RETRIEVAL_PROBES
+            .iter()
+            .map(|p| (0..p.docs.len()).map(|i| if i == p.correct { 1.0 } else { 0.0 }).collect())
+            .collect();
+        let (mrr, top1) = retrieval_ranking(&first);
+        assert_eq!(mrr, 1.0);
+        assert!(top1.iter().all(|t| *t));
+        // The right document last in the first probe, first in the rest.
+        let mut last = first.clone();
+        last[0] = vec![3.0, 2.0, 1.0];
+        assert_eq!(RETRIEVAL_PROBES[0].correct, 1, "the scores above put it second");
+        let (mrr, top1) = retrieval_ranking(&last);
+        let n = RETRIEVAL_PROBES.len() as f64;
+        assert!((mrr - (0.5 + (n - 1.0)) / n).abs() < 1e-12, "{mrr}");
+        assert_eq!(top1.iter().filter(|t| **t).count(), RETRIEVAL_PROBES.len() - 1);
+        // A tie ahead of the right document counts against it; behind, not.
+        assert_eq!(retrieval_rank(&[1.0, 1.0, 0.0], 1), 2);
+        assert_eq!(retrieval_rank(&[0.0, 1.0, 1.0], 1), 1);
+    }
+
+    /// The probe set the judge relies on: every probe has a right document
+    /// among its candidates, and the right place varies, so a sample cannot
+    /// rank well by position alone.
+    #[test]
+    fn retrieval_probes_are_well_formed() {
+        assert!(RETRIEVAL_PROBES.len() >= 4);
+        for probe in RETRIEVAL_PROBES {
+            assert!(probe.docs.len() >= 3 && probe.correct < probe.docs.len());
+            assert!(!probe.query.is_empty() && probe.docs.iter().all(|d| !d.is_empty()));
+        }
+        let places: std::collections::HashSet<usize> = RETRIEVAL_PROBES.iter().map(|p| p.correct).collect();
+        assert!(places.len() >= 3, "{places:?}");
+    }
+
+    /// A retrieval sample is judged by its worst part: vectors within
+    /// cosine of exact do not excuse a lost ranking, and a kept ranking
+    /// does not excuse moved vectors.
+    #[test]
+    fn a_retrieval_sample_is_judged_by_ranking_and_cosine() {
+        let exact = Output::Parts(vec![
+            Output::Task { correct: vec![true; 6] },
+            Output::Embeddings { rows: vec![1.0, 0.0, 0.0, 1.0], dim: 2 },
+        ]);
+        let same = exact.clone();
+        assert_eq!(same.distance(&exact), 0.0);
+        // Two probes lost: over the one-probe bar, however close the vectors.
+        let lost = Output::Parts(vec![
+            Output::Task { correct: vec![true, true, true, true, false, false] },
+            Output::Embeddings { rows: vec![1.0, 0.0, 0.0, 1.0], dim: 2 },
+        ]);
+        assert!(lost.distance(&exact) > 1.0);
+        // One probe lost is the bar itself; a vector turned past cosine
+        // 0.99 fails on its own.
+        let turned = Output::Parts(vec![
+            Output::Task { correct: vec![true; 6] },
+            Output::Embeddings { rows: vec![0.0, 1.0, 0.0, 1.0], dim: 2 },
+        ]);
+        assert!(turned.distance(&exact) > 1.0);
     }
 
     /// What went wrong on 2026-12-24: one lucky pass put a size ahead that is
