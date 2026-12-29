@@ -1083,6 +1083,10 @@ impl Call {
         super::attn_gpu::attention_mma(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.sight)
     }
 
+    fn host(&self) -> Tensor<4> {
+        super::attn_host::attention(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.sight)
+    }
+
     fn materialised(&self) -> Tensor<4> {
         let group = self.query.dims()[1] / self.keys.dims()[1];
         // In f32 whatever this model's judge allows: the pick is every model's.
@@ -1111,12 +1115,14 @@ fn path_shape(kernel: &'static str, query: &Tensor<4>, k_all: &Tensor<4>, masked
 }
 
 /// The answer of the yes / no race `race` for this call, `default` while it
-/// waits.
+/// waits. `on_card`: the waiting race holds device buffers and may compile
+/// for seconds; a host race holds neither and settles in any idle moment.
 fn path_wins(
     shape: &Shape,
     (query, k_all, v_all, mask): (&Tensor<4>, &Tensor<4>, &Tensor<4>, Option<&Tensor<4>>),
     (scale, sight): (f32, Sight),
     default: bool,
+    on_card: bool,
     race: fn(&Call, &Timer<'_>) -> Option<(Config, f64)>,
 ) -> bool {
     if let Some(c) = super::launch::known(shape) {
@@ -1128,7 +1134,7 @@ fn path_wins(
         // Scores and probabilities, and as much again to compute them.
         let scores = (b * nh * t * k_all.dims()[2] * 4).min(SCORE_BUDGET_BYTES);
         let call = call.clone();
-        Later { bytes: 3 * scores as u64, long: true, race: Box::new(move |t| race(&call, t)) }
+        Later { bytes: if on_card { 3 * scores as u64 } else { 0 }, long: on_card, race: Box::new(move |t| race(&call, t)) }
     });
     c[0] == 1
 }
@@ -1149,7 +1155,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
         return true;
     }
     let shape = path_shape("attention-mma-v3", query, k_all, mask.is_some(), sight);
-    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), false, |c, t| {
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), false, true, |c, t| {
         let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.sight);
         // NaN or overflow anywhere makes the f32 sum non-finite.
         let finite = c.mma().abs().sum().into_data().convert::<f32>().try_into_vec::<f32>().is_ok_and(|v| v.first().is_some_and(|x| x.is_finite()));
@@ -1173,7 +1179,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
 /// matmuls to tune.
 fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
     let shape = path_shape("attention-path-v2", query, k_all, mask.is_some(), sight);
-    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, |c, t| {
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, true, |c, t| {
         // Quality first, judged against an exact (f64, host) reference on
         // sampled rows: the fused path races only if it is as good as or
         // better than the materialised path on those rows. (The materialised
@@ -1221,80 +1227,49 @@ fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, 
 /// Does the host tiled kernel beat the materialised path at this shape?
 /// Auto's race, as [`fused_wins`]: quality first against the exact f64
 /// reference on sampled rows (no worse than the materialised path), then
-/// time, interleaved, up to three pairs, once per (head shape, power-of-two
-/// `t` and `kv`, causal, threads, f32 or f16 cache). The verdict persists like the k-quant
-/// route's (not when the machine was busy), so a later process does not
-/// race at its first prompt of a shape.
+/// time, once per (head shape, power-of-two `t` and `kv`, causal, threads,
+/// f32 or f16 cache). Like the card paths it goes through
+/// [`super::launch::pick`]: a process with idle time answers on the fixed
+/// default (the tiled kernel) and races later while idle, so which way a
+/// first answer rounds does not depend on how a race on its own prompt
+/// happened to fall; the pick then persists for every later start.
 fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
-    type Key = ([usize; 4], usize, usize, usize, usize, bool);
-    static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
     let [b, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
-    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), sight.code(), rayon::current_num_threads(), k_all.dtype() == DType::F16);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-        return w;
-    }
-    let ambient = query.dtype();
-    let stored = format!(
-        "host-attn-v3-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}{}",
-        MACHINE.get_or_init(crate::persist::cpu_fingerprint),
-        key.1,
-        key.2,
-        key.3,
-        key.4,
-        if key.5 { "-half" } else { "" }
-    );
-    let known = crate::persist::read(&stored).and_then(|v| match v.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
-        _ => None,
-    });
-    if let Some(w) = known {
-        return *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w);
-    }
-    let group = nh / nkv;
-    let mat = || materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, sight.cap, group, ambient);
-    let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, sight);
-    let (mat_out, host_out) = (mat(), host());
-    let (err_h, err_m) = sampled_errors(query, k_all, v_all, &host_out, &mat_out, scale, sight);
-    let w = if as_exact(err_h, err_m) {
-        let (mut th, mut tm) = (f64::MAX, f64::MAX);
-        for _ in 0..3 {
-            let t0 = std::time::Instant::now();
-            drop(host());
-            th = th.min(t0.elapsed().as_secs_f64());
-            let t0 = std::time::Instant::now();
-            drop(mat());
-            tm = tm.min(t0.elapsed().as_secs_f64());
-            // A gap this wide has never reversed: a live prompt pays for
-            // the race, so stop.
-            if (th - tm).abs() >= th.max(tm) * crate::auto::RACE_CLEAR_GAP {
-                break;
+    // The last dimension packs what the card paths do not race over: the
+    // thread count, an f16 cache, and the query's dtype.
+    let dtype = match query.dtype() {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        DType::BF16 => 2,
+        _ => 3,
+    };
+    let packed = rayon::current_num_threads() << 3 | usize::from(k_all.dtype() == DType::F16) << 2 | dtype;
+    let dims = [b, nh, nkv, hd, t.next_power_of_two(), kv.next_power_of_two(), sight.code(), packed];
+    let shape = Shape { kernel: "host-attention-v1", device: format!("{:?}", query.device()), dims };
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, false, |c, t| {
+        let (mat_out, host_out) = (c.materialised(), c.host());
+        let (err_h, err_m) = sampled_errors(&c.query, &c.keys, &c.values, &host_out, &mat_out, c.scale, c.sight);
+        let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.sight).dims;
+        if !as_exact(err_h, err_m) {
+            if crate::auto::trace_on() {
+                eprintln!("auto: host attention t~{} kv~{}: tiled rejected, sampled rel err {err_h:.2e} vs materialised {err_m:.2e}", d[4], d[5]);
             }
+            return Some(([0; 3], f64::INFINITY));
         }
+        let th = c.time(t, [1, 0, 0], || c.host())?;
+        let tm = c.time(t, [0, 0, 0], || c.materialised())?;
         if crate::auto::trace_on() {
             eprintln!(
-                "auto: host attention t~{} kv~{} hd {hd} group {group}: tiled {:.3} ms (sampled rel err {err_h:.2e}) vs materialised {:.3} ms ({err_m:.2e})",
-                key.1,
-                key.2,
-                th * 1e3,
-                tm * 1e3
+                "auto: host attention t~{} kv~{} hd {} group {}: tiled {th:.3} ms (sampled rel err {err_h:.2e}) vs materialised {tm:.3} ms ({err_m:.2e})",
+                d[4],
+                d[5],
+                d[3],
+                d[1] / d[2]
             );
         }
-        th <= tm
-    } else {
-        if crate::auto::trace_on() {
-            eprintln!("auto: host attention t~{} kv~{}: tiled rejected, sampled rel err {err_h:.2e} vs materialised {err_m:.2e}", key.1, key.2);
-        }
-        false
-    };
-    if !crate::spec::machine_busy() {
-        crate::persist::write(&stored, if w { "1" } else { "0" });
-    }
-    // Two calls that raced at once both answer with the first verdict in.
-    *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w)
+        Some(([u32::from(th <= tm), 0, 0], th.min(tm)))
+    })
 }
 
 /// Is a host path with sampled error `err` as exact as one with `than`? The
