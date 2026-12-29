@@ -50,10 +50,18 @@ use super::{BackendChoice, Loaded, device_of, evict_held, recovery};
 use crate::recovery::{ChatError, DeviceKey};
 
 /// How long a session keeps admitting new requests before it lets the slot
-/// go (once its live sequences finish).
+/// go (once its live sequences finish). Derived from what it bounds:
+/// placement's idle maintenance (expert moves, tower drop) waits for the
+/// slot, so the span is the longest that maintenance may be starved by a
+/// steady stream — long enough that a burst of chat requests shares one
+/// session and its captured steps, short enough that a move a person is
+/// waiting on is not held for minutes.
 pub(super) const SESSION_SPAN: Duration = Duration::from_secs(30);
 
-/// How long a cached batcher outlives its last session.
+/// How long a cached batcher outlives its last session: four session spans,
+/// so back-to-back conversations on one load reuse its graphs and state,
+/// while a batcher nobody returned to does not hold card memory through
+/// another model's residency. Pressure drops it at once ([`release`]).
 pub(super) const KEEP_IDLE: Duration = Duration::from_secs(120);
 
 /// Sequences one batch decodes at once.

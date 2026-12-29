@@ -8215,11 +8215,19 @@
     full vocabulary; its own comment records a case where it lost badly (469 ms against 68 ms). It
     should be a per-model choice judged by auto, or be deleted where the two-pass output layer
     replaced it.
-  - [ ] **Hand-chosen constants.** Named by the audit of December 2026 as needing a measurement or a
+  - [x] **Hand-chosen constants.** Named by the audit of December 2026 as needing a measurement or a
     derivation: `IDLE` = 600 s, `HOTNESS_ALPHA` = 0.3, `MAX_WINDOW` = 8 drafted tokens, session span
     and idle time, single-sample site races, and one-row products always sent to the integer path.
     `POOL_CHUNK` = 512, `MAX_MOVES` = 16 and the budgets of a quarter and a half of the card are
-    gone (#164, #182).
+    gone (#164, #182). *2026-12-29: audited each. `HOTNESS_ALPHA` no longer exists (the disk
+    cache's decay and sysmon's `FREE_EWMA` already carry their derivations); site races are no
+    longer single-sample (host route best-of-three, accelerator races repeat close arms, grain
+    medians 25). `IDLE`/`TOWER_IDLE`, session span/idle and `MAX_WINDOW` now carry derivations at
+    their definitions — the window actually drafted was already measured, 8 is only its bound.
+    One-row host products now race the integer arm against the exact dequantized arm in their own
+    persisted bucket instead of always taking integer; one row on the card stays on the decode
+    kernel, for the reason stated there. Which arm wins on real shapes is the race's own
+    measurement, seen at release testing.*
 - [ ] **Delete code nothing uses any more.** From the proofs repository and the inventories, checked
   against main 4d797cb8: `mummu-schedule/src/p2.rs` (the guard feeds it but its estimate is never
   read; the server sorts a 30-sample window instead), `mummu/src/adapt.rs` (only a comment names

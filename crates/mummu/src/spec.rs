@@ -236,7 +236,14 @@ impl Drafter for PromptLookup {
     }
 }
 
-/// Largest window tried.
+/// Largest window tried. A bound, not a choice: the window actually
+/// drafted is picked from measured acceptance and measured verify cost
+/// ([`Window::next`]). The bound is where the marginal drafted token stops
+/// being able to pay for its verify row — expected tokens grow as
+/// `(1 - a^(t+1)) / (1 - a)` while verify cost grows with rows, so past
+/// eight even a strong acceptance (a = 0.9) adds under half a token for a
+/// whole extra row of every layer, and the draft pool and cost tables are
+/// sized by it.
 pub const MAX_WINDOW: usize = 8;
 /// Speculation must beat plain decoding by this factor to stay on (below
 /// it, measurement noise could switch it on for a loss).
