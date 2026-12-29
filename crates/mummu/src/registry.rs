@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 use crate::hub::{self, HubError, Progress};
 use crate::release::{Part, Release};
 
-/// What this checkpoint is, as the catalogue lists it: which task it serves
-/// and how it is talked to. Loading does not ask: [`crate::onboard`] reads the
-/// features off the file.
+/// What this checkpoint is, as the catalogue lists it: which task it serves.
+/// Loading does not ask, and neither does talking to it once its file is on
+/// disk: [`crate::onboard`] reads the features off the file, and the prompt
+/// format is the file's own chat template. The name is only what a model
+/// not yet downloaded is advertised by, and the fallback for a file that
+/// carries no usable template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Architecture {
     /// Qwen2 / Qwen2.5 decoder tiers.
@@ -205,9 +208,12 @@ impl ModelSpec {
     }
 
     /// Is how it is spoken to, or pooled, read from its file once that is on
-    /// disk ([`crate::discover`])? Not of a model the catalogue has words for.
+    /// disk ([`crate::discover`])? Of every chat and embedding model: the
+    /// catalogue's name for one is data, and its file's own template is what
+    /// it is spoken to by. Voice models are not read this way; nothing in
+    /// their file is a prompt format.
     pub(crate) const fn read_from_file(&self) -> bool {
-        matches!(self.architecture, Architecture::Other | Architecture::Embedder)
+        matches!(self.task(), Task::Generate | Task::Embed)
     }
 
     /// Are its files on disk?

@@ -258,6 +258,13 @@ impl ModelManager {
         let (found, refused) = crate::discover::discover(&out.root, &out.pullable);
         for spec in found {
             match out.catalog.iter_mut().find(|s| s.name == spec.name) {
+                // The catalogue's own file, read: the entry stays the
+                // catalogue's data, with what its file says about itself
+                // attached. Another file under the name is another model.
+                Some(entry) if entry.format == spec.format => {
+                    entry.architecture = spec.architecture;
+                    entry.file = spec.file;
+                }
                 Some(entry) => *entry = spec,
                 None => out.catalog.push(spec),
             }
