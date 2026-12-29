@@ -19,6 +19,7 @@
 pub mod arch;
 pub mod bank;
 pub mod build;
+pub mod cold_experts;
 pub mod diag;
 pub mod features;
 pub mod fires;
