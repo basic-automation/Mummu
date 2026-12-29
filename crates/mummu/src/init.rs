@@ -214,6 +214,22 @@ pub enum InitModel {
 }
 
 impl InitModel {
+    /// The model at `path`, of whichever kind the file says it is: a
+    /// converted Kokoro's header names its architecture `kokoro`, and
+    /// every other GGUF is a language model. A directory holding one
+    /// `.gguf` is read through to that file, as [`Self::Kokoro`] accepts.
+    /// A path whose header cannot be read is taken for a language model,
+    /// so its tune reports the unreadable file as it would have before.
+    /// [`Self::Kokoro`] and [`Self::Lm`] stay for callers that already
+    /// know.
+    #[must_use]
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let file = crate::models::kokoro::model_file(&path).unwrap_or_else(|_| path.clone());
+        let kokoro = crate::gguf::GgufFile::open(&file).is_ok_and(|f| f.architecture() == Some("kokoro"));
+        if kokoro { Self::Kokoro(path) } else { Self::Lm(path) }
+    }
+
     /// The id its tune is cached under.
     fn weights_id(&self) -> String {
         match self {
@@ -257,11 +273,11 @@ fn tune_lm(path: &std::path::Path) -> Result<(), String> {
     let prompt = tok.encode(crate::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
     // Its weights leave the registries with it.
     let mut lm = crate::disk::Stored::from(ob.graph);
-    crate::auto::tune_graph(&mut lm.graph, &crate::auto::file_id(path), prompt, &device).map(|_| ())
+    crate::auto::tune_one(crate::auto::ToTune::graph(&mut lm.graph, &crate::auto::file_id(path), prompt, &device)).map(|_| ())
 }
 
 /// Tune the weights `id` in the background with `tune` (load a host copy,
-/// run [`crate::auto::tune_graph`] on it), for a checkpoint [`InitModel`]
+/// run [`crate::auto::tune_one`] on it), for a checkpoint [`InitModel`]
 /// cannot name; same thread rules as [`init`].
 pub fn tune_in_background(id: &str, tune: impl FnOnce() -> Result<(), String> + Send + 'static) {
     if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
@@ -541,6 +557,29 @@ mod tests {
         assert_eq!(super::leaving(|| 7), 7);
         let e = std::panic::catch_unwind(|| super::interruptible(|| false, || super::leaving(|| panic!("its own")))).unwrap_err();
         assert_eq!(e.downcast_ref::<&str>(), Some(&"its own"));
+    }
+
+    /// One constructor reads the kind from the file: a converted Kokoro
+    /// names itself in its header, every other GGUF is a language model,
+    /// a directory is read through to its one `.gguf`, and a path that
+    /// cannot be read is left to the language-model tune to report.
+    #[test]
+    fn the_model_at_a_path_is_the_kind_its_file_names() {
+        use super::InitModel;
+        let dir = std::env::temp_dir().join(format!("mummu-init-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("voice")).unwrap();
+        let write = |path: &std::path::Path, arch: &str| {
+            let bytes = crate::gguf::tests::TestGguf::new().kv_str("general.architecture", arch).build();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write(&dir.join("voice/model.gguf"), "kokoro");
+        write(&dir.join("lm.gguf"), "qwen2");
+        assert!(matches!(InitModel::at(dir.join("voice")), InitModel::Kokoro(_)), "a directory holding a Kokoro");
+        assert!(matches!(InitModel::at(dir.join("voice/model.gguf")), InitModel::Kokoro(_)));
+        assert!(matches!(InitModel::at(dir.join("lm.gguf")), InitModel::Lm(_)));
+        assert!(matches!(InitModel::at(dir.join("missing.gguf")), InitModel::Lm(_)), "unreadable: reported by its tune");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

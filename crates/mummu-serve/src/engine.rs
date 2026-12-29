@@ -631,7 +631,7 @@ fn load_any(
             mummu::init::tune_in_background(&id.clone(), move || {
                 let host = mummu::backend::cpu_device();
                 let mut lm = Stored::open_dir(&dir, &host)?;
-                mummu::auto::tune_graph(&mut lm.graph, &id, prompt, &host).map(|_| ())
+                mummu::auto::tune_one(mummu::auto::ToTune::graph(&mut lm.graph, &id, prompt, &host)).map(|_| ())
             });
         }
     };

@@ -8237,6 +8237,7 @@
   and `auto::accelerator` still reads it, but the note of 22 Dec 2026 found that only tests call
   that function. Delete both, or keep them for the first option that uses the card again. Removing
   public items is a breaking change of a published crate and needs a version bump.
+- [x] **One tuner entry point instead of two.** `auto::tune` (a sample plus int8 calibration, used
   - 2026-12-29 (M-429): checked against current main and every in-flight buildout item. Deleted:
     `mummu/src/adapt.rs` (402 lines; only a server comment named it, reworded) and
     `mummu_schedule::divide` with its `Device`/`Plan` types and tests (no caller outside its own
@@ -8255,7 +8256,17 @@
   calibration step. Also `InitModel` still has two constructors, `Kokoro(path)` and `Lm(path)`,
   because apps call them; both go through the graph's own tuner. Done means one path-based
   constructor that reads from the file what kind of model it is, with the old names kept as thin
-  wrappers.
+  wrappers. Done 2026-12-29: `auto::tune_one(ToTune::sample(model, cpu, calibrate) |
+  ToTune::graph(graph, id, prompt, device))` is the one entry, calibration the optional step of
+  the sample form (off: none run or applied from cache, threads and knobs only); `tune` and
+  `tune_graph` are thin wrappers over it, and Kokoro, `init`'s LM tune and the server's
+  checkpoint tune call it directly. `InitModel::at(path)` reads the kind from the file (a
+  converted Kokoro's header architecture is `kokoro`; a directory is read through to its one
+  `.gguf`; an unreadable header is left to the LM tune to report), with `Kokoro(path)`/`Lm(path)`
+  kept for callers that already know. `tune_served` stays its own entry: it is the served
+  model's load-time form (cached picks applied, full tune queued), not a third way to run a
+  tune. Tests written, not run (no build/test until before release): calibration on/off through
+  the one entry, and `at` naming Kokoro/LM/directory/missing paths.
 - [ ] **Whisper keeps its own decoding loop.** Its network is two graphs of shared blocks (#170),
   but the greedy loop with lists of suppressed tokens, log-probabilities and a prompt of forced ids
   is separate, so it gets no drafting and no recorded step. Next step: teach the general decode loop

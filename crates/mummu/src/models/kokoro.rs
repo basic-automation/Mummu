@@ -217,7 +217,8 @@ impl Kokoro {
         if cpu && !crate::auto::in_background() {
             crate::init::behind(crate::init::InitModel::Kokoro(pth.into()));
         }
-        m.tuned = crate::auto::tune(&mut Tuner::<_, 3>(&mut m), cpu).map_err(KokoroError::Input)?;
+        let tune = crate::auto::ToTune::sample(&mut Tuner::<_, 3>(&mut m), cpu, true);
+        m.tuned = crate::auto::tune_one(tune).map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
         Ok(m)
     }
 
@@ -234,7 +235,8 @@ impl Kokoro {
             return Ok(false);
         }
         let cpu = crate::backend::is_flex(&self.device);
-        self.tuned = crate::auto::tune(&mut Tuner::<_, 3>(self), cpu).map_err(KokoroError::Input)?;
+        let tune = crate::auto::ToTune::sample(&mut Tuner::<_, 3>(self), cpu, true);
+        self.tuned = crate::auto::tune_one(tune).map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
         Ok(self.tuned == crate::auto::Tuned::Done)
     }
 
@@ -455,7 +457,7 @@ impl Kokoro {
 }
 
 /// The model file at `path`: itself, or the one `.gguf` in the directory.
-fn model_file(path: &Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn model_file(path: &Path) -> Result<std::path::PathBuf, String> {
     if !path.is_dir() {
         return Ok(path.to_path_buf());
     }
