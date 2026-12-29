@@ -24,14 +24,16 @@ use mummu_num::f32_from_usize;
 
 fn gguf_path() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF")?);
-    p.is_file().then_some(p)
+    assert!(p.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", p.display());
+    Some(p)
 }
 
 #[test]
 #[ignore = "needs a local GGUF model file (MUMMU_OLMOE_GGUF)"]
 fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_OLMOE_GGUF to a local .gguf model file");
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local .gguf model file");
+        return;
     };
     let gguf = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
     // An expert's projection: the shape class that dominates a host layer's

@@ -40,9 +40,12 @@ pub fn next_port(base: u16) -> u16 {
 /// an f16 GPU device from its own binary (device dtype settings lock once
 /// per process). Panics (test style) on any divergence.
 ///
+/// Returns `false` without comparing when `MUMMU_LLAMA_SERVER` is unset —
+/// a missing fixture is a summarized skip, printed here, not a failure.
+///
 /// # Panics
 ///
-/// Test style, on every failure: `MUMMU_LLAMA_SERVER` unset or not a file,
+/// Test style, on every failure: `MUMMU_LLAMA_SERVER` set but not a file,
 /// the GGUF header or its tokenizer metadata failing to parse, the rendered
 /// prompt tokenizing to fewer than 8 ids, the reference server failing to
 /// start or to answer with logprob steps (fewer than [`TOP_K`] included),
@@ -56,10 +59,15 @@ pub async fn compare_against_llama_cpp<M, C>(
     device: &burn::tensor::Device,
     load: impl FnOnce(&std::path::Path, &burn::tensor::Device) -> M,
     render: impl FnOnce(&str) -> String,
-) where
+) -> bool
+where
     M: CausalLm<Cache = C>,
 {
-    let exe = server_exe().expect("set MUMMU_LLAMA_SERVER to a llama.cpp llama-server binary");
+    let Some(exe) = server_exe() else {
+        assert!(std::env::var_os("MUMMU_LLAMA_SERVER").is_none(), "MUMMU_LLAMA_SERVER is not a file");
+        eprintln!("1 leg skipped for missing fixtures: {tag} (MUMMU_LLAMA_SERVER)");
+        return false;
+    };
 
     // Tokenizer from the same single file, like everything else on our side.
     let f = GgufFile::open(gguf).expect("gguf header parses");
@@ -115,6 +123,7 @@ pub async fn compare_against_llama_cpp<M, C>(
         &reference.content,
         tolerance,
     );
+    true
 }
 
 /// The gate's verdict on one prompt.

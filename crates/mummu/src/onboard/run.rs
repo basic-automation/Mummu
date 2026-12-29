@@ -2106,7 +2106,11 @@ mod chunk_tests {
     #[test]
     #[ignore = "needs CUDA and MUMMU_OLMOE_GGUF"]
     fn real_chunked_prefill_matches_one_shot_cuda() {
-        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+        let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+            return;
+        };
+        assert!(path.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", path.display());
         let device = crate::backend::cuda_device();
         let g = crate::onboard::onboard_gguf(&path, &device, crate::onboard::Options::default()).expect("onboard").graph;
         let ids: Vec<u32> = (0..600u32).map(|i| (i * 7919 + 11) % 20000 + 100).collect();

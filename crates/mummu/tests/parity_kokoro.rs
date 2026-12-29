@@ -87,20 +87,28 @@ fn spectrogram(x: &[f32]) -> Vec<f64> {
     out
 }
 
-fn env(k: &str) -> PathBuf {
-    std::env::var_os(k).map_or_else(|| panic!("set {k}"), PathBuf::from)
+fn env(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).map(PathBuf::from)
 }
 
-/// The converted file of experts (`MUMMU_KOKORO_MOE`).
-fn model_path() -> PathBuf {
-    env("MUMMU_KOKORO_MOE")
+/// The fixture paths `vars` name, in order — or `None`, after printing one
+/// summary line naming every unset var, so a missing fixture reads as a
+/// skip and never as a wrong answer. A var that IS set but names nothing
+/// real still fails at load, as it should.
+fn fixtures(vars: &[&str]) -> Option<Vec<PathBuf>> {
+    let missing: Vec<&str> = vars.iter().copied().filter(|k| std::env::var_os(k).is_none()).collect();
+    if missing.is_empty() {
+        Some(vars.iter().map(|k| env(k).expect("checked present")).collect())
+    } else {
+        eprintln!("skipped: {} fixture var(s) unset: {}", missing.len(), missing.join(", "));
+        None
+    }
 }
 
 /// The original teacher's SNR against the reference, per sentence: one dB
 /// value a line of `MUMMU_KOKORO_TEACHER_SNR`, or of `teacher-snr.txt`
 /// beside the model file.
-fn teacher_snr() -> Vec<f64> {
-    let model = model_path();
+fn teacher_snr(model: &std::path::Path) -> Vec<f64> {
     let beside = if model.is_dir() { model.join("teacher-snr.txt") } else { model.with_file_name("teacher-snr.txt") };
     let path = std::env::var_os("MUMMU_KOKORO_TEACHER_SNR").map_or(beside, PathBuf::from);
     std::fs::read_to_string(&path)
@@ -127,18 +135,19 @@ fn kokoro_matches_pytorch_fp32() {
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &device)).expect("load");
+    let Some(fx) = fixtures(&["MUMMU_KOKORO_MOE", "MUMMU_KOKORO_VOICE", "MUMMU_KOKORO_GOLDEN"]) else { return };
+    let (model_path, voice_path, golden) = (fx[0].clone(), fx[1].clone(), fx[2].clone());
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path, &device)).expect("load");
     // Mummu's own choice (`mummu::auto`); `MUMMU_AUTO=off` for the plain
     // fp32 diagnostic. Compared before the output stage (it changes the
     // level) and on the default vocoder: the fine-tuned variant is a
     // different (fine-tuned) waveform, not a reproduction.
     model.set_post_processing(false);
-    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
-    let golden = env("MUMMU_KOKORO_GOLDEN");
+    let voice = read_voice(&voice_path).expect("voice");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
     let plain = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let (teacher, within) = if plain {
-        (teacher_snr(), std::env::var("MUMMU_KOKORO_SNR_WITHIN").map_or(0.3, |v| v.parse().expect("MUMMU_KOKORO_SNR_WITHIN dB")))
+        (teacher_snr(&model_path), std::env::var("MUMMU_KOKORO_SNR_WITHIN").map_or(0.3, |v| v.parse().expect("MUMMU_KOKORO_SNR_WITHIN dB")))
     } else {
         (Vec::new(), 0.0)
     };
@@ -267,13 +276,14 @@ fn kokoro_matches_pytorch_fp32() {
 #[test]
 #[ignore = "needs the converted Kokoro file + golden files"]
 fn kokoro_experts_alone_match_grouped() {
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &mummu::backend::cpu_device())).expect("load");
+    let Some(fx) = fixtures(&["MUMMU_KOKORO_MOE", "MUMMU_KOKORO_VOICE", "MUMMU_KOKORO_GOLDEN"]) else { return };
+    let (model_path, voice_path, golden) = (fx[0].clone(), fx[1].clone(), fx[2].clone());
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path, &mummu::backend::cpu_device())).expect("load");
     // As in `kokoro_matches_pytorch_fp32`: before the output stage (it
     // changes the level, which would swamp the SNR) and on the default
     // vocoder (the fine-tuned variant is a different waveform).
     model.set_post_processing(false);
-    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
-    let golden = env("MUMMU_KOKORO_GOLDEN");
+    let voice = read_voice(&voice_path).expect("voice");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
     let snr = |a: &[f32], want: &[f32]| {
         let sig: f64 = want.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();

@@ -22,7 +22,8 @@ use mummu::nn::Score;
 fn first_shard() -> Option<std::path::PathBuf> {
     let dir = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR")?);
     let p = dir.join("Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf");
-    p.is_file().then_some(p)
+    assert!(p.is_file(), "MUMMU_QWEN4EXP_DIR holds no first shard: {}", p.display());
+    Some(p)
 }
 
 #[test]

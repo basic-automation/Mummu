@@ -22,9 +22,9 @@ use mummu::chat::{ChatMl, ToolSpec, Turn};
 use mummu::tok_config::TokenizerConfig;
 
 fn dir() -> Option<PathBuf> {
-    std::env::var_os("MUMMU_QWEN3_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer_config.json").is_file())
+    let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN3_DIR")?);
+    assert!(dir.join("tokenizer_config.json").is_file(), "MUMMU_QWEN3_DIR has no tokenizer_config.json: {}", dir.display());
+    Some(dir)
 }
 
 /// Load the checkpoint's imported chat template and compile it.
@@ -66,7 +66,10 @@ fn diff_context(label: &str, ours: &str, reference: &str) -> String {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_plain_render_byte_matches_the_imported_template() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let reference = template
@@ -93,7 +96,10 @@ fn qwen3_plain_render_byte_matches_the_imported_template() {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_multi_turn_render_byte_matches_the_imported_template() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let reference = template
@@ -126,7 +132,10 @@ fn qwen3_multi_turn_render_byte_matches_the_imported_template() {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_tools_render_vs_imported_template() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let tool_json = serde_json::json!({
@@ -184,7 +193,10 @@ fn qwen3_tools_render_vs_imported_template() {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_tool_history_render_byte_matches_the_imported_template() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let call_json = serde_json::json!({
@@ -232,7 +244,8 @@ fn qwen3_tool_history_render_byte_matches_the_imported_template() {
 
 fn dir_from(var: &str) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os(var)?);
-    dir.is_dir().then_some(dir)
+    assert!(dir.is_dir(), "{var} is not a directory: {}", dir.display());
+    Some(dir)
 }
 
 fn weather_spec() -> ToolSpec {
@@ -309,7 +322,10 @@ const USER: &str = "List the first five prime numbers.";
 #[test]
 #[ignore = "needs the local Qwen2.5 checkpoint dir (MUMMU_QWEN2_DIR)"]
 fn qwen2_renders_byte_match_the_imported_template() {
-    let dir = dir_from("MUMMU_QWEN2_DIR").expect("set MUMMU_QWEN2_DIR");
+    let Some(dir) = dir_from("MUMMU_QWEN2_DIR") else {
+        eprintln!("skipped: set MUMMU_QWEN2_DIR to a Qwen2.5 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     // Plain — the exact shape the Qwen2 parity gate commits.
@@ -384,7 +400,10 @@ fn qwen2_renders_byte_match_the_imported_template() {
 fn qwen2_no_system_defaults_diverge_only_by_the_documented_preamble() {
     const QWEN_PREAMBLE: &str =
         "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
-    let dir = dir_from("MUMMU_QWEN2_DIR").expect("set MUMMU_QWEN2_DIR");
+    let Some(dir) = dir_from("MUMMU_QWEN2_DIR") else {
+        eprintln!("skipped: set MUMMU_QWEN2_DIR to a Qwen2.5 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     // With tools: both sides synthesize a system turn; preambles differ.
@@ -437,7 +456,10 @@ fn qwen2_no_system_defaults_diverge_only_by_the_documented_preamble() {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_history_and_no_system_renders_byte_match_the_imported_template() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     // (a) Tools without a system turn: no preamble on either side.
@@ -547,7 +569,10 @@ fn qwen3_history_and_no_system_renders_byte_match_the_imported_template() {
 #[test]
 #[ignore = "needs the local LFM2.5 checkpoint dir (MUMMU_LFM2_DIR) with chat_template.jinja"]
 fn lfm2_plain_renders_byte_match_the_imported_template() {
-    let dir = dir_from("MUMMU_LFM2_DIR").expect("set MUMMU_LFM2_DIR");
+    let Some(dir) = dir_from("MUMMU_LFM2_DIR") else {
+        eprintln!("skipped: set MUMMU_LFM2_DIR to an LFM2.5 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let reference = template
@@ -574,7 +599,10 @@ fn lfm2_plain_renders_byte_match_the_imported_template() {
 #[test]
 #[ignore = "needs the local LFM2.5 checkpoint dir (MUMMU_LFM2_DIR) with chat_template.jinja"]
 fn lfm2_tools_renders_byte_match_the_imported_template() {
-    let dir = dir_from("MUMMU_LFM2_DIR").expect("set MUMMU_LFM2_DIR");
+    let Some(dir) = dir_from("MUMMU_LFM2_DIR") else {
+        eprintln!("skipped: set MUMMU_LFM2_DIR to an LFM2.5 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let reference = template
@@ -605,7 +633,10 @@ fn lfm2_tools_renders_byte_match_the_imported_template() {
 #[test]
 #[ignore = "needs the local LFM2.5 checkpoint dir (MUMMU_LFM2_DIR) with chat_template.jinja"]
 fn lfm2_history_renders_byte_match_the_imported_template() {
-    let dir = dir_from("MUMMU_LFM2_DIR").expect("set MUMMU_LFM2_DIR");
+    let Some(dir) = dir_from("MUMMU_LFM2_DIR") else {
+        eprintln!("skipped: set MUMMU_LFM2_DIR to an LFM2.5 checkpoint dir");
+        return;
+    };
     let template = imported_template(&dir);
 
     let past = "<think>2, 3.</think>\n\nThe first two primes are 2 and 3.";

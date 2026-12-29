@@ -109,7 +109,11 @@ impl Drop for Forget {
 #[test]
 #[ignore = "needs MUMMU_OLMOE_GGUF and a CUDA card"]
 fn a_placement_follows_the_room() {
-    let path = std::path::PathBuf::from(std::env::var("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+    let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+        return;
+    };
+    assert!(path.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", path.display());
     let (host, card) = (mummu::backend::cpu_device(), mummu::backend::cuda_device());
     let id = mummu::auto::file_id(&path);
     let ids: Vec<u32> = (0..64u32).map(|i| 1000 + i * 37 % 5000).collect();

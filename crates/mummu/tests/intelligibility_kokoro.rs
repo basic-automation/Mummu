@@ -28,13 +28,22 @@ use mummu::auto::AutoModel;
 use mummu::eval::{SpeechScore, asr, speech_rise, speech_score, speech_set};
 use mummu::models::kokoro::{Kokoro, SAMPLE_RATE, read_voice};
 
-fn env(k: &str) -> PathBuf {
-    std::env::var_os(k).map_or_else(|| panic!("set {k}"), PathBuf::from)
+fn env(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).map(PathBuf::from)
 }
 
-/// The converted file of experts (`MUMMU_KOKORO_MOE`).
-fn model_path() -> PathBuf {
-    env("MUMMU_KOKORO_MOE")
+/// The fixture paths `vars` name, in order — or `None`, after printing one
+/// summary line naming every unset var, so a missing fixture reads as a
+/// skip and never as a wrong answer. A var that IS set but names nothing
+/// real still fails at load, as it should.
+fn fixtures(vars: &[&str]) -> Option<Vec<PathBuf>> {
+    let missing: Vec<&str> = vars.iter().copied().filter(|k| std::env::var_os(k).is_none()).collect();
+    if missing.is_empty() {
+        Some(vars.iter().map(|k| env(k).expect("checked present")).collect())
+    } else {
+        eprintln!("skipped: {} fixture var(s) unset: {}", missing.len(), missing.join(", "));
+        None
+    }
 }
 
 /// Deterministic standard normals (splitmix64 + Box–Muller).
@@ -110,9 +119,13 @@ fn mean(v: &[SpeechScore]) -> SpeechScore {
 #[test]
 #[ignore = "needs the converted Kokoro file, a voice and a Whisper checkpoint"]
 fn speech_gate_is_sensitive() {
-    let w = asr().expect("a Whisper checkpoint (MUMMU_WHISPER_DIR)");
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &mummu::backend::cpu_device())).expect("load");
-    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
+    let Some(fx) = fixtures(&["MUMMU_KOKORO_MOE", "MUMMU_KOKORO_VOICE"]) else { return };
+    let Some(w) = asr() else {
+        eprintln!("skipped: set MUMMU_WHISPER_DIR to a Whisper checkpoint dir");
+        return;
+    };
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&fx[0], &mummu::backend::cpu_device())).expect("load");
+    let voice = read_voice(&fx[1]).expect("voice");
     let set = speech_set();
     let synth = |m: &Kokoro, seed: Option<u64>| -> Vec<Vec<f32>> {
         set.iter()

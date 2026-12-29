@@ -1559,7 +1559,11 @@ fn stored_limits(path: &std::path::Path) -> (f64, f64) {
 #[ignore = "needs a converted model and its reference"]
 fn a_converted_model_is_what_its_converter_says() {
     use super::rehome;
-    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_SPLIT_GGUF").expect("MUMMU_SPLIT_GGUF"));
+    let Some(path) = std::env::var_os("MUMMU_SPLIT_GGUF").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_SPLIT_GGUF to a converted model file");
+        return;
+    };
+    assert!(path.is_file(), "MUMMU_SPLIT_GGUF is not a file: {}", path.display());
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path.with_extension("reference.json")).unwrap()).unwrap();
     let ids: Vec<u32> = json["ids"].as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect();
     let top: Vec<Vec<(usize, f64)>> = json["top8_next"]
@@ -2479,7 +2483,11 @@ fn an_embedder_without_its_untied_head_loads() {
 #[test]
 #[ignore = "needs MUMMU_SEARCH_MODELS, a folder of the search models' directories"]
 fn real_search_tokenizers_are_the_same_from_a_gguf() {
-    let root = std::path::PathBuf::from(std::env::var_os("MUMMU_SEARCH_MODELS").expect("MUMMU_SEARCH_MODELS"));
+    let Some(root) = std::env::var_os("MUMMU_SEARCH_MODELS").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_SEARCH_MODELS to a folder of the search models' directories");
+        return;
+    };
+    assert!(root.is_dir(), "MUMMU_SEARCH_MODELS is not a directory: {}", root.display());
     let texts = ["Hello, world!", "  two  spaces\n\nand lines\t1234", "naïve café 東京 😀 don't", "<think>\n\n</think>\n\n", "a<|im_end|> b", "Instruct: Find it\nQuery: What is X?", &crate::rerank::prompt("Find it", "What is X?", "X is Y. ")];
     for name in ["all-MiniLM-L6-v2", "harrier-oss-v1-0.6b", "Qwen3-Reranker-0.6B", "Qwen3-Reranker-4B"] {
         let path = root.join(name).join("tokenizer.json");
