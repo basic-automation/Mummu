@@ -33,6 +33,19 @@ pub struct Windows {
     pub theta: Option<f32>,
 }
 
+/// Layers that run without rotary positions, as far as the header leaves
+/// it out (`attention.rope_pattern` in the header says it outright).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRope {
+    /// Every layer turns.
+    Never,
+    /// Every so many-th layer does not: of four, the fourth.
+    Every(usize),
+    /// The layers that see the whole text do not; the windowed ones turn.
+    /// Without a window anywhere, every layer turns.
+    Global,
+}
+
 /// The facts of one architecture that its file leaves out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
@@ -60,6 +73,11 @@ pub struct Facts {
     /// Which layers see the last tokens only. A window in the header of a
     /// family without this is refused.
     pub windows: Option<Windows>,
+    /// Which layers run without rotary positions.
+    pub no_rope: NoRope,
+    /// Its header's `logit_scale` multiplies the logits; elsewhere the
+    /// same key divides them.
+    pub logits_scaled: bool,
     /// The size with this many layers divides attention scores by the root of
     /// `hidden / heads`, not of a head's width.
     pub scores_by_share: Option<usize>,
@@ -97,7 +115,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, no_rope: NoRope::Never, logits_scaled: false, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
     }
 }
 
@@ -158,7 +176,10 @@ pub fn facts(arch: &str) -> Facts {
         },
         "gemma3n" => Facts { unsupported: Some("several residuals side by side, low-rank paths past its layers and gates that keep the largest activations only"), space_before: false, ..d },
         "smollm3" | "exaone4" => Facts { unsupported: Some("layers without rotary positions"), ..d },
-        "cohere2" => Facts { unsupported: Some("layers without rotary positions, and attention beside the feed-forward part"), ..d },
+        // Three windowed layers that turn, then one over the whole text
+        // that does not; attention beside the feed-forward part over one
+        // shared norm (the tensors show it), and `logit_scale` multiplies.
+        "cohere2" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, logits_scaled: true, ..d },
         _ => d,
     }
 }

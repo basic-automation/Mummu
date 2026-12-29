@@ -61,6 +61,9 @@ pub struct Attention {
     pub window: Option<usize>,
     /// It turns by [`Features::local`], not [`Features::rope`].
     pub local: bool,
+    /// Its queries and keys are turned by position at all; a layer
+    /// without rotary positions reads them as they are.
+    pub rope: bool,
     /// It reads the keys and values this layer made and has none of its own.
     pub lender: Option<usize>,
     /// Values are normed head by head.
@@ -167,6 +170,10 @@ pub struct Layer {
     pub ffn_norm: &'static str,
     /// Each part is normed again before it joins the residual.
     pub twice: bool,
+    /// Attention beside the feed-forward part: both read the one normed
+    /// residual (`attn_norm`, which is also `ffn_norm`) and both join it,
+    /// instead of the feed-forward part reading what attention left.
+    pub beside: bool,
     /// Its output is multiplied by one number of the file
     /// (`layer_output_scale.weight`).
     pub scaled: bool,
@@ -410,7 +417,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 71] = [
+const UNDERSTOOD: [&str; 74] = [
     "attention.shared_kv_layers",
     "attention.key_length_swa",
     "attention.value_length_swa",
@@ -445,6 +452,9 @@ const UNDERSTOOD: [&str; 71] = [
     "attention.layer_norm_rms_epsilon",
     "attention.sliding_window",
     "attention.sliding_window_pattern",
+    "attention.rope_pattern",
+    "attention.no_rope_layer_step",
+    "use_parallel_residual",
     "rope.freq_base_swa",
     "attn_logit_softcapping",
     "final_logit_softcapping",
@@ -490,13 +500,12 @@ const UNDERSTOOD: [&str; 71] = [
 ];
 
 /// Metadata that is fine at the value that leaves the plain model.
-const NEUTRAL: [(&str, f64); 5] = [
+const NEUTRAL: [(&str, f64); 4] = [
     ("expert_weights_scale", 1.0),
     ("expert_group_count", 1.0),
     ("expert_group_used_count", 1.0),
     // Value heads in the order the blocks read them.
     ("ssm.v_head_reordered", 1.0),
-    ("use_parallel_residual", 0.0),
 ];
 
 /// A header with its `{architecture}.` keys at hand.
@@ -852,6 +861,22 @@ impl Features {
             (rope.divide, rope.gain, rope.stretch) = (divide.map(Into::into), gain, stretch.map(Into::into));
         }
         let windows = m.windows(&facts)?;
+        // Which layers turn, where the header says it outright: a flag a
+        // layer, or one flag for all; a step of so many, every so
+        // many-th left unturned (0: all turn).
+        let turns: Option<Vec<bool>> = match m.get("attention.rope_pattern") {
+            Some(v) => Some(match v.as_array() {
+                Some(a) => a.iter().map(|v| v.as_bool().or_else(|| uint(v).map(|n| n != 0))).collect::<Option<_>>().ok_or("attention.rope_pattern is no list of flags")?,
+                None => vec![v.as_bool().or_else(|| uint(v).map(|n| n != 0)).ok_or("attention.rope_pattern is no flag")?; blocks],
+            }),
+            None => m.size("attention.no_rope_layer_step").map(|step| (0..blocks).map(|l| step == 0 || (l + 1) % step != 0).collect()),
+        };
+        if turns.as_ref().is_some_and(|t| t.len() < trunk) {
+            return Err(format!("attention.rope_pattern has {} flags for {trunk} layers", turns.as_ref().map_or(0, Vec::len)));
+        }
+        // A hybrid: some layer sees the last tokens only, so the ones
+        // over the whole text are a kind of their own.
+        let hybrid = (0..trunk).any(|l| windows.at(l).is_ok_and(|w| w.is_some()));
         // Heads of the layers with a window may have a width of their own.
         let near_dim = m.size("attention.key_length_swa").unwrap_or(head_dim);
         if m.size("attention.value_length_swa").is_some_and(|v| v != near_dim) {
@@ -890,7 +915,7 @@ impl Features {
             }
         };
         let caps = Caps { scores: cap("attn_logit_softcapping", facts.caps[0])?, logits: cap("final_logit_softcapping", facts.caps[1])? };
-        let scales = Scales { table: rows, part: scale("residual_scale")?, logits: scale("logit_scale")? };
+        let scales = Scales { table: rows, part: scale("residual_scale")?, logits: if facts.logits_scaled { 1.0 / scale("logit_scale")? } else { scale("logit_scale")? } };
         #[allow(clippy::cast_precision_loss)]
         let score = if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
             Some(scale("attention.scale")?)
@@ -919,7 +944,7 @@ impl Features {
         }
         let (passes, trunk) = (trunk / there, there);
         let own = trunk.checked_sub(m.size("attention.shared_kv_layers").unwrap_or(0)).filter(|&n| n > 0).ok_or("no layer makes the keys and values the others share")?;
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, tower, facts, windows };
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, tower, facts, windows, turns, hybrid };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
         if passes > 1 && layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Block { .. }, .. })) {
@@ -1007,6 +1032,16 @@ impl Features {
         }
         if out.blocks().any(|(_, l)| l.twice) && (out.streams.is_some() || out.scales.part.to_bits() != 1f32.to_bits()) {
             return Err("parts normed twice beside residual streams or scaled parts are not implemented".into());
+        }
+        if out.blocks().any(|(_, l)| l.beside && l.cross.is_some()) || out.blocks().any(|(_, l)| l.beside) && (out.streams.is_some() || out.post || out.draft.is_some() || out.layer_rows.is_some()) {
+            return Err("attention beside the feed-forward part beside residual streams, norms after each part or a draft layer is not implemented".into());
+        }
+        // The header may say the parts run beside each other; the tensors
+        // (one norm, no second) are what is run, so the two must agree.
+        if let Some(said) = m.get("use_parallel_residual").and_then(|v| v.as_bool().or_else(|| uint(v).map(|n| n != 0)))
+            && said != out.blocks().any(|(_, l)| l.beside)
+        {
+            return Err(format!("the header's use_parallel_residual is {said}, and the layers' norms say otherwise"));
         }
         out.folded = out.folds(f)?;
         out.places(f)?;
@@ -1106,7 +1141,7 @@ impl Features {
         }
         for (l, layer) in self.blocks() {
             if self.streams.is_none() {
-                for n in [Some(layer.attn_norm), Some(layer.ffn_norm), layer.cross.map(|_| CROSS_NORM)].into_iter().flatten() {
+                for n in [Some(layer.attn_norm), (!layer.beside).then_some(layer.ffn_norm), layer.cross.map(|_| CROSS_NORM)].into_iter().flatten() {
                     norm(&mut want, &format!("blk.{l}.{n}"));
                 }
                 for n in SECOND_NORMS.iter().filter(|_| layer.twice) {
@@ -1487,6 +1522,11 @@ struct Look<'a> {
     tower: bool,
     facts: arch::Facts,
     windows: Windows,
+    /// Which layers turn, where the header says; `None`: the family's
+    /// rule ([`arch::NoRope`]).
+    turns: Option<Vec<bool>>,
+    /// Some layer sees the last tokens only.
+    hybrid: bool,
 }
 
 impl Look<'_> {
@@ -1592,12 +1632,19 @@ impl Look<'_> {
             (false, true) => ("attn_norm.weight", "ffn_norm.weight"),
             (false, false) => ("attn_norm.weight", "post_attention_norm.weight"),
         };
+        // One norm and no second: attention and the feed-forward part
+        // both read it and both join the residual.
+        let beside = !after && has("attn_norm.weight") && !has("ffn_norm.weight") && !has("post_attention_norm.weight");
+        if beside && !matches!(mixer, Mixer::Attention(_)) {
+            return Err(format!("blk.{l} runs its mixer beside its feed-forward part, which only attention does here"));
+        }
+        let (attn_norm, ffn_norm) = if beside { ("attn_norm.weight", "attn_norm.weight") } else { (attn_norm, ffn_norm) };
         let twice = !after && has("ffn_norm.weight") && SECOND_NORMS.iter().all(|n| has(n));
         if twice && !self.facts.normed_twice {
             return Err(format!("{} norms its parts before and after they run, and no file of it has been compared: what else it does is not known here", self.m.arch));
         }
         let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
-        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, beside, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     /// The units of block `l`'s experts with a gate when they lie end to end.
@@ -1689,6 +1736,14 @@ impl Look<'_> {
             indexer,
             window,
             local: seen_by.is_some() && self.windows.local,
+            rope: of != "attn" || self.turns.as_ref().map_or_else(
+                || match self.facts.no_rope {
+                    arch::NoRope::Never => true,
+                    arch::NoRope::Every(n) => n == 0 || (l + 1) % n != 0,
+                    arch::NoRope::Global => !self.hybrid || seen_by.is_some(),
+                },
+                |t| t.get(l).copied().unwrap_or(true),
+            ),
             lender,
             normed_values: self.facts.normed_values,
         })
