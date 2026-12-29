@@ -3,7 +3,8 @@
 //! (the production path) and on one thread (pure kernel cost).
 //!
 //! `cargo run --release -p mummu --example kquant-rows -- [out] [in] [scalar]`
-//! (`scalar`: the scalar reference kernel instead of the SIMD one)
+//! (`scalar`: the scalar reference kernel instead of the SIMD one;
+//! `prompt`: 512 rows at once through each way a prompt's product can go)
 
 use std::time::Instant;
 
@@ -40,6 +41,9 @@ fn main() {
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool");
     let mut seed = 7u64;
     println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    if args.iter().any(|s| s == "prompt") {
+        return prompt(out, inp, &one);
+    }
     for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
         // Enough distinct weights (> 512 MB) that every pass streams from
         // DRAM, as a real decode does, instead of the L3.
@@ -68,6 +72,33 @@ fn main() {
                 print!(" {m}:{:.2}", best[m] / best[1]);
             }
             println!();
+        }
+    }
+}
+
+/// A prompt's product on one thread by every way there is. One pass of the
+/// panels is half of what a site runs: it adds what 8 bits left in a second.
+fn prompt(out: usize, inp: usize, one: &rayon::ThreadPool) {
+    const M: usize = 512;
+    let mut seed = 7u64;
+    let x: Vec<f32> = (0..M * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+    for kind in [Kind::Q4K, Kind::Q6K, Kind::Q80] {
+        let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp, &mut seed)).expect("weight");
+        let time = |f: &(dyn Fn() -> bool + Sync)| {
+            let run = || {
+                let t = Instant::now();
+                f().then(|| t.elapsed().as_secs_f64())
+            };
+            one.install(|| (0..6).filter_map(|_| run()).reduce(f64::min))
+        };
+        let ways: [(&str, &(dyn Fn() -> bool + Sync)); 3] = [
+            ("floats", &|| !std::hint::black_box(w.matmul_dequant(&x, M)).is_empty()),
+            ("rows", &|| !std::hint::black_box(w.matmul(&x, M)).is_empty()),
+            ("panels, one pass", &|| std::hint::black_box(w.matmul_gemm(&x, M)).is_some()),
+        ];
+        for (name, f) in ways {
+            let Some(s) = time(f) else { continue };
+            println!("{kind:?} {out}x{inp}, {M} rows, {name}: {:.2} ms, {:.0} G products/s", s * 1e3, (M * out * inp) as f64 / s / 1e9);
         }
     }
 }

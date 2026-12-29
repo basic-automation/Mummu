@@ -20,6 +20,12 @@
 //! sums), so the result differs from them only in the per-block float
 //! accumulation order. The panel lives for one task (no resident copy: the
 //! model's bytes stay the file's blocks).
+//!
+//! The kinds of 32 numbers under one scale ([`Kind::is_flat`]) go through
+//! panels of the same shape, eight of their blocks where a k-quant has one:
+//! their numbers stay signed, and where a dot wants one side unsigned that is
+//! the activations' ([`flips`]), whose offset a sum over the weights takes
+//! back.
 
 use super::{KQuantWeight, Kind, QK, unpack, Unpacked};
 
@@ -33,20 +39,22 @@ const fn subs(kind: Kind) -> usize {
     if matches!(kind, Kind::Q6K) { 16 } else { 8 }
 }
 
-/// Does the GEMM cover `kind`?
-pub(super) const fn covers(kind: Kind) -> bool {
-    matches!(kind, Kind::Q4K | Kind::Q5K | Kind::Q6K)
-}
+/// Blocks of a flat kind in a panel's block.
+const FB: usize = QK / 32;
 
 /// One panel: `NR` output rows from `o0`, unpacked.
+#[derive(Default)]
 pub(super) struct Panel {
-    /// `[nb][64 k4][NR][4]` unsigned values (`Q6_K`: `q + 32`).
+    /// `[nb][64 k4][NR][4]` unsigned values (`Q6_K`: `q + 32`); flat kinds:
+    /// signed ones.
     q: Vec<u8>,
-    /// `[nb][subs][NR]` sub-block scales.
+    /// `[nb][subs][NR]` sub-block scales; flat kinds, per block of 32: 128
+    /// times the sum of its numbers.
     sc: Vec<i32>,
     /// `[nb][subs/2][NR][2]` pairs: `Q4_K`/`Q5_K` mins, `Q6_K` scales.
     pair: Vec<i16>,
-    /// `[nb][NR]` block scale and min scale.
+    /// `[nb][NR]` block scale and min scale; flat kinds: `[nb][FB][NR]`
+    /// scales and no mins.
     d: Vec<f32>,
     dmin: Vec<f32>,
 }
@@ -64,12 +72,49 @@ impl Panel {
         self.q.resize(nb * QK * NR, 0);
         self.sc.resize(nb * ns * NR, 0);
         self.pair.resize(nb * ns * NR, 0);
-        self.d.resize(nb * NR, 0.0);
+        // Room for either family: a panel is kept for whichever comes next.
+        self.d.resize(nb * FB * NR, 0.0);
         self.dmin.resize(nb * NR, 0.0);
     }
 
     fn fill(&mut self, w: &KQuantWeight, o0: usize) {
-        fill_panel(self, w, o0);
+        if w.kind.is_flat() {
+            fill_flat(self, w, o0);
+        } else {
+            fill_panel(self, w, o0);
+        }
+    }
+}
+
+/// Panel blocks of a row of `inp` values.
+const fn row_blocks(inp: usize) -> usize {
+    inp.div_ceil(QK)
+}
+
+crate::flex::elementwise::simd! {
+    /// [`fill_panel`] for a flat kind. What a last block has not is never
+    /// read.
+    fn fill_flat(panel: &mut Panel, w: &KQuantWeight, o0: usize) {
+        let n32 = w.inp / 32;
+        let bb = w.kind.block_bytes();
+        for o in 0..NR {
+            let row = (o0 + o < w.out).then(|| w.row(o0 + o));
+            for b in 0..n32 {
+                let (v, d) = row.map_or(([0i8; 32], 0.0), |row| {
+                    let b = &row[b * bb..(b + 1) * bb];
+                    (super::flat(w.kind, b), super::f16(b))
+                });
+                let base = b * 32 * NR + o * 4;
+                for (t, c) in v.chunks_exact(4).enumerate() {
+                    let to = &mut panel.q[base + t * NR * 4..][..4];
+                    for (to, c) in to.iter_mut().zip(c) {
+                        *to = c.cast_unsigned();
+                    }
+                }
+                panel.sc[b * NR + o] = 128 * v.iter().map(|&q| i32::from(q)).sum::<i32>();
+                panel.d[b * NR + o] = d;
+            }
+        }
     }
 }
 
@@ -135,9 +180,12 @@ pub(super) struct BlockActs {
     m: usize,
     /// Blocks per row.
     nb: usize,
-    /// `[nb][m][256]`.
+    /// Of a flat kind: its blocks per row, else 0.
+    n32: usize,
+    /// `[nb][m][256]`; of a flat kind where [`flips`]: each 128 more, as an
+    /// unsigned number.
     qs: Vec<i8>,
-    /// `[nb][m]`.
+    /// `[nb][m]`; of a flat kind `[nb][m][FB]`.
     d: Vec<f32>,
     /// `[nb][m][subs/2]`: block sums as `i16` pairs packed in an `i32`.
     /// `Q4_K`/`Q5_K` the four (32-sum, 32-sum) pairs of the eight
@@ -153,12 +201,15 @@ impl BlockActs {
 
     /// Quantizes `x [m, inp]` for `kind` into this value's buffers (grown,
     /// never shrunk).
-    fn fill(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
+    pub(super) fn fill(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
         use rayon::prelude::*;
         /// (block, row) pairs per task.
         const TASK: usize = 32;
+        if kind.is_flat() {
+            return self.fill_flat(kind, x, m, inp, flips());
+        }
         let (nb, np) = (inp / QK, subs(kind) / 2);
-        (self.m, self.nb) = (m, nb);
+        (self.m, self.nb, self.n32) = (m, nb, 0);
         self.qs.resize(m * nb * QK, 0);
         self.d.resize(m * nb, 0.0);
         self.pairs.resize(m * nb * np, 0);
@@ -188,6 +239,26 @@ impl BlockActs {
     }
 }
 
+impl BlockActs {
+    /// [`Self::fill`] for a flat kind.
+    fn fill_flat(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize, flip: bool) {
+        use rayon::prelude::*;
+        let (nb, n32) = (row_blocks(inp), inp / 32);
+        (self.m, self.nb, self.n32) = (m, nb, n32);
+        self.qs.resize(m * nb * QK, 0);
+        self.d.resize(m * nb * FB, 0.0);
+        self.qs.par_chunks_exact_mut(QK).zip(self.d.par_chunks_exact_mut(FB)).with_min_len(32).enumerate().for_each(|(i, (q, d))| {
+            let (b, r) = (i / m, i % m);
+            let x = &x[r * inp..(r + 1) * inp];
+            let x = &x[b * QK..inp.min((b + 1) * QK)];
+            super::quantize_acts(kind, x, &mut q[..x.len()], &mut d[..x.len() / 32], &mut []);
+            if flip {
+                q.iter_mut().for_each(|q| *q ^= i8::MIN);
+            }
+        });
+    }
+}
+
 /// `x[m, in] · Wᵀ` as `[m, out]` through panels; `None` when this CPU or
 /// `kind` has no GEMM kernel. `there`: how many of the last rows of `w` the
 /// GPU that holds them computes meanwhile.
@@ -198,11 +269,8 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<(&super:
     const KEEP_ROWS: usize = 1024;
     // One prompt's activations at a time; a second caller brings its own.
     static ACTS: std::sync::Mutex<BlockActs> =
-        std::sync::Mutex::new(BlockActs { m: 0, nb: 0, qs: Vec::new(), d: Vec::new(), pairs: Vec::new() });
-    let k = kernel()?;
-    if !covers(w.kind) {
-        return None;
-    }
+        std::sync::Mutex::new(BlockActs { m: 0, nb: 0, n32: 0, qs: Vec::new(), d: Vec::new(), pairs: Vec::new() });
+    let k = kernel_of(w.kind)?;
     let mut own = BlockActs::default();
     let mut held = ACTS.try_lock().ok();
     let a = held.as_deref_mut().unwrap_or(&mut own);
@@ -229,6 +297,20 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<(&super:
         *a = BlockActs::default();
     }
     Some(y)
+}
+
+/// Columns `[o0, o0 + NR)` of `w`'s product with `a`, `p` being room to unpack
+/// them, into the `[m, out]` floats at `y`.
+///
+/// # Safety
+/// `a` was filled for `w`'s kind and inputs, there is a kernel
+/// ([`available`]), and nobody else touches those columns of `y`.
+pub(super) unsafe fn tile(w: &KQuantWeight, a: &BlockActs, p: &mut Panel, o0: usize, y: *mut f32) {
+    p.reshape(a.nb, subs(w.kind));
+    p.fill(w, o0);
+    let k = kernel_of(w.kind).expect("a kernel");
+    // SAFETY: the caller's.
+    unsafe { k(w.kind, a, p, y.add(o0), w.out, NR.min(w.out - o0), 0..a.m) };
 }
 
 /// Output rows `cols` of [`gemm`] over quantized activations, into the
@@ -301,6 +383,49 @@ pub(super) fn available() -> bool {
     kernel().is_some()
 }
 
+/// Does this CPU's flat kernel take activations 128 up, as unsigned numbers?
+fn flips() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        vnni()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn vnni() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx512f") && has!("avx512bw") && has!("avx512vnni") && has!("fma")
+}
+
+/// The kernel for a flat kind; it exists where [`kernel`] does.
+fn flat_kernel() -> Option<Kernel> {
+    static PICK: std::sync::OnceLock<Option<Kernel>> = std::sync::OnceLock::new();
+    *PICK.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if vnni() {
+                return Some(x86::flat_vnni as Kernel);
+            }
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                return Some(x86::flat_avx2 as Kernel);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return Some(arm::flat_dotprod as Kernel);
+            }
+        }
+        None
+    })
+}
+
+fn kernel_of(kind: Kind) -> Option<Kernel> {
+    if kind.is_flat() { flat_kernel() } else { kernel() }
+}
+
 type Kernel = unsafe fn(Kind, &BlockActs, &Panel, *mut f32, usize, usize, std::ops::Range<usize>);
 
 /// The GEMM kernel this CPU runs, if any (chosen once).
@@ -309,11 +434,7 @@ fn kernel() -> Option<Kernel> {
     *PICK.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("fma")
-            {
+            if vnni() {
                 return Some(x86::vnni as Kernel);
             }
             if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
@@ -386,10 +507,161 @@ pub(super) unsafe fn reference(kind: Kind, a: &BlockActs, p: &Panel, y: *mut f32
     }
 }
 
+/// [`reference`] for a flat kind. `flip`: how `a` was filled.
+///
+/// # Safety
+/// As [`reference`].
+#[cfg(test)]
+unsafe fn flat_reference(a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>, flip: bool) {
+    for r in rows {
+        let mut acc = [0f32; NR];
+        for b in 0..a.n32 {
+            let at = (b / FB * a.m + r) * QK + b % FB * 32;
+            for (o, acc) in acc.iter_mut().enumerate() {
+                let dot: i32 = (0..32)
+                    .map(|i| {
+                        let q = a.qs[at + i] ^ if flip { i8::MIN } else { 0 };
+                        i32::from(p.q[(b * 8 + i / 4) * NR * 4 + o * 4 + i % 4].cast_signed()) * i32::from(q)
+                    })
+                    .sum();
+                *acc += dot as f32 * (p.d[b * NR + o] * a.d[(b / FB * a.m + r) * FB + b % FB]);
+            }
+        }
+        for o in 0..n {
+            // SAFETY: the caller's contract.
+            unsafe { *y.add(r * ldy + o) = acc[o] };
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{BlockActs, Kind, MR, NR, Panel, QK, subs};
+    use super::{BlockActs, FB, Kind, MR, NR, Panel, QK, subs};
     use std::arch::x86_64::*;
+
+    /// [`vnni`] for a flat kind.
+    ///
+    /// # Safety
+    /// As [`vnni`]; `a` filled where [`super::flips`].
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma")]
+    pub(super) unsafe fn flat_vnni(_: Kind, a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>) {
+        // SAFETY: forwarded contract; the features were detected.
+        unsafe {
+            by_block(a, y, ldy, n, rows, |f, r, left, b| {
+                match left {
+                    1 => flat_tile::<1>(a, p, f, r, b),
+                    2 => flat_tile::<2>(a, p, f, r, b),
+                    3 => flat_tile::<3>(a, p, f, r, b),
+                    4 => flat_tile::<4>(a, p, f, r, b),
+                    5 => flat_tile::<5>(a, p, f, r, b),
+                    _ => flat_tile::<6>(a, p, f, r, b),
+                }
+                left.min(6)
+            });
+        }
+    }
+
+    /// Panel block `b` of rows `r0..r0 + R`, accumulated into `f` `[R][NR]`.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,fma")]
+    unsafe fn flat_tile<const R: usize>(a: &BlockActs, p: &Panel, f: *mut f32, r0: usize, b: usize) {
+        // SAFETY (whole body): as `tile`.
+        unsafe {
+            let act: [*const i8; R] = std::array::from_fn(|i| a.qs.as_ptr().add((b * a.m + r0 + i) * QK));
+            let mut acc: [[__m512; 2]; R] = std::array::from_fn(|i| std::array::from_fn(|v| _mm512_loadu_ps(f.add(i * NR + 16 * v))));
+            for s in 0..FB.min(a.n32 - b * FB) {
+                let at = b * FB + s;
+                // What the offset of the activations adds is there from the
+                // start.
+                let off: [__m512i; 2] = std::array::from_fn(|v| _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_loadu_si512(p.sc.as_ptr().add(at * NR + 16 * v).cast())));
+                let mut sum = [off; R];
+                let wp = p.q.as_ptr().add(at * 32 * NR);
+                for t in 0..8 {
+                    let w: [__m512i; 2] = std::array::from_fn(|v| _mm512_loadu_si512(wp.add(t * NR * 4 + 64 * v).cast()));
+                    for i in 0..R {
+                        let av = _mm512_set1_epi32(act[i].add(s * 32 + 4 * t).cast::<i32>().read_unaligned());
+                        sum[i][0] = _mm512_dpbusd_epi32(sum[i][0], av, w[0]);
+                        sum[i][1] = _mm512_dpbusd_epi32(sum[i][1], av, w[1]);
+                    }
+                }
+                let d: [__m512; 2] = std::array::from_fn(|v| _mm512_loadu_ps(p.d.as_ptr().add(at * NR + 16 * v)));
+                for i in 0..R {
+                    let ad = _mm512_set1_ps(a.d[(b * a.m + r0 + i) * FB + s]);
+                    for v in 0..2 {
+                        acc[i][v] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum[i][v]), _mm512_mul_ps(d[v], ad), acc[i][v]);
+                    }
+                }
+            }
+            for i in 0..R {
+                for v in 0..2 {
+                    _mm512_storeu_ps(f.add(i * NR + 16 * v), acc[i][v]);
+                }
+            }
+        }
+    }
+
+    /// [`avx2`] for a flat kind.
+    ///
+    /// # Safety
+    /// As [`avx2`]; `a` filled signed.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn flat_avx2(_: Kind, a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            by_block(a, y, ldy, n, rows, |f, r, left, b| match left {
+                1 => {
+                    flat_half::<1>(a, p, f, r, b);
+                    1
+                }
+                2 | 3 => {
+                    flat_half::<2>(a, p, f, r, b);
+                    2
+                }
+                _ => {
+                    flat_half::<4>(a, p, f, r, b);
+                    4
+                }
+            });
+        }
+    }
+
+    /// Panel block `b` of rows `r0..r0 + R`, half a panel at a time.
+    /// `vpmaddubsw` takes the weight's size and gives the activation its
+    /// sign: a pair is at most `2 * 128 * 127`.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn flat_half<const R: usize>(a: &BlockActs, p: &Panel, f: *mut f32, r0: usize, b: usize) {
+        const V: usize = 2;
+        // SAFETY (whole body): as `tile`.
+        unsafe {
+            let act: [*const i8; R] = std::array::from_fn(|i| a.qs.as_ptr().add((b * a.m + r0 + i) * QK));
+            let ones = _mm256_set1_epi16(1);
+            for v0 in (0..NR / 8).step_by(V) {
+                for s in 0..FB.min(a.n32 - b * FB) {
+                    let at = b * FB + s;
+                    let wp = p.q.as_ptr().add(at * 32 * NR + 32 * v0);
+                    let mut sum = [[_mm256_setzero_si256(); V]; R];
+                    for t in 0..8 {
+                        let w: [__m256i; V] = std::array::from_fn(|v| _mm256_loadu_si256(wp.add(t * NR * 4 + 32 * v).cast()));
+                        let size = w.map(|w| _mm256_abs_epi8(w));
+                        for i in 0..R {
+                            let av = _mm256_set1_epi32(act[i].add(s * 32 + 4 * t).cast::<i32>().read_unaligned());
+                            for v in 0..V {
+                                let two = _mm256_maddubs_epi16(size[v], _mm256_sign_epi8(av, w[v]));
+                                sum[i][v] = _mm256_add_epi32(sum[i][v], _mm256_madd_epi16(two, ones));
+                            }
+                        }
+                    }
+                    for v in 0..V {
+                        let d = _mm256_loadu_ps(p.d.as_ptr().add(at * NR + 8 * (v0 + v)));
+                        for i in 0..R {
+                            let fp = f.add(i * NR + 8 * (v0 + v));
+                            let by = _mm256_mul_ps(d, _mm256_set1_ps(a.d[(b * a.m + r0 + i) * FB + s]));
+                            _mm256_storeu_ps(fp, _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum[i][v]), by, _mm256_loadu_ps(fp)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// AVX-512 VNNI: 16 outputs per vector, `MR × 2` accumulators.
     ///
@@ -660,8 +932,63 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{BlockActs, Kind, NR, Panel, QK, subs};
+    use super::{BlockActs, FB, Kind, NR, Panel, QK, subs};
     use std::arch::aarch64::*;
+
+    /// [`dotprod`] for a flat kind.
+    ///
+    /// # Safety
+    /// As [`dotprod`]; `a` filled signed.
+    #[target_feature(enable = "neon,dotprod")]
+    pub(super) unsafe fn flat_dotprod(_: Kind, a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>) {
+        let mut r = rows.start;
+        while r + 2 <= rows.end {
+            // SAFETY: forwarded contract.
+            unsafe { flat_tile::<2>(a, p, y, ldy, n, r) };
+            r += 2;
+        }
+        if r < rows.end {
+            // SAFETY: forwarded contract.
+            unsafe { flat_tile::<1>(a, p, y, ldy, n, r) };
+        }
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn flat_tile<const R: usize>(a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, r0: usize) {
+        const V: usize = NR / 4;
+        // SAFETY (whole body): as the x86 tiles.
+        unsafe {
+            let mut acc = [[vdupq_n_f32(0.0); V]; R];
+            for b in 0..a.n32 {
+                let wp = p.q.as_ptr().add(b * 32 * NR);
+                let act: [*const i8; R] = std::array::from_fn(|i| a.qs.as_ptr().add((b / FB * a.m + r0 + i) * QK + b % FB * 32));
+                let mut sum = [[vdupq_n_s32(0); V]; R];
+                for t in 0..8 {
+                    let w: [int8x16_t; V] = std::array::from_fn(|v| vld1q_s8(wp.add(t * NR * 4 + 16 * v).cast()));
+                    for i in 0..R {
+                        let av = vreinterpretq_s8_s32(vdupq_n_s32(act[i].add(4 * t).cast::<i32>().read_unaligned()));
+                        for v in 0..V {
+                            sum[i][v] = super::super::sdot(sum[i][v], w[v], av);
+                        }
+                    }
+                }
+                for v in 0..V {
+                    let d = vld1q_f32(p.d.as_ptr().add(b * NR + 4 * v));
+                    for i in 0..R {
+                        let ad = a.d[(b / FB * a.m + r0 + i) * FB + b % FB];
+                        acc[i][v] = vfmaq_f32(acc[i][v], vcvtq_f32_s32(sum[i][v]), vmulq_n_f32(d, ad));
+                    }
+                }
+            }
+            for i in 0..R {
+                let mut t = [0f32; NR];
+                for v in 0..V {
+                    vst1q_f32(t.as_mut_ptr().add(4 * v), acc[i][v]);
+                }
+                std::ptr::copy_nonoverlapping(t.as_ptr(), y.add((r0 + i) * ldy), n);
+            }
+        }
+    }
 
     /// NEON `sdot` (`FEAT_DotProd`): 4 outputs per vector, eight vectors per
     /// panel, two activation rows per tile. Panel values are ≤ 63, so the
@@ -794,14 +1121,14 @@ mod tests {
     #[test]
     fn reused_panels_match_fresh_ones() {
         let m = 512;
-        let weights: Vec<_> = [(Kind::Q4K, 45, 1024), (Kind::Q6K, 16, 256), (Kind::Q5K, 30, 512)]
+        let weights: Vec<_> = [(Kind::Q4K, 45, 1024), (Kind::Q80, 40, 992), (Kind::Q6K, 16, 256), (Kind::Q40, 33, 32), (Kind::Q5K, 30, 512)]
             .into_iter()
             .map(|(kind, out, inp)| KQuantWeight::new(kind, out, inp, super::super::tests::blocks(kind, out, inp)).expect("blocks"))
             .collect();
         let mut s = 3u64;
         let x: Vec<f32> = (0..m * 1024).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
-        let Some(k) = kernel() else { return };
         for w in weights.iter().chain(weights.iter().rev()) {
+            let Some(k) = kernel_of(w.kind) else { return };
             let x = &x[..m * w.inp];
             let mut a = BlockActs::default();
             a.fill(w.kind, x, m, w.inp);
@@ -871,6 +1198,52 @@ mod tests {
         }
     }
 
+    /// Every flat kernel says what the reference does and that what the row
+    /// kernel does, with a last block of any length.
+    #[test]
+    fn flat_gemm_matches_row_kernel() {
+        for kind in [Kind::Q80, Kind::Q40, Kind::Q50] {
+            for (out, inp) in [(45, 512), (32, 32), (33, 992), (7, 288)] {
+                let w = KQuantWeight::new(kind, out, inp, super::super::tests::blocks(kind, out, inp)).expect("blocks");
+                for m in [1usize, 3, 7, 130] {
+                    let mut s = 5u64 + m as u64;
+                    let mut x: Vec<f32> = (0..m * inp).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
+                    x[..32].fill(0.0);
+                    let a = Acts::quantize(kind, &x, m, inp);
+                    let mut want = vec![0f32; m * out];
+                    super::super::rows_generic(&w, &a, 0, out, &mut |r, o, v| if r < m { want[r * out + o] = v });
+                    let scale = want.iter().fold(1f32, |acc, v| acc.max(v.abs()));
+                    let check = |what: &str, got: &[f32]| got.iter().zip(&want).for_each(|(g, e)| assert!((g - e).abs() <= 1e-5 * scale, "{kind:?} {out}x{inp} m={m} {what}: {g} vs {e}"));
+                    let by = |flip: bool, f: &dyn Fn(&BlockActs, &Panel, *mut f32, usize)| {
+                        let mut a = BlockActs::default();
+                        a.fill_flat(kind, &x, m, inp, flip);
+                        let mut p = Panel::new(a.nb, subs(kind));
+                        let mut y = vec![0f32; m * out];
+                        for o in (0..out).step_by(NR) {
+                            p.fill(&w, o);
+                            // SAFETY: columns [o, o + n) of [m, out].
+                            f(&a, &p, unsafe { y.as_mut_ptr().add(o) }, NR.min(out - o));
+                        }
+                        y
+                    };
+                    // SAFETY: the columns above; the kernels where they run.
+                    unsafe {
+                        for flip in [false, true] {
+                            check("reference", &by(flip, &|a, p, y, n| flat_reference(a, p, y, out, n, 0..m, flip)));
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                            check("avx2", &by(false, &|a, p, y, n| x86::flat_avx2(kind, a, p, y, out, n, 0..m)));
+                        }
+                    }
+                    if let Some(got) = gemm(&w, &x, m, None) {
+                        check("kernel", &got);
+                    }
+                }
+            }
+        }
+    }
+
     /// The largest sums a block can hold, every sign the same way: no
     /// kernel's narrow accumulators wrap.
     #[test]
@@ -889,6 +1262,7 @@ mod tests {
                 let a = BlockActs {
                     m,
                     nb,
+                    n32: 0,
                     qs: vec![act; m * nb * QK],
                     d: vec![1.0; m * nb],
                     pairs: vec![i32::from(half as u16) | (i32::from(half) << 16); m * nb * np],

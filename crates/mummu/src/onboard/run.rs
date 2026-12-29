@@ -1805,7 +1805,7 @@ pub(super) fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
 fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, route: Option<&Tensor<2>>, around: crate::nn::Around<'_>) -> Tensor<2> {
     let norm = around.norm;
     let choice = p.routed.choice(&p.pool, route).expect("checked by `takes`");
-    let sum = p.pool.with_plain(p.layer, &x, p.pool.run_routed_framed(p.layer, choice, x.clone(), around));
+    let sum = p.pool.run_framed(p.layer, choice, p.routed.every(&p.pool), x.clone(), around);
     p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, x.clone(), norm, Some(sum)))
 }
 

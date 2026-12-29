@@ -784,6 +784,7 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         }
     };
     let row = |l: usize| routed.iter().position(|&r| r == l).ok_or_else(|| format!("blk.{l} routes nothing"));
+    let ones = |l: usize| matches!(x.blocks().nth(l), Some((_, Layer { ffn: FeedForward::Routed { by: Chosen::Router(r), .. }, .. })) if !r.weighted);
     let leads = |l: usize| x.blocks().any(|(_, f)| matches!(f.ffn, FeedForward::Routed { by: Chosen::Block { leader }, .. } if leader == l));
     parts
         .iter()
@@ -793,11 +794,11 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             (Ffn::Routed { router, .. }, FeedForward::Routed { experts: n_experts, top_k, by, .. }) => {
                 let pool = pool.as_ref().ok_or("routed layers have a pool")?;
                 let (by, route) = match (by, router) {
-                    (Chosen::Block { leader }, None) => (By::Block { leader: row(leader)? }, None),
+                    (Chosen::Block { leader }, None) => (By::Block { leader: row(leader)?, ones: ones(leader) }, None),
                     // Its own layer runs the choice like the ones behind it.
                     (Chosen::Router(_), Some(r)) if leads(l) => {
                         let route = RouteLayer { pool: Arc::clone(pool), layer: row(l)?, router: r.clone(), n_experts, top_k };
-                        (By::Block { leader: row(l)? }, Some(route))
+                        (By::Block { leader: row(l)?, ones: ones(l) }, Some(route))
                     }
                     (Chosen::Router(_), Some(r)) => (By::Router(r.clone()), None),
                     _ => return Err("parts follow the layer's features".into()),

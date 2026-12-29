@@ -382,7 +382,8 @@ impl Share {
             *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Copied::default();
             return None;
         }
-        if w.out < 2 * GROUP || !w.has_gemm() || !w.contiguous() {
+        // Its kernel reads the k-quants only.
+        if w.kind.is_flat() || w.out < 2 * GROUP || !w.has_gemm() || !w.contiguous() {
             return None;
         }
         let threads = rayon::current_num_threads();

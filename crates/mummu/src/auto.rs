@@ -586,8 +586,9 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
 /// settings were new limits.
-/// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
-/// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
+/// v14: `host-prefill-8bit` (quality-judged gate on the k-quant prefill
+/// integer / panel arms; `host-prefill-int` until its panels took ordinary
+/// rows in one part). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
 /// v16: the trade carries the accumulated loss across knobs (v15 charged
 /// each knob with the earlier picks' loss). v17: an unresolved sample
@@ -4812,7 +4813,7 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
-        assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
+        assert!(names.contains(&"host-prefill-8bit".to_string()), "the prefill integer arms are judged per model");
         assert!(!names.contains(&"host-vnni-limit".to_string()), "no limit to what the packed kernels may round: they round twice");
         assert!(!names.contains(&"host-twin-gemv".to_string()), "a twin is another rounding of the weight, not a kernel for it");
         let names: Vec<String> =
@@ -5190,7 +5191,7 @@ mod device_tests {
     fn a_shared_entry_goes_to_the_device_it_was_timed_on() {
         let (host, card) = (|id: &str| knobs_key(&format!("graph-{id}")), |id: &str| knobs_key(&format!("graph-{id}-card")));
         let save = |key: &str, knob: &str| crate::persist::write(key, &format!("{{\"state\":null,\"picks\":[[\"weights-precision\",1],[\"{knob}\",0]],\"busy\":false,\"loss\":0.0}}"));
-        save(&host("shared-host"), "host-prefill-int");
+        save(&host("shared-host"), "host-prefill-8bit");
         part_shared_picks("shared-host");
         assert!(crate::persist::read(&host("shared-host")).is_some() && crate::persist::read(&card("shared-host")).is_none());
         save(&host("shared-card"), "gpu-prefill-half");

@@ -222,12 +222,16 @@ fn routed_rows(g: &Graph) -> impl Iterator<Item = &ExpertLayer> {
     g.nodes.iter().filter_map(|n| n.block.routed())
 }
 
+/// How often anything a recording of `g` holds has changed: each pool's count
+/// only grows, so the sum tells any change.
+pub(super) fn moves(g: &Graph) -> u64 {
+    g.nodes.iter().map(|n| if let Block::Experts(p) = &n.block { p.pool.moves() } else { 0 }).sum()
+}
+
 /// What a recording depends on besides the state's buffers.
 fn identity(g: &Graph) -> (usize, u64, usize) {
     let first = routed_rows(g).next();
-    // Of every pool: each count only grows, so the sum tells any change.
-    let moves = g.nodes.iter().map(|n| if let Block::Experts(p) = &n.block { p.pool.moves() } else { 0 }).sum();
-    (std::ptr::from_ref(g) as usize, moves, first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
+    (std::ptr::from_ref(g) as usize, moves(g), first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
 }
 
 /// Is all that every token of `r` runs on `device`: its experts with a gate

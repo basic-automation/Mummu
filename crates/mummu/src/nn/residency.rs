@@ -156,7 +156,7 @@ impl RowBank {
     /// May expert `e` be written over the one in `slot`?
     fn takes(&self, slot: usize, e: usize) -> bool {
         match &self.packed {
-            Some(p) => p.exchanges() && p.fits(slot, e),
+            Some(p) => p.fits(slot, e),
             None => self.native().is_some(),
         }
     }

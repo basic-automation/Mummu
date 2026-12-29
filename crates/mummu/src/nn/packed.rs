@@ -37,6 +37,36 @@ pub struct FloatRows {
     pitch: usize,
 }
 
+/// The f16 `raw` as f32.
+#[cfg(target_arch = "aarch64")]
+fn widened(raw: &[u8], to: &mut [f32]) {
+    let ((fours, tail), (into, rest)) = (raw.as_chunks::<8>(), to.as_chunks_mut::<4>());
+    for (t, b) in into.iter_mut().zip(fours) {
+        // SAFETY: `fcvtl` from half to single is in every aarch64; the load
+        // reads the 8 bytes of `b`, the store writes the 4 floats of `t`.
+        unsafe {
+            let v: std::arch::aarch64::float32x4_t;
+            std::arch::asm!("ldr {v:d}, [{b}]", "fcvtl {v:v}.4s, {v:v}.4h", v = out(vreg) v, b = in(reg) b.as_ptr(), options(pure, readonly, nostack));
+            std::arch::aarch64::vst1q_f32(t.as_mut_ptr(), v);
+        }
+    }
+    rest.iter_mut().zip(tail.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
+}
+
+/// The f16 `raw` as f32.
+#[cfg(not(target_arch = "aarch64"))]
+fn widened(raw: &[u8], to: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt as _;
+    // SAFETY: any two bytes are an f16; only the aligned middle is read as
+    // such.
+    let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
+    if cfg!(target_endian = "little") && a.is_empty() && b.is_empty() {
+        mid.convert_to_f32_slice(to);
+    } else {
+        to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
+    }
+}
+
 impl FloatRows {
     /// `None` when `bytes` are not that many values, or of another type.
     #[must_use]
@@ -74,19 +104,13 @@ impl FloatRows {
 
     /// Row `o` as numbers.
     fn row(&self, o: usize, to: &mut [f32]) {
-        use half::slice::HalfFloatSliceExt as _;
         let raw = self.raw(o);
         if self.dtype == DType::BF16 {
-            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::bf16::from_le_bytes(*b).to_f32());
+            // The upper half of an f32: no branch for NaN, so that it is one
+            // shift a register.
+            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16));
         } else if self.dtype == DType::F16 {
-            // SAFETY: any two bytes are an f16; only the aligned middle is
-            // read as such.
-            let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
-            if cfg!(target_endian = "little") && a.is_empty() && b.is_empty() {
-                mid.convert_to_f32_slice(to);
-            } else {
-                to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
-            }
+            widened(raw, to);
         } else {
             to.iter_mut().zip(raw.as_chunks::<4>().0).for_each(|(t, b)| *t = f32::from_le_bytes(*b));
         }
@@ -235,6 +259,11 @@ impl Mat {
         const AT_ONCE: usize = 8;
         match self {
             Self::Blocks(w) => kquant::row_span(w, x.acts(w.kind), o0, n, p),
+            Self::Floats(w) if w.dtype != DType::F32 && n > 0 && super::float_row::half_dot(&[], &[], false).is_some() => {
+                for o in o0..o0 + n {
+                    p(o, super::float_row::half_dot(x.x, w.raw(o), w.dtype == DType::BF16).expect("the processor has it"));
+                }
+            }
             Self::Floats(w) => {
                 let mut y = [0f32; AT_ONCE];
                 for from in (o0..o0 + n).step_by(AT_ONCE) {
@@ -567,13 +596,23 @@ impl PackedRow {
         // Rows are ascending: as many as there are is all of them.
         let x: Vec<f32> = if m == bt { host.to_vec() } else { s.rows.iter().flat_map(|&r| &host[r as usize * h..][..h]).copied().collect() };
         let (units, cols) = (self.units(&s.experts), self.cols(&s.experts));
-        let gate = self.gate.as_ref().map(|g| g.rows(&units).product(x.clone(), m));
-        let v = self.fire(gate, self.up.rows(&units).product(x, m), &units);
+        let gate = self.gate.as_ref().map(|g| {
+            let _s = crate::prof::scope("exp.gate");
+            g.rows(&units).product(x.clone(), m)
+        });
+        let up = {
+            let _s = crate::prof::scope("exp.up");
+            self.up.rows(&units).product(x, m)
+        };
+        let prof_fire = crate::prof::scope("exp.fire");
+        let v = self.fire(gate, up, &units);
         let mut wide = vec![0f32; m * cols.len()];
         wide.par_chunks_exact_mut(cols.len()).zip(v.par_chunks_exact(units.len())).enumerate().for_each(|(i, (to, v))| {
             self.spread(&s.experts, &|e| s.weights[i * n + e - s.experts.start], v, units.start, &mut |c, v| to[c - cols.start] = v);
         });
         drop(v);
+        drop(prof_fire);
+        let _s = crate::prof::scope("exp.down");
         self.down.cols(&cols).product(wide, m)
     }
 }
@@ -678,6 +717,100 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     Some(y)
 }
 
+/// A prompt through spans of layers' experts, on the host: `Σ w · expert(x)` over
+/// all of them for `x [bt, hidden]`. Every input is rounded once for all that
+/// read it, all of `gate` and `up` are one parallel job, and so are all of
+/// `down`. `None`: not all blocks that run through the panels, or an
+/// activation without a row kernel; nothing ran.
+fn prompt(parts: &[(&PackedRow, Joined)], x: &[f32], bt: usize) -> Option<Vec<f32>> {
+    use kquant::Rounded;
+    fn blocks(m: Mat) -> Option<KQuantWeight> {
+        match m {
+            Mat::Blocks(w) => Some(w),
+            Mat::Floats(_) => None,
+        }
+    }
+    let act = parts.iter().map(|(r, _)| crate::flex::elementwise::gate_row(r.act)).collect::<Option<Vec<_>>>()?;
+    let (first, _) = parts.first()?;
+    let (h, out) = (first.up.inp(), first.down.out());
+    if parts.iter().any(|(r, _)| r.up.inp() != h || r.down.out() != out) {
+        return None;
+    }
+    // Of each part its `up`, its `gate` and its `down`.
+    let ups = parts.iter().map(|(r, s)| blocks(r.up.rows(&r.units(&s.experts)))).collect::<Option<Vec<_>>>()?;
+    let gates = parts.iter().filter_map(|(r, s)| r.gate.as_ref().map(|g| blocks(g.rows(&r.units(&s.experts))))).collect::<Option<Vec<_>>>()?;
+    let downs = parts.iter().map(|(r, s)| blocks(r.down.cols(&r.cols(&s.experts)))).collect::<Option<Vec<_>>>()?;
+    // The largest part is most of the work: what was raced for its shapes
+    // holds for all.
+    let most = (0..parts.len()).max_by_key(|&i| ups[i].out * parts[i].1.rows.len())?;
+    let m = parts[most].1.rows.len();
+    if !kquant::by_panels(&ups[most], m) || !kquant::by_panels(&downs[most], m) || !ups.iter().chain(&gates).chain(&downs).all(KQuantWeight::has_gemm) {
+        return None;
+    }
+    let _s = crate::prof::scope("moe.prompt");
+    // The weights over the hidden rows, each with the input it reads.
+    let mut inputs: Vec<(Kind, &[i32], Rounded)> = Vec::new();
+    let mut find = |kind: Kind, part: usize| -> usize {
+        let rows = &parts[part].1.rows[..];
+        if let Some(i) = inputs.iter().position(|(k, r, _)| Rounded::alike(*k, kind) && *r == rows) {
+            return i;
+        }
+        let x = if rows.len() == bt { x.to_vec() } else { rows.iter().flat_map(|&r| &x[r as usize * h..][..h]).copied().collect() };
+        inputs.push((kind, rows, Rounded::new(kind, x, h)));
+        inputs.len() - 1
+    };
+    let gated: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0.gate.is_some()).collect();
+    let mut jobs: Vec<(&KQuantWeight, usize)> = ups.iter().enumerate().map(|(i, w)| (w, find(w.kind, i))).collect();
+    jobs.extend(gates.iter().zip(&gated).map(|(w, &i)| (w, find(w.kind, i))));
+    let mut ys = {
+        let _s = crate::prof::scope("moe.prompt.up");
+        kquant::products(&jobs.iter().map(|(w, i)| (*w, &inputs[*i].2)).collect::<Vec<_>>())
+    };
+    let mut gs: Vec<Option<Vec<f32>>> = parts.iter().map(|_| None).collect();
+    for (&i, g) in gated.iter().zip(ys.split_off(parts.len())) {
+        gs[i] = Some(g);
+    }
+    // Each unit with its activation and weight, at its column of `down`.
+    let mids: Vec<Rounded> = {
+        let _s = crate::prof::scope("moe.prompt.fire");
+        let fire = |i: usize| {
+            let (p, s) = &parts[i];
+            let (units, cols, n) = (p.units(&s.experts), p.cols(&s.experts), s.experts.len());
+            let wide = units.len();
+            let row = |r: usize, to: &mut [f32]| {
+                let mut u = ys[i][r * wide..][..wide].to_vec();
+                if let Some(b) = &p.bias {
+                    u.iter_mut().zip(&b[units.clone()]).for_each(|(v, b)| *v += b);
+                }
+                let mut g = match &gs[i] {
+                    Some(g) => g[r * wide..][..wide].to_vec(),
+                    None => std::mem::replace(&mut u, vec![1f32; wide]),
+                };
+                act[i](&mut g, &u);
+                p.spread(&s.experts, &|e| s.weights[r * n + e - s.experts.start], &g, units.start, &mut |c, v| to[c - cols.start] = v);
+            };
+            Rounded::made(downs[i].kind, s.rows.len(), cols.len(), &row)
+        };
+        (0..parts.len()).into_par_iter().map(fire).collect()
+    };
+    ys.into_iter().chain(gs.into_iter().flatten()).for_each(kquant::give_back);
+    let ys = {
+        let _s = crate::prof::scope("moe.prompt.down");
+        kquant::products(&downs.iter().zip(&mids).collect::<Vec<_>>())
+    };
+    let mut y = vec![0f32; bt * out];
+    y.par_chunks_exact_mut(out).with_min_len(16).enumerate().for_each(|(r, y)| {
+        for ((_, s), part) in parts.iter().zip(&ys) {
+            let at = if s.rows.len() == bt { Some(r) } else { s.rows.binary_search(&i32::try_from(r).expect("a token's row")).ok() };
+            if let Some(i) = at {
+                y.iter_mut().zip(&part[i * out..(i + 1) * out]).for_each(|(y, v)| *y += v);
+            }
+        }
+    });
+    ys.into_iter().for_each(kquant::give_back);
+    Some(y)
+}
+
 /// What every row runs beside a layer's experts, as one more row of units:
 /// `None` where its matrices are not file blocks on the host as they are.
 fn beside(a: &super::AlwaysOn) -> Option<PackedRow> {
@@ -703,6 +836,18 @@ impl PackedRow {
         let plain = plain.iter().map(|&(r, e)| (&**r, Span { experts: e..e + 1, rows: &row[..], weights: vec![&one[..]] }));
         parts.extend(plain.filter(|(r, s)| !r.units(&s.experts).is_empty()));
         step(&parts, x)
+    }
+
+    /// [`Self::run`] over a prompt `x [bt, hidden]`, with what every token runs
+    /// in the same parallel jobs ([`prompt`]). `None`: nothing ran.
+    pub(super) fn prompt_with(&self, always: &[super::AlwaysOn], plain: &[Arc<dyn ExpertExec>], x: &[f32], bt: usize, active: &[Routed<'_>]) -> Option<Vec<f32>> {
+        let always: Vec<PackedRow> = always.iter().map(beside).collect::<Option<_>>()?;
+        let plain: Vec<(&Arc<PackedRow>, usize)> = plain.iter().map(|x| x.packed()).collect::<Option<_>>()?;
+        let whole = |experts| Joined { experts, rows: (0..).take(bt).collect(), weights: vec![1f32; bt] };
+        let mut parts: Vec<(&Self, Joined)> = joined(active, &|e| self.units(e).len()).into_iter().map(|s| (self, s)).collect();
+        parts.extend(always.iter().map(|a| (a, whole(0..1))));
+        parts.extend(plain.iter().map(|&(r, e)| (&**r, whole(e..e + 1))).filter(|(r, s)| !r.units(&s.experts).is_empty()));
+        prompt(&parts, x, bt)
     }
 }
 
@@ -824,32 +969,37 @@ pub(crate) mod tests {
         down: Vec<f32>,
         cols: Vec<usize>,
         act: Activation,
+        widths: Vec<usize>,
     }
 
     impl Case {
-        pub(crate) fn new([g, u, d]: [Stored; 3], gated: bool, act: Activation) -> Self {
-            let units: usize = WIDTHS.iter().sum();
+        pub(crate) fn new(mix: [Stored; 3], gated: bool, act: Activation) -> Self {
+            Self::of(mix, gated, act, &WIDTHS)
+        }
+
+        fn of([g, u, d]: [Stored; 3], gated: bool, act: Activation, widths: &[usize]) -> Self {
+            let units: usize = widths.iter().sum();
             let mut cols = vec![0];
-            WIDTHS.iter().for_each(|w| cols.push(cols[cols.len() - 1] + w.next_multiple_of(d.block())));
+            widths.iter().for_each(|w| cols.push(cols[cols.len() - 1] + w.next_multiple_of(d.block())));
             let gate = gated.then(|| made(g, units, HIDDEN, 1));
             let (up, uv) = made(u, units, HIDDEN, 2);
-            let (down, dv) = made(d, HIDDEN, cols[WIDTHS.len()], 3);
+            let (down, dv) = made(d, HIDDEN, cols[widths.len()], 3);
             let bias = (!gated).then(|| (0..units).map(|i| (i % 5) as f32 * 0.1 - 0.2).collect::<Vec<f32>>());
             let (gate, gv) = gate.unzip();
-            let row = PackedRow::new(gate, up, bias.clone(), down, &WIDTHS, d.block(), act).unwrap();
-            Self { row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
+            let row = PackedRow::new(gate, up, bias.clone(), down, widths, d.block(), act).unwrap();
+            Self { widths: widths.to_vec(), row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
         }
 
         /// What every expert adds to a token, by its values alone.
         fn expert(&self, x: &[f32], e: usize) -> Vec<f64> {
-            let start: usize = WIDTHS[..e].iter().sum();
-            let wide = self.cols[WIDTHS.len()];
+            let start: usize = self.widths[..e].iter().sum();
+            let wide = self.cols[self.widths.len()];
             let dot = |m: &[f32], u: usize| m[u * HIDDEN..(u + 1) * HIDDEN].iter().zip(x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
             let bend = |v: f64| {
                 let t = Tensor::<1>::from_data(TensorData::new(vec![v as f32], [1]), &crate::backend::cpu_device()).reshape([1, 1]);
                 f64::from(values(self.act.apply(t))[0])
             };
-            let mid: Vec<f64> = (0..WIDTHS[e])
+            let mid: Vec<f64> = (0..self.widths[e])
                 .map(|i| {
                     let (u, b) = (start + i, self.bias.as_ref().map_or(0.0, |b| f64::from(b[start + i])));
                     match &self.gate {
@@ -932,6 +1082,36 @@ pub(crate) mod tests {
                         assert!(d < limit, "{mix:?} gated {gated} {act:?}, {rows} rows, choice {i}: {d:.2e}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A prompt through a layer's experts and what every token runs beside
+    /// them, each input rounded once: as their values say, whoever is on.
+    #[test]
+    fn a_prompt_runs_a_whole_layer_at_once() {
+        let blocks = mixes().into_iter().filter(|m| m.iter().all(|m| matches!(m, Stored::Blocks(_))));
+        for (mix, gated) in blocks.flat_map(|m| [(m, true), (m, false)]) {
+            // Without a gate only an activation that has a row kernel.
+            let act = if gated { Activation::Silu } else { Activation::GeluTanh };
+            let rows = 9;
+            let x = input(rows);
+            for (i, routing) in choices(rows).iter().enumerate() {
+                let (mut c, mut beside) = (Case::new(mix, gated, act), Case::of(mix, gated, act, &[70]));
+                let (row, plain) = (c.row.take().unwrap(), beside.row.take().unwrap().experts());
+                let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
+                let of = |p: &PackedRow| [p.gate.as_ref(), Some(&p.up), Some(&p.down)].into_iter().flatten().all(|m| matches!(m, Mat::Blocks(w) if w.has_gemm()));
+                if !of(&row) {
+                    return;
+                }
+                let prof = Arc::new(crate::flex::switches::Profile::default());
+                (crate::flex::switches::int_prefill_knob(&prof).1)(1);
+                let got = crate::flex::switches::scoped(Some(prof), || kquant::with_panels(|| row.prompt_with(&[], &plain, &x, rows, &active))).expect("blocks through the panels");
+                let mut want = c.want(&x, routing);
+                let one = Routing { tokens: rows, per_expert: vec![((0..rows as i32).collect(), vec![1.0; rows])] };
+                want.iter_mut().zip(beside.want(&x, &one)).for_each(|(a, b)| *a += b);
+                let d = apart(&got, &want);
+                assert!(d < 3e-2, "{mix:?} gated {gated}, choice {i}: {d:.2e}");
             }
         }
     }
@@ -1027,27 +1207,54 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every type a file may hold and how it is cut, LFM2.5 350M's layer:
-    /// `ms` is what one layer takes, for so many rows, the experts `on`.
+    /// Every type a file may hold, `gate` and `up` with the same `down` and
+    /// with the smaller ones.
+    fn type_pairs() -> Vec<(Stored, Stored)> {
+        let [q8, q4, q5, k4, k5, k6] = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
+        [Stored::F32, Stored::F16, Stored::BF16, q8, q4, q5].map(|t| (t, t)).into_iter().chain([(k4, q8), (k4, q4), (k4, q5), (k5, q8), (k6, q8)]).collect()
+    }
+
+    /// How those types are cut, the layers of LFM2.5 350M (its median width
+    /// first) and of all-MiniLM-L6-v2, which has no gate: `ms` is what one
+    /// layer takes, for so many rows, the experts `on`.
     fn cost_by_type(ms: &dyn Fn(&PackedRow, usize, &[usize]) -> f64) {
-        let (hidden, units) = (1024usize, 2560usize);
-        let blocks = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
-        let q8 = blocks[0];
-        let row = |rows: Stored, down: Stored, w: usize| {
-            let widths = vec![w; units / w];
-            let block = down.block();
-            PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, Activation::Silu).unwrap()
-        };
-        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8, blocks[1], blocks[2]].map(|t| (t, t)).into_iter().chain(blocks[3..].iter().map(|&t| (t, q8)));
-        for (rows, down) in pairs {
-            for w in [160, 32, 8, 2] {
-                let r = row(rows, down, w);
-                let all: Vec<usize> = (0..r.len()).collect();
-                let half: Vec<usize> = (0..r.len()).step_by(2).collect();
-                let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
-                let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
-                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), units / w, mb / one);
+        for (hidden, units, gated, cuts) in [(1024usize, 2560usize, true, &[160usize, 48, 8, 2][..]), (384, 1536, false, &[48, 2])] {
+            for (rows, down) in type_pairs() {
+                if hidden % rows.block() != 0 {
+                    continue;
+                }
+                for &w in cuts {
+                    let (widths, block) = (vec![w; units / w], down.block());
+                    let units = units / w * w;
+                    let made_up = |seed| made(rows, units, hidden, seed).0;
+                    let r = PackedRow::new(gated.then(|| made_up(1)), made_up(2), None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, if gated { Activation::Silu } else { Activation::GeluTanh }).unwrap();
+                    let all: Vec<usize> = (0..r.len()).collect();
+                    let half: Vec<usize> = (0..r.len()).step_by(2).collect();
+                    let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
+                    let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
+                    println!("| {hidden}: {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), r.len(), mb / one);
+                }
             }
+        }
+    }
+
+    /// The products alone, LFM2.5 350M's: `ms` is what `x · w` takes for so
+    /// many rows.
+    fn cost_by_part(ms: &dyn Fn(&Mat, usize) -> f64) {
+        println!("| part | type | MB | ms a token | GB/s | ms 256 tokens |");
+        for (part, out, inp) in [("gate or up", 2560, 1024), ("down", 1024, 2560)] {
+            for t in [Stored::F32, Stored::F16, Stored::BF16].into_iter().chain([Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks)) {
+                let w = made(t, out, inp, 5).0;
+                let (mb, one, prompt) = (w.bytes() as f64 / 1e6, ms(&w, 1), ms(&w, 256));
+                println!("| {part} | {} | {mb:.1} | {one:.3} | {:.1} | {prompt:.2} |", kind_name(&w), mb / one);
+            }
+        }
+    }
+
+    fn kind_name(m: &Mat) -> String {
+        match m {
+            Mat::Blocks(w) => format!("{:?}", w.kind),
+            Mat::Floats(w) => w.dtype.name().to_uppercase(),
         }
     }
 
@@ -1084,7 +1291,26 @@ pub(crate) mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let big: Vec<u64> = (0..1u64 << 26).collect();
         println!("{threads} threads read {:.0} GB/s", pool.install(|| (0..5).map(|_| bandwidth(&big)).fold(0.0, f64::max)));
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_part(&|w, m| {
+            let copies: Vec<Mat> = (0..if m == 1 { ((400 << 20) / w.bytes()).clamp(8, 128) } else { 1 }).map(|_| match w {
+                Mat::Blocks(w) => Mat::Blocks(KQuantWeight::new(w.kind, w.out, w.inp, w.raw().to_vec()).unwrap()),
+                Mat::Floats(w) => Mat::Floats(FloatRows::new(w.dtype, w.out, w.inp, w.bytes.to_vec()).unwrap()),
+            }).collect();
+            let x = small(m * w.inp());
+            let one = |w: &Mat| {
+                let row = RowInput::new(&x);
+                row.ready(w);
+                let per = w.out() / (4 * threads);
+                crate::flex::team::each(w.out().div_ceil(per), |t| w.span(&row, t * per, per.min(w.out() - t * per), &mut |_, v| { std::hint::black_box(v); }));
+            };
+            let mut run = || (0..14).map(|_| {
+                let t = std::time::Instant::now();
+                copies.iter().for_each(|w| if m == 1 { one(w) } else { drop(std::hint::black_box(w.product(x.clone(), m))) });
+                t.elapsed().as_secs_f64() * 1e3 / copies.len() as f64
+            }).collect::<Vec<_>>();
+            median(pool.install(|| if m == 1 { crate::flex::team::scoped(&mut run) } else { run() })[7..].to_vec())
+        });
+        println!("| hidden: types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             // More than any cache holds: a token meets every layer cold.
             let mb = row.gate.iter().chain([&row.up, &row.down]).map(Mat::bytes).sum::<usize>() >> 20;
@@ -1110,11 +1336,24 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device; times kernels"]
     fn packed_types_cost_on_the_card() {
         let gpu = crate::backend::cuda_device();
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_part(&|w, m| {
+            let product = super::super::packed_gpu::product_of(w, &gpu);
+            let x = Tensor::<2>::from_data(TensorData::new(small(m * w.inp()), [m, w.inp()]), (&gpu, DType::F32));
+            let t: Vec<f64> = (0..24).map(|_| {
+                let t = std::time::Instant::now();
+                // Every product waits for the one before it.
+                let y = (0..16).fold(x.clone(), |x_, _| x.clone() + product(x_).slice([0..m, 0..1]) * 1e-9);
+                drop(values(y.slice([0..1, 0..1])));
+                t.elapsed().as_secs_f64() * 1e3 / 16.0
+            }).collect();
+            median(t[12..].to_vec())
+        });
+        println!("| hidden: types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             let hidden = row.up.inp();
             let row = Arc::new(elsewhere(row));
@@ -1160,7 +1399,6 @@ pub(crate) mod tests {
                 }
                 let mut c = Case::new(mix, gated, act);
                 let pool = c.pool();
-                let blocks = mix.iter().all(|m| matches!(m, Stored::Blocks(_)));
                 let limit = if mix.iter().any(|m| matches!(m, Stored::Blocks(_))) { 3e-2 } else { 2e-3 };
                 let check = |what: &str| {
                     for rows in [1, 40] {
@@ -1179,19 +1417,66 @@ pub(crate) mod tests {
                 check("whole");
                 pool.set_resident(0, &[4, 0, 2], &gpu).unwrap();
                 check("three of seven");
-                if blocks {
-                    // Into the places of wider ones, and not of narrower.
-                    assert!(pool.exchange(0, &[1, 2, 5]).is_some());
-                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 5]);
-                    check("after an exchange");
-                    let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 5, into: 3 }]);
-                    assert!(lost.is_empty() && sent.is_some());
-                    check("with one on its way");
-                    assert!(pool.exchange_later(sent, &[]).1.is_none());
-                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
-                    check("all landed");
+                // Into the places of wider ones, and not of narrower.
+                assert!(pool.exchange(0, &[1, 2, 5]).is_some());
+                assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 5]);
+                check("after an exchange");
+                let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 5, into: 3 }]);
+                assert!(lost.is_empty() && sent.is_some());
+                check("with one on its way");
+                assert!(pool.exchange_later(sent, &[]).1.is_none());
+                assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
+                check("all landed");
+            }
+        }
+    }
+
+    /// One token through framed launches: some experts by a choice, or every
+    /// one with nothing to choose, alone and with another part's units in the
+    /// same launches, norm and residual inside.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_framed_packed_rows_answer_as_their_values() {
+        use crate::nn::{Around, Choice, framed_gpu, packed_gpu};
+        let gpu = crate::backend::cuda_device();
+        let row = |v: &[f32]| Tensor::<2>::from_data(TensorData::new(v.to_vec(), [1, v.len()]), (&gpu, burn::tensor::DType::F32));
+        let (x, plus) = (input(1), (0..HIDDEN).map(|i| (i % 9) as f32 - 4.0).collect::<Vec<_>>());
+        let mut norm = crate::nn::rms_norm(HIDDEN, 1e-5, &gpu);
+        let gamma: Vec<f32> = (0..HIDDEN).map(|i| 0.5 + (i % 7) as f32 / 4.0).collect();
+        norm.gamma = burn::module::Param::from_tensor(Tensor::<1>::from_data(TensorData::new(gamma.clone(), [HIDDEN]), &gpu));
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / HIDDEN as f32 + 1e-5).sqrt();
+        let normed: Vec<f32> = x.iter().zip(&gamma).map(|(x, g)| x / rms * g).collect();
+        for (i, mix) in mixes().into_iter().filter(|m| m.iter().all(|s| matches!(s, Stored::Blocks(_)))).enumerate() {
+            let act = if i % 2 == 0 { Activation::Silu } else { Activation::GeluTanh };
+            let mut c = Case::new(mix, true, act);
+            let all: Vec<usize> = (0..WIDTHS.len()).collect();
+            let bank = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(c.row.take().unwrap()), &all, &gpu).expect("lands"));
+            // Another row of one expert, its types the other way round.
+            let mut other = Case::of([mix[2], mix[0], mix[1]], true, act, &[90]);
+            let beside = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(other.row.take().unwrap()), &[0], &gpu).expect("lands"));
+            assert!(bank.frames());
+            let (one, whole) = (([0i32].to_vec(), vec![1f32]), choices(1));
+            let ones = Routing { tokens: 1, per_expert: vec![one.clone(); WIDTHS.len()] };
+            let more = other.want(&normed, &Routing { tokens: 1, per_expert: vec![one] });
+            for c3 in [[1u32, 1, 0], [4, 2, 1], [8, 4, 3]] {
+                // The launches' shapes are raced elsewhere, for minutes.
+                framed_gpu::pin(Some(c3));
+                for (j, routing) in whole.iter().chain([&ones]).enumerate() {
+                    let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
+                    let route = packed_gpu::route_of(&active, 1, &gpu);
+                    let want = c.want(&normed, routing);
+                    for with in [None, Some(&*beside)] {
+                        let want: Vec<f64> = want.iter().zip(&more).zip(&plus).map(|((w, m), p)| w + if with.is_some() { *m } else { 0.0 } + f64::from(*p)).collect();
+                        for made in [Some(Choice::Made(&route)), None].into_iter().take(if j == whole.len() { 2 } else { 1 }) {
+                            let got = values(bank.framed(made, with, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
+                            let d = apart(&got, &want);
+                            assert!(d < 1e-4, "{mix:?} {act:?} {c3:?}, choice {j}, chosen {}, beside {}: {d:.2e}", made.is_some(), with.is_some());
+                        }
+                    }
                 }
             }
+            framed_gpu::pin(None);
         }
     }
 

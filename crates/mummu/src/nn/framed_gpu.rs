@@ -57,6 +57,11 @@ const TANH: u32 = 16;
 const SCALE: u32 = 32;
 /// A router of one column answers its sigmoid, not a choice.
 const SIGMOID: u32 = 64;
+/// Experts end to end: there is a second run of units behind the first, over
+/// weights of its own.
+const TWO: u32 = 128;
+/// The first run's units are weighed by the choice of their owners.
+const OWNED: u32 = 256;
 
 /// What `act` adds to [`PAIR`]; `None`: no kernel here has it.
 const fn gate_bits(act: Activation) -> Option<u32> {
@@ -327,6 +332,84 @@ pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>, norm: &RmsNorm) -> Option<[Ten
     Some([Tensor::from_dispatch(q), Tensor::from_dispatch(k), Tensor::from_dispatch(v)])
 }
 
+/// What `choice` says of `norm(x)`, `[1, 2k]`.
+fn chosen(choice: super::Choice<'_>, x: &Tensor<2>, norm: Option<&RmsNorm>) -> Tensor<2> {
+    let (router, k, shares) = match choice {
+        super::Choice::Made(route) => return route.clone(),
+        super::Choice::Router { router, k, shares } => (router, k, shares),
+    };
+    let w = router.weight.val();
+    let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+    if !whole {
+        return super::kquant_gpu::moe_route(linear(router, x.clone(), norm, None), k, shares);
+    }
+    let (gamma, eps) = gamma_of(norm, x.dims()[1]).unzip();
+    let ([gamma, ..], has) = frame(x, gamma, None, None);
+    Tensor::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
+        x.clone().into_dispatch(),
+        w.into_dispatch(),
+        gamma.into_dispatch(),
+        eps.unwrap_or(0.0),
+        has,
+        k,
+        shares.code(),
+    ))
+}
+
+/// Units end to end: gate, up and down.
+pub type Units<'a> = [&'a GpuWeight; 3];
+
+/// `plus + Σ weight · expert(n)` for a decode row `x [1, in]`, `n = norm(x)`,
+/// over experts that lie end to end: every unit of `first`, those of an
+/// expert by the weight `choice` gives it (its lanes' owners beside it;
+/// `None`: one each), and every unit of `beside` as it is. Two launches, the
+/// units and their sum, behind the choice's own.
+///
+/// # Panics
+/// No kernel here has `act` ([`gated`]), or more than one row.
+#[must_use]
+pub fn units(first: Units<'_>, choice: Option<(super::Choice<'_>, &Tensor<2, burn::tensor::Int>)>, beside: Option<Units<'_>>, act: Activation, x: Tensor<2>, around: Around<'_>) -> Tensor<2> {
+    assert!(x.dims()[0] == 1, "one decode row");
+    let x = x.cast(FloatDType::F32);
+    let bits = gate_bits(act).expect("a gate with a kernel");
+    let ([g, u, d], b) = (first.map(GpuWeight::parts), beside.map(|b| b.map(GpuWeight::parts)));
+    let [g2, u2, d2] = b.clone().unwrap_or_else(|| [g.clone(), u.clone(), d.clone()]);
+    let outs = [g.2, if b.is_some() { g2.2 } else { 0 }];
+    let k = choice.map_or(0, |c| c.0.k());
+    let route = choice.map(|(c, _)| chosen(c, &x, around.norm));
+    let (gamma, eps) = gamma_of(around.norm, x.dims()[1]).unzip();
+    let ([gamma, ..], has) = frame(&x, gamma, None, None);
+    let two = u32::from(b.is_some()) * TWO;
+    let mid = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_units(
+        x.clone().into_dispatch(),
+        gamma.into_dispatch(),
+        route.unwrap_or_else(|| x.clone()).into_dispatch(),
+        g.0.clone().into_dispatch(),
+        u.0.into_dispatch(),
+        g2.0.into_dispatch(),
+        u2.0.into_dispatch(),
+        choice.map_or(g.0, |c| c.1.clone()).into_dispatch(),
+        eps.unwrap_or(0.0),
+        [g.1, u.1, g2.1, u2.1],
+        has | bits | two | u32::from(k > 0) * OWNED,
+        outs,
+        k,
+    ));
+    // No stand-in here: flattening one would copy it.
+    let has = u32::from(around.plus.is_some()) * PLUS;
+    let plus = around.plus.map_or_else(|| mid.clone(), |p| p.cast(FloatDType::F32));
+    Tensor::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_sums(
+        mid.into_dispatch(),
+        plus.into_dispatch(),
+        d.0.into_dispatch(),
+        d2.0.into_dispatch(),
+        [d.1, d2.1],
+        has | two,
+        d.2,
+        outs[0],
+    ))
+}
+
 /// A routed layer's experts on one card for a decode row `x [1, in]`:
 /// `plus + Σ weight · expert(n)`, `act` on the experts' gates, over the ones
 /// `choice` names for `n = norm(x)` ([`super::kquant_gpu::moe_route`],
@@ -343,26 +426,7 @@ pub fn experts(choice: super::Choice<'_>, banks: [&GpuBank; 3], act: Activation,
     let (gamma, eps) = gamma_of(around.norm, inp).unzip();
     let eps = eps.unwrap_or(0.0);
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
-    let route = match choice {
-        super::Choice::Made(route) => route.clone(),
-        super::Choice::Router { router, k, shares } => {
-            let w = router.weight.val();
-            let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
-            if whole {
-                Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
-                    x.clone().into_dispatch(),
-                    w.into_dispatch(),
-                    gamma.clone().into_dispatch(),
-                    eps,
-                    has,
-                    k,
-                    shares.code(),
-                ))
-            } else {
-                super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, shares)
-            }
-        }
-    };
+    let route = chosen(choice, &x, around.norm);
     let acts = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_experts(
         x.clone().into_dispatch(),
         g.0.into_dispatch(),
@@ -479,6 +543,30 @@ pub trait FramedGpuOps: Backend {
         n_out: usize,
         k: usize,
     ) -> FloatTensor<Self>;
+    /// The gated units of [`units`], `[1, outs[0] + outs[1]]`: `g` and `u`
+    /// over `outs[0]` rows, with [`TWO`] `g2` and `u2` behind them; with
+    /// [`OWNED`] the first weighed by `route [1, 2k]`, `owner` u32 saying
+    /// whose each 32 of them are.
+    #[allow(clippy::too_many_arguments)]
+    fn framed_units(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        route: FloatTensor<Self>,
+        g: IntTensor<Self>,
+        u: IntTensor<Self>,
+        g2: IntTensor<Self>,
+        u2: IntTensor<Self>,
+        owner: IntTensor<Self>,
+        eps: f32,
+        codes: [u32; 4],
+        has: u32,
+        outs: [usize; 2],
+        k: usize,
+    ) -> FloatTensor<Self>;
+    /// Their sum, `[1, n_out]`: the first `split` of `x` through `d`, with
+    /// [`TWO`] the rest through `d2`.
+    #[allow(clippy::too_many_arguments)]
+    fn framed_sums(x: FloatTensor<Self>, plus: FloatTensor<Self>, d: IntTensor<Self>, d2: IntTensor<Self>, codes: [u32; 2], has: u32, n_out: usize, split: usize) -> FloatTensor<Self>;
     /// See [`conv`].
     #[allow(clippy::too_many_arguments)]
     fn framed_conv(
@@ -495,14 +583,15 @@ pub trait FramedGpuOps: Backend {
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
-    use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, SCALE, SIGMOID, TANH};
+    use super::{BIAS, FramedGpuOps, NORM, OWNED, PAIR, PLUS, SCALE, SIGMOID, TANH, TWO};
     use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self, Cold, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
-    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
+    use burn_cubecl::{CubeBackend, CubeRuntime, ops::numeric::empty_device, tensor::CubeTensor};
+    use crate::nn::kquant_gpu::cube_impl::into_contiguous;
     use cubecl::prelude::*;
 
     #[cfg(test)]
@@ -949,6 +1038,126 @@ mod cube_impl {
         }
     }
 
+    /// One plane per gated unit: rows `0..na` are the first run's, the rest
+    /// the second's.
+    #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
+    fn units_kernel<N: Size>(
+        g: &Tensor<u32>,
+        u: &Tensor<u32>,
+        g2: &Tensor<u32>,
+        u2: &Tensor<u32>,
+        owner: &Tensor<u32>,
+        x: &Tensor<Vector<f32, N>>,
+        gamma: &Tensor<Vector<f32, N>>,
+        route: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        eps: f32,
+        na: u32,
+        n: u32,
+        inp: u32,
+        k: u32,
+        pg: u32,
+        pu: u32,
+        pg2: u32,
+        pu2: u32,
+        #[comptime] codes: [u32; 4],
+        #[comptime] has: u32,
+        #[comptime] rows: u32,
+        #[comptime] unroll: u32,
+    ) {
+        let na = usize::cast_from(na);
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        if row < usize::cast_from(n) {
+            let norm = comptime!(if has & NORM != 0 { SQUARES } else { PLAIN });
+            let mut sq = Array::<f32>::new(1usize);
+            sq[0] = 0.0f32;
+            let mut acc = Array::<f32>::new(2usize);
+            acc[0] = 0.0f32;
+            acc[1] = 0.0f32;
+            let mut weight = 1.0f32;
+            if comptime!(has & OWNED != 0) {
+                if row < na {
+                    let who = f32::cast_from(owner[row / 32]);
+                    let k = usize::cast_from(k);
+                    weight = 0.0f32;
+                    for j in 0..k {
+                        if route[k + j] == who {
+                            weight += route[j];
+                        }
+                    }
+                }
+            }
+            // The units of an expert that is off are not read.
+            if weight != 0.0f32 {
+                if comptime!(has & TWO != 0) {
+                    if row < na {
+                        pair::<N>(g, u, x, gamma, row, inp, (pg, pu), &mut acc, &mut sq, comptime!([codes[0], codes[1]]), true, unroll, norm);
+                    } else {
+                        pair::<N>(g2, u2, x, gamma, row - na, inp, (pg2, pu2), &mut acc, &mut sq, comptime!([codes[2], codes[3]]), true, unroll, norm);
+                    }
+                } else {
+                    pair::<N>(g, u, x, gamma, row, inp, (pg, pu), &mut acc, &mut sq, comptime!([codes[0], codes[1]]), true, unroll, norm);
+                }
+            }
+            let mut y = plane_sum(acc[0]);
+            let mut up = plane_sum(acc[1]);
+            if comptime!(has & NORM != 0) {
+                let by = rms(&sq, inp, eps);
+                y /= by;
+                up /= by;
+            }
+            if UNIT_POS_X == 0 {
+                let mut answer = 0.0f32;
+                if weight != 0.0f32 {
+                    answer = act(y, has) * up * weight;
+                }
+                out[row] = answer;
+            }
+        }
+    }
+
+    /// One plane per output: its row of `d` over the first `na` units, that
+    /// of `d2` over the `nb` behind them.
+    #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
+    fn sums_kernel<N: Size>(
+        d: &Tensor<u32>,
+        d2: &Tensor<u32>,
+        x: &Tensor<Vector<f32, N>>,
+        plus: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        n: u32,
+        na: u32,
+        nb: u32,
+        pd: u32,
+        pd2: u32,
+        #[comptime] codes: [u32; 2],
+        #[comptime] has: u32,
+        #[comptime] rows: u32,
+        #[comptime] unroll: u32,
+    ) {
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        if row < usize::cast_from(n) {
+            let mut sq = Array::<f32>::new(1usize);
+            sq[0] = 0.0f32;
+            // The lanes keep their shares of both runs: one sum a plane.
+            let mut acc = Array::<f32>::new(1usize);
+            acc[0] = 0.0f32;
+            dots::<N>(d, d, x, x, row, 0usize, na, (pd, pd), 1.0f32, &mut acc, &mut sq, comptime!([codes[0], codes[0]]), false, unroll, PLAIN);
+            if comptime!(has & TWO != 0) {
+                dots::<N>(d2, d2, x, x, row, usize::cast_from(na), nb, (pd2, pd2), 1.0f32, &mut acc, &mut sq, comptime!([codes[1], codes[1]]), false, unroll, PLAIN);
+            }
+            let mut y = plane_sum(acc[0]);
+            if comptime!(has & PLUS != 0) {
+                y += plus[row];
+            }
+            if UNIT_POS_X == 0 {
+                out[row] = y;
+            }
+        }
+    }
+
     /// Three products over one normed `x`: rows `0..na` are `a`'s, the next
     /// `b`'s, the rest `c`'s.
     #[cube(launch_unchecked)]
@@ -1028,6 +1237,7 @@ mod cube_impl {
         inp: u32,
         pitch: u32,
         wide: u32,
+        tap: u32,
         #[comptime] past: u32,
         #[comptime] code: u32,
         #[comptime] has: u32,
@@ -1055,7 +1265,7 @@ mod cube_impl {
             let p_n = comptime!(past as usize);
             let new = parts[plane] * parts[plane + 2 * r];
             let wb = d * usize::cast_from(wide);
-            let tb = d * comptime!(past as usize + 1);
+            let tb = d * usize::cast_from(tap);
             let mut sum = 0.0f32;
             // `window[j]` is read before `window[j + 1]` replaces it.
             #[unroll]
@@ -1406,7 +1616,7 @@ mod cube_impl {
         aux: Vec<CubeTensor<R>>,
         outs: Vec<CubeTensor<R>>,
         eps: f32,
-        codes: [u32; 3],
+        codes: [u32; 4],
         has: u32,
     }
 
@@ -1418,8 +1628,16 @@ mod cube_impl {
         Conv,
         /// The route is `aux[0]`; `gamma` a norm's or the residual.
         Experts { k: u32 },
+        /// `aux`: the choice, and the owners of the first run's units, `na`.
+        Units { k: u32, na: u32 },
+        /// `gamma` is the residual.
+        Sums { na: u32 },
         /// The router is `w[0]`.
         Route { k: u32, shares: u32 },
+    }
+
+    const fn three([a, b, c, _]: [u32; 4]) -> [u32; 3] {
+        [a, b, c]
     }
 
     impl<R: CubeRuntime> Launch<R> {
@@ -1436,7 +1654,7 @@ mod cube_impl {
                 it.x = into_contiguous(<CubeBackend<R> as KQuantGpuOps>::fused_rms_norm(self.x.clone(), self.gamma.clone(), self.eps));
             }
             match self.kind {
-                Kind::Row | Kind::Experts { .. } | Kind::Route { .. } => {
+                Kind::Row | Kind::Experts { .. } | Kind::Units { .. } | Kind::Sums { .. } | Kind::Route { .. } => {
                     it.has &= !NORM;
                     it.whole(c);
                 }
@@ -1445,7 +1663,7 @@ mod cube_impl {
                     let [ba, bb, bc] = [0, 1, 2].map(|i| self.aux[i].clone());
                     let ws = [a, b, d, ba, bb, bc];
                     let outs = [0, 1, 2].map(|i| self.outs[i].clone());
-                    crate::nn::kquant_gpu::cube_impl::launch_heads(&it.x, &ws, &outs, self.codes, self.has, c[0], c[1], c[2] & VEC4 != 0);
+                    crate::nn::kquant_gpu::cube_impl::launch_heads(&it.x, &ws, &outs, three(self.codes), self.has, c[0], c[1], c[2] & VEC4 != 0);
                 }
                 Kind::Conv => {
                     let n = self.outs[0].meta.shape()[1];
@@ -1457,7 +1675,7 @@ mod cube_impl {
                     it.w = vec![self.w[0].clone(); 2];
                     it.aux = vec![it.x.clone(); 2];
                     it.whole(c);
-                    launch_conv_step(&bcx, &step.0, &step.1, &step.2);
+                    launch_conv_step(&bcx, &step.0, &into_contiguous(step.1), &step.2);
                 }
             }
         }
@@ -1471,11 +1689,12 @@ mod cube_impl {
             let Self { kind, x, gamma, w, aux, outs, codes, has, .. } = self;
             let [m, inp] = x.meta.shape().dims::<2>();
             let long = |t: &CubeTensor<R>, n: usize, what: &str| assert!(t.meta.shape().num_elements() >= n && t.meta.strides().last() == Some(&1), "{what}: {:?} for {n}", t.meta);
-            let words = |i: usize, rows: usize| {
+            let words_of = |i: usize, rows: usize, inp: usize| {
                 let (blocks, len) = (block_values(codes[i]), block_words(codes[i]));
                 let [have, row] = w[i].meta.shape().dims::<2>();
                 assert!(have >= rows && inp % blocks == 0 && row >= inp / blocks * len, "weight {i}: {have} rows of {row} words for {rows} of {inp} values");
             };
+            let words = |i: usize, rows: usize| words_of(i, rows, inp);
             let n = outs[0].meta.shape()[1];
             assert!(m == 1 || x.meta.strides()[0] == inp, "x is contiguous");
             if self.normed() {
@@ -1511,6 +1730,7 @@ mod cube_impl {
                     assert!(d == n && past > 0, "window {:?} for {n} channels", outs[1].meta);
                     long(&outs[1], n * past, "window");
                     long(&aux[0], n * (past + 1), "taps");
+                    assert!(aux[0].meta.shape()[0] == n && u32::try_from(aux[0].meta.strides()[0]).is_ok(), "taps {:?} for {n} channels", aux[0].meta);
                 }
                 Kind::Experts { k } => {
                     // A choice past the last expert is read as the last.
@@ -1519,6 +1739,26 @@ mod cube_impl {
                     long(&aux[0], 2 * k as usize, "route");
                     if has & PAIR == 0 {
                         assert!(m >= k as usize, "{m} rows of x for {k} experts");
+                    }
+                    if has & PLUS != 0 {
+                        long(gamma, n, "residual");
+                    }
+                }
+                Kind::Units { k, na } => {
+                    let (na, nb) = (na as usize, n - na as usize);
+                    let runs = if has & TWO != 0 { vec![na, na, nb, nb] } else { vec![n, n] };
+                    runs.iter().enumerate().for_each(|(i, rows)| words(i, *rows));
+                    if has & OWNED != 0 {
+                        long(&aux[0], 2 * k as usize, "choice");
+                        long(&aux[1], na.div_ceil(32), "owners");
+                    }
+                }
+                Kind::Sums { na } => {
+                    let na = na as usize;
+                    assert!(na % 4 == 0 && if has & TWO != 0 { na < inp } else { na == inp }, "{na} of {inp} units");
+                    words_of(0, n, na);
+                    if has & TWO != 0 {
+                        words_of(1, n, inp - na);
                     }
                     if has & PLUS != 0 {
                         long(gamma, n, "residual");
@@ -1592,7 +1832,7 @@ mod cube_impl {
                         pitch(&w[0]),
                         pitch(&w[1]),
                         pitch(&w[2]),
-                        *codes,
+                        three(*codes),
                         *has,
                         c[0],
                         c[1],
@@ -1615,6 +1855,7 @@ mod cube_impl {
                         inp,
                         pitch(&w[0]),
                         u(outs[1].meta.strides()[1]),
+                        u(aux[0].meta.strides()[0]),
                         outs[1].meta.shape()[2] as u32,
                         codes[0],
                         *has,
@@ -1649,6 +1890,64 @@ mod cube_impl {
                             [codes[0], codes[1]],
                             *has,
                             k,
+                            c[0],
+                            c[1],
+                        );
+                    }
+                }
+                Kind::Units { k, na } => {
+                    super::EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unsafe {
+                        units_kernel::launch_unchecked::<R>(
+                            client,
+                            groups(outs[0].meta.shape()[1], c[0]),
+                            CubeDim::new_2d(32, c[0]),
+                            vs,
+                            arg(&w[0]),
+                            arg(&w[1]),
+                            arg(&w[2]),
+                            arg(&w[3]),
+                            arg(&aux[1]),
+                            arg(x),
+                            arg(gamma),
+                            arg(&aux[0]),
+                            arg(&outs[0]),
+                            *eps,
+                            na,
+                            width_of(&outs[0]),
+                            inp,
+                            k,
+                            pitch(&w[0]),
+                            pitch(&w[1]),
+                            pitch(&w[2]),
+                            pitch(&w[3]),
+                            *codes,
+                            *has,
+                            c[0],
+                            c[1],
+                        );
+                    }
+                }
+                Kind::Sums { na } => {
+                    super::EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unsafe {
+                        sums_kernel::launch_unchecked::<R>(
+                            client,
+                            groups(outs[0].meta.shape()[1], c[0]),
+                            CubeDim::new_2d(32, c[0]),
+                            vs,
+                            arg(&w[0]),
+                            arg(&w[1]),
+                            arg(x),
+                            arg(gamma),
+                            arg(&outs[0]),
+                            width_of(&outs[0]),
+                            na,
+                            inp - na,
+                            pitch(&w[0]),
+                            pitch(&w[1]),
+                            [codes[0], codes[1]],
+                            *has,
                             c[0],
                             c[1],
                         );
@@ -1706,11 +2005,21 @@ mod cube_impl {
                 Kind::Heads => ("framed-heads-v7", 0),
                 Kind::Conv => ("framed-conv-v7", self.outs[1].meta.shape()[2]),
                 Kind::Experts { k } => ("framed-experts-v7", k as usize),
+                Kind::Units { k, .. } => ("framed-units-v1", k as usize),
+                Kind::Sums { .. } => ("framed-sums-v1", 0),
                 Kind::Route { k, .. } => ("framed-route-v7", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
-            launch::Shape { kernel, device: format!("{:?}", self.x.device), dims: [out(0), out(1), out(2), self.x.meta.shape()[1], codes, self.has as usize, extra, 0] }
+            // Experts end to end make another number of units in every layer:
+            // those of about a size share a race.
+            let inp = self.x.meta.shape()[1];
+            let (first, inp) = match self.kind {
+                Kind::Units { .. } => (out(0).next_power_of_two(), inp),
+                Kind::Sums { .. } => (out(0), inp.next_power_of_two()),
+                _ => (out(0), inp),
+            };
+            launch::Shape { kernel, device: format!("{:?}", self.x.device), dims: [first, out(1), out(2), inp, codes, self.has as usize, extra, 0] }
         }
 
         /// The weights one run reads, for a race to make its own of: of
@@ -1722,6 +2031,8 @@ mod cube_impl {
                 Kind::Heads => self.outs[i].meta.shape()[1],
                 Kind::Conv => 3 * n,
                 Kind::Experts { k } => k as usize * n,
+                Kind::Units { na, .. } => if i < 2 { na as usize } else { n - na as usize },
+                Kind::Sums { .. } => n,
                 Kind::Route { .. } => self.x.meta.shape()[1],
             };
             (0..self.weights()).map(|i| Like::rows(&self.w[i], rows(i))).collect()
@@ -1729,7 +2040,11 @@ mod cube_impl {
 
         /// How many of `w` the kernel reads; the rest only fill its bindings.
         fn weights(&self) -> usize {
-            if matches!(self.kind, Kind::Row | Kind::Experts { .. }) && self.has & PAIR == 0 { 1 } else { self.w.len() }
+            match self.kind {
+                Kind::Row | Kind::Experts { .. } if self.has & PAIR == 0 => 1,
+                Kind::Units { .. } | Kind::Sums { .. } if self.has & TWO == 0 => self.w.len() / 2,
+                _ => self.w.len(),
+            }
         }
 
         /// `self` with weights of `cold`'s. Its experts are the first ones.
@@ -1811,6 +2126,8 @@ mod cube_impl {
                 let route_of: Vec<_> = match self.kind {
                     Kind::Experts { k } if cold => vec![self.first_experts(k)],
                     Kind::Experts { .. } => vec![self.aux[0].clone()],
+                    // Whose units run, which decides what is read.
+                    Kind::Units { .. } => self.aux.clone(),
                     _ => Vec::new(),
                 };
                 let aux = &self.aux[route_of.len()..];
@@ -1857,7 +2174,7 @@ mod cube_impl {
         ) -> FloatTensor<Self> {
             let [x, gamma, bias, plus] = [x, gamma, bias, plus].map(into_contiguous);
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, n_out]));
-            let it = Launch { kind: Kind::Row, x, gamma, w: vec![w, w2], aux: vec![bias, plus], outs: vec![out], eps, codes: [codes[0], codes[1], 0], has };
+            let it = Launch { kind: Kind::Row, x, gamma, w: vec![w, w2], aux: vec![bias, plus], outs: vec![out], eps, codes: [codes[0], codes[1], 0, 0], has };
             it.go();
             it.outs[0].clone()
         }
@@ -1878,7 +2195,7 @@ mod cube_impl {
         ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
             let [x, gamma, ba, bb, bc] = [x, gamma, ba, bb, bc].map(into_contiguous);
             let outs = outs.map(|n| empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, n])));
-            let it = Launch { kind: Kind::Heads, x, gamma, w: vec![a, b, c], aux: vec![ba, bb, bc], outs: outs.to_vec(), eps, codes, has };
+            let it = Launch { kind: Kind::Heads, x, gamma, w: vec![a, b, c], aux: vec![ba, bb, bc], outs: outs.to_vec(), eps, codes: [codes[0], codes[1], codes[2], 0], has };
             it.go();
             let [q, k, v] = outs;
             (q, k, v)
@@ -1888,7 +2205,7 @@ mod cube_impl {
             let [x, w, gamma] = [x, w, gamma].map(into_contiguous);
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, 2 * k]));
             let kind = Kind::Route { k: k as u32, shares };
-            Launch { kind, x, gamma, w: vec![w], aux: vec![], outs: vec![out.clone()], eps, codes: [0; 3], has }.go();
+            Launch { kind, x, gamma, w: vec![w], aux: vec![], outs: vec![out.clone()], eps, codes: [0; 4], has }.go();
             out
         }
 
@@ -1908,7 +2225,40 @@ mod cube_impl {
             let rows = if has & PAIR != 0 { k } else { 1 };
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([rows, n_out]));
             let kind = Kind::Experts { k: k as u32 };
-            Launch { kind, x, gamma: beside, w: vec![w, w2], aux: vec![route], outs: vec![out.clone()], eps, codes: [codes[0], codes[1], 0], has }.go();
+            Launch { kind, x, gamma: beside, w: vec![w, w2], aux: vec![route], outs: vec![out.clone()], eps, codes: [codes[0], codes[1], 0, 0], has }.go();
+            out
+        }
+
+        fn framed_units(
+            x: FloatTensor<Self>,
+            gamma: FloatTensor<Self>,
+            route: FloatTensor<Self>,
+            g: IntTensor<Self>,
+            u: IntTensor<Self>,
+            g2: IntTensor<Self>,
+            u2: IntTensor<Self>,
+            owner: IntTensor<Self>,
+            eps: f32,
+            codes: [u32; 4],
+            has: u32,
+            outs: [usize; 2],
+            k: usize,
+        ) -> FloatTensor<Self> {
+            let [x, gamma, route] = [x, gamma, route].map(into_contiguous);
+            // What stands in for it where nothing is chosen is a weight.
+            let owner = if has & OWNED != 0 { into_contiguous(owner) } else { owner };
+            let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, outs.iter().sum()]));
+            let small = |n: usize| u32::try_from(n).expect("a size fits u32");
+            let kind = Kind::Units { k: small(k), na: small(outs[0]) };
+            Launch { kind, x, gamma, w: vec![g, u, g2, u2], aux: vec![route, owner], outs: vec![out.clone()], eps, codes, has }.go();
+            out
+        }
+
+        fn framed_sums(x: FloatTensor<Self>, plus: FloatTensor<Self>, d: IntTensor<Self>, d2: IntTensor<Self>, codes: [u32; 2], has: u32, n_out: usize, split: usize) -> FloatTensor<Self> {
+            let [x, plus] = [x, plus].map(into_contiguous);
+            let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, n_out]));
+            let kind = Kind::Sums { na: u32::try_from(split).expect("a size fits u32") };
+            Launch { kind, x, gamma: plus, w: vec![d, d2], aux: vec![], outs: vec![out.clone()], eps: 0.0, codes: [codes[0], codes[1], 0, 0], has }.go();
             out
         }
 
@@ -1923,10 +2273,13 @@ mod cube_impl {
             has: u32,
         ) -> (FloatTensor<Self>, FloatTensor<Self>) {
             let window = owned(window);
-            let [x, gamma, taps] = [x, gamma, taps].map(into_contiguous);
+            let [x, gamma] = [x, gamma].map(into_contiguous);
+            // Three numbers a channel, which the card spreads out: the kernel
+            // is told how far.
+            let taps = if taps.meta.strides()[2] == 1 { taps } else { into_contiguous(taps) };
             let n = window.meta.shape()[1];
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, n]));
-            let it = Launch { kind: Kind::Conv, x, gamma, w: vec![w], aux: vec![taps], outs: vec![out.clone(), window.clone()], eps, codes: [code, 0, 0], has };
+            let it = Launch { kind: Kind::Conv, x, gamma, w: vec![w], aux: vec![taps], outs: vec![out.clone(), window.clone()], eps, codes: [code, 0, 0, 0], has };
             it.go();
             (out, window)
         }
@@ -1953,6 +2306,8 @@ mod fusion_impl {
         Conv { eps: f32, code: u32, has: u32 },
         Route { eps: f32, has: u32, k: usize, shares: u32 },
         Experts { eps: f32, codes: [u32; 2], has: u32, out: usize, k: usize },
+        Units { eps: f32, codes: [u32; 4], has: u32, outs: [usize; 2], k: usize },
+        Sums { codes: [u32; 2], has: u32, out: usize, split: usize },
     }
 
     #[derive(Clone, Debug)]
@@ -1990,6 +2345,16 @@ mod fusion_impl {
                     let [x, route, beside] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
                     let [w, w2] = [3, 4].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
                     vec![B1::framed_experts(x, w, w2, route, beside, eps, codes, has, out, k)]
+                }
+                Kind::Units { eps, codes, has, outs, k } => {
+                    let [x, gamma, route] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
+                    let [g, u, g2, u2, owner] = [3, 4, 5, 6, 7].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
+                    vec![B1::framed_units(x, gamma, route, g, u, g2, u2, owner, eps, codes, has, outs, k)]
+                }
+                Kind::Sums { codes, has, out, split } => {
+                    let [x, plus] = [0, 1].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
+                    let [d, d2] = [2, 3].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
+                    vec![B1::framed_sums(x, plus, d, d2, codes, has, out, split)]
                 }
             };
             for (ir, t) in self.desc.outputs.iter().zip(outs) {
@@ -2075,6 +2440,34 @@ mod fusion_impl {
             let ins = [x.into_ir(), gamma.into_ir(), ba.into_ir(), bb.into_ir(), bc.into_ir(), a.into_ir(), b.into_ir(), c.into_ir()];
             let [q, k, v] = register::<B, 3>(&client, "mummu_framed_heads", Kind::Heads { eps, codes, has, outs }, &ins, outs.map(|n| Shape::new([1, n])));
             (q, k, v)
+        }
+
+        fn framed_units(
+            x: FloatTensor<Self>,
+            gamma: FloatTensor<Self>,
+            route: FloatTensor<Self>,
+            g: IntTensor<Self>,
+            u: IntTensor<Self>,
+            g2: IntTensor<Self>,
+            u2: IntTensor<Self>,
+            owner: IntTensor<Self>,
+            eps: f32,
+            codes: [u32; 4],
+            has: u32,
+            outs: [usize; 2],
+            k: usize,
+        ) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let ins = [x.into_ir(), gamma.into_ir(), route.into_ir(), g.into_ir(), u.into_ir(), g2.into_ir(), u2.into_ir(), owner.into_ir()];
+            let [y] = register::<B, 1>(&client, "mummu_framed_units", Kind::Units { eps, codes, has, outs, k }, &ins, [Shape::new([1, outs.iter().sum()])]);
+            y
+        }
+
+        fn framed_sums(x: FloatTensor<Self>, plus: FloatTensor<Self>, d: IntTensor<Self>, d2: IntTensor<Self>, codes: [u32; 2], has: u32, n_out: usize, split: usize) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let ins = [x.into_ir(), plus.into_ir(), d.into_ir(), d2.into_ir()];
+            let [y] = register::<B, 1>(&client, "mummu_framed_sums", Kind::Sums { codes, has, out: n_out, split }, &ins, [Shape::new([1, n_out])]);
+            y
         }
 
         fn framed_conv(

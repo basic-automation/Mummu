@@ -749,6 +749,11 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// The bank on a card it is run from, where its experts lie end to end.
+    fn bank(&self) -> Option<&std::sync::Arc<super::packed_gpu::PackedBank>> {
+        None
+    }
+
     /// The layer's experts end to end, when this is one of those, and which:
     /// neighbours of one row run together ([`super::packed`]).
     fn packed(&self) -> Option<(&std::sync::Arc<super::packed::PackedRow>, usize)> {
@@ -1433,8 +1438,8 @@ impl ExpertPool {
         Some(Self::run_homes(x, [1, x.len()], &away, &homes, &crate::backend::cpu_device()))
     }
 
-    /// Counts every change of what a row holds on a device, and of where the
-    /// rows wholly there route: a recording made before one reads weights that
+    /// Counts every change of what a row holds on a device, of how many of its
+    /// experts run, and of where the rows wholly there route: a recording made before one reads weights that
     /// may be gone, or is cut where it need not be.
     #[must_use]
     pub fn moves(&self) -> u64 {
@@ -1455,13 +1460,41 @@ impl ExpertPool {
     /// on their device?
     #[must_use]
     pub fn frames(&self, layer: usize) -> bool {
-        self.bank(layer).is_some_and(|b| b.native().is_some())
+        self.bank(layer).is_some_and(|b| b.packed().map_or_else(|| b.native().is_some(), |p| p.frames()))
+    }
+
+    /// Everything `layer` runs for one row but its always-on experts with a
+    /// gate, in framed launches, where [`Self::routes_on_device`] and
+    /// [`Self::frames`] say so: what `choice` names, or with `every` all its
+    /// experts, weight one, whoever would choose; its bias; and the experts
+    /// every token runs, one of them in the same launches.
+    #[must_use]
+    pub fn run_framed(&self, layer: usize, choice: Choice<'_>, every: bool, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
+        let bank = self.bank(layer).expect("routes on the device");
+        let plain = self.plain_always(layer);
+        let normed = |x: Tensor<2>| around.norm.map_or_else(|| x.clone(), |n| super::kquant_gpu::rms_norm(n, x.clone()));
+        let rest: Vec<usize> = (0..plain.len()).collect();
+        let (mut sum, rest) = if let Some(p) = bank.packed() {
+            let with = p.beside(&plain);
+            let rest = rest.into_iter().filter(|i| with.is_none_or(|w| w.0 != *i)).collect();
+            (p.framed((!every).then_some(choice), with.map(|w| &**w.1), x.clone(), around.clone()), rest)
+        } else {
+            (self.run_routed_framed(layer, choice, x.clone(), around.clone()), rest)
+        };
+        sum = self.with_bias(layer, sum);
+        if !rest.is_empty() {
+            let x = normed(x);
+            for i in rest {
+                sum = sum.add(plain[i].run_tensor(x.clone()));
+            }
+        }
+        sum
     }
 
     /// The routed experts of a layer that [`Self::routes_on_device`] for one
     /// row `x [1, in]`, with what stands `around` them.
     #[must_use]
-    pub fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
+    fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
         let bank = self.bank(layer).expect("routes on the device");
         let [g, u, d] = bank.native().expect("routes on the device");
         super::framed_gpu::experts(choice, [g, u, d], bank.act(), x, around).expect("a bank's shapes fit")
@@ -1657,15 +1690,18 @@ impl ExpertPool {
         self.run_layer_lending(layer, xt, routing, host, least.filter(|_| lends))
     }
 
-    /// One token's experts together with what every token runs, where all of
-    /// them are the file's blocks on the host: their products have the same
-    /// input, and one pair of parallel jobs does the work of two. On the
-    /// calling pool. `None`: they run apart, nothing ran.
+    /// The experts of `xt`'s tokens together with what every token runs, where
+    /// all of them are the file's blocks on the host: their products have the
+    /// same input, and one pair of parallel jobs does the work of two (a
+    /// prompt's: where 8 bits of it are enough). On the calling pool. `None`: they run apart, nothing ran.
     pub fn run_step_whole(&self, layer: usize, xt: &Tensor<2>, routing: &dyn Fn() -> Routing) -> Option<(Tensor<2>, bool)> {
         use std::sync::atomic::Ordering;
         let [bt, h] = xt.dims();
         let device = xt.device();
-        if bt != 1 || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
+        // A GPU that helps the host with a prompt does so one product at a
+        // time; auto times a whole sample with it against one without.
+        let prompts = crate::flex::switches::int_prefill_on() && !crate::flex::switches::gpu_share_on();
+        if (bt != 1 && !prompts) || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
             return None;
         }
         let first = self.home(layer, 0);
@@ -1676,14 +1712,14 @@ impl ExpertPool {
         let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
         let whole = super::packed::row_of(&homes).and_then(|row| {
             let _s = crate::prof::scope("moe.whole");
-            row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active)
+            if bt == 1 { row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active) } else { row.prompt_with(&self.always(layer), &self.plain_always(layer), &host, bt, &active) }
         });
         let Some(y) = whole else {
             return Some((self.run_layer(layer, xt.clone(), &routing), false));
         };
-        active.iter().for_each(|(e, _)| drop(self.hits[layer][*e].fetch_add(1, Ordering::Relaxed)));
-        self.counted[layer].fetch_add(1, Ordering::Relaxed);
-        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [1, h]), (&device, xt.dtype())), true))
+        active.iter().for_each(|(e, (rows, _))| drop(self.hits[layer][*e].fetch_add(rows.len() as u64, Ordering::Relaxed)));
+        self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
+        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [bt, h]), (&device, xt.dtype())), true))
     }
 
     /// [`Self::run_layer_read`] with the experts that are not resident and
@@ -2236,9 +2272,12 @@ impl ExpertPool {
         (0..self.row_len(layer)).any(|e| bank.as_ref().is_none_or(|b| b.slot(e).is_none()) && !self.home(layer, e).resident_on(device))
     }
 
-    /// Cap the routed top-k (`0` = none).
+    /// Cap the routed top-k (`0` = none). A step recorded with another does
+    /// not hold after it ([`Self::moves`]).
     pub fn set_top_k_cap(&self, cap: usize) {
-        self.k_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
+        if self.k_cap.swap(cap, std::sync::atomic::Ordering::Relaxed) != cap {
+            self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
