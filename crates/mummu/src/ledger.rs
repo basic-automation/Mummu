@@ -13,6 +13,10 @@
 //! choices themselves, and a choice that no longer fits beside the others
 //! is judged again before it is used.
 //!
+//! A measured gain is entered at zero, never below it: booked as a gain it
+//! would let the other choices spend past the budget, and undoing it later
+//! (a re-race, a setting turned off) would leave the total over.
+//!
 //! Every entry is a loss against Mummu's own exact path. The gap between
 //! that path and llama.cpp on the same file is not an entry: it is measured
 //! per model by `examples/xkl` and assumed parity within its sigma (see
@@ -61,10 +65,13 @@ impl Ledger {
         Self { key: format!("quality-ledger-v1-{id}-{device}-{}", crate::persist::cpu_fingerprint()) }
     }
 
-    /// Relative perplexity loss per choice in effect.
+    /// Relative perplexity loss per choice in effect. Only losses stand
+    /// here: a gain an older build entered below zero is read as none, so
+    /// it stops crediting the other choices.
     #[must_use]
     pub fn entries(&self) -> BTreeMap<String, f64> {
-        crate::persist::read(&self.key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+        let saved: BTreeMap<String, f64> = crate::persist::read(&self.key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        saved.into_iter().filter(|(_, l)| *l > 0.0).collect()
     }
 
     /// What `choice` is entered at (0: not at all).
@@ -94,9 +101,11 @@ impl Ledger {
         still_fits(loss, self.left(choice))
     }
 
-    /// `choice` is in effect and loses `loss` (0: it is exact, or not in
-    /// use), instead of what it was entered at before.
+    /// `choice` is in effect and loses `loss` (0 or below: it is exact, not
+    /// in use, or measured better than exact — a gain is entered at zero),
+    /// instead of what it was entered at before.
     pub fn debit(&self, choice: &str, loss: f64) {
+        let loss = if loss <= 0.0 { 0.0 } else { loss };
         let _one = ENTRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = self.entries();
         let mut now = before.clone();
@@ -155,6 +164,28 @@ mod tests {
             }
         }
         assert!(!l.still_fits(KNOBS, 0.0301), "the budget is as it was");
+    }
+
+    /// A gain gives the other choices nothing to spend: entered at zero,
+    /// undoing it cannot leave the total past the budget. One an older
+    /// build saved below zero is read the same way.
+    #[test]
+    fn a_gain_is_entered_at_zero() {
+        let l = Ledger::of("ledger-gain", &crate::backend::cpu_device());
+        l.debit(KNOBS, -0.01);
+        assert!(l.entries().is_empty() && l.entry(KNOBS) == 0.0);
+        assert!((l.left(CAPTURED_STEP) - QUALITY_BUDGET).abs() < 1e-12, "no credit beside a gain");
+        // The others may spend the whole budget, and no more for the gain.
+        l.debit(CAPTURED_STEP, QUALITY_BUDGET);
+        assert!(!l.fits(ACCEPTANCE, 1e-4));
+        // Undoing the gain afterwards changes nothing.
+        l.debit(KNOBS, 0.0);
+        let all: f64 = l.entries().values().map(|l| 1.0 + l).product();
+        assert!(all <= 1.0 + QUALITY_BUDGET + 1e-12, "all choices {all}");
+        // A gain saved below zero by an older build credits nothing either.
+        crate::persist::write(&l.key, &format!("{{\"{KNOBS}\":-0.01,\"{CAPTURED_STEP}\":0.02}}"));
+        assert_eq!(l.entries().len(), 1);
+        assert!((1.02 * (1.0 + l.left(ACCEPTANCE)) - 1.03).abs() < 1e-12);
     }
 
     #[test]
