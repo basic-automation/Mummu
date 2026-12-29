@@ -1,7 +1,8 @@
 //! Attention-shaping configuration a checkpoint may declare: **`RoPE`
 //! frequency scaling** (`rope_scaling`: linear, llama3 and yarn become factors
-//! on the shared rotary table, [`crate::nn::Rope`]; any other mode is refused
-//! by name) and **sliding-window attention** (`sliding_window`), which no
+//! on the shared rotary table, [`crate::nn::Rope`]; dynamic and longrope
+//! become a [`crate::nn::Stretch`] settled per table length; any other mode
+//! is refused by name) and **sliding-window attention** (`sliding_window`), which no
 //! block does: [`crate::nn::causal_mask`] is a full causal mask, so an
 //! *enabled* window is refused. Passed over, either would load clean, pass
 //! short prompts and degrade only far out in the context, where nothing looks.
@@ -15,6 +16,7 @@
 //! [`check_sliding_window`].
 
 use crate::gguf::{GgufFile, GgufValue};
+use crate::nn::Stretch;
 
 /// The `rope_scaling` object of an HF `config.json`, in both spellings that
 /// appear in the wild: transformers ≥ 4.38 writes `rope_type`, older
@@ -76,21 +78,16 @@ impl RopeScaling {
         PLAIN_ROPE_TYPES.contains(&k.as_str())
     }
 
-    /// What the declared mode does to the frequencies of `dim` rotated
-    /// components at base `theta`: a divisor for each pair, and a factor on
-    /// the cosines and sines. `None` when it changes nothing.
-    ///
-    /// `whose` labels the source in the message (`"qwen2 config.json"`,
-    /// `"GGUF qwen2.rope.scaling.type"`) so a consumer knows which file to
-    /// look at.
+    /// Refuse what cannot be honored, without needing the rotated width:
+    /// a per-layer-type map, two disagreeing spellings, a factor with no
+    /// mode, an unimplemented mode, a mode missing what it needs, or a field
+    /// nothing here computes.
     ///
     /// # Errors
     ///
-    /// A message naming `whose` when the object nests a per-layer-type
-    /// `RoPE` map, when `rope_type` and the legacy `type` name different modes,
-    /// or for a mode, or a setting of one, that is not implemented.
-    pub fn factors(&self, dim: usize, theta: f32, whose: &str) -> Result<Option<(Vec<f32>, f32)>, String> {
-        debug_assert!(!whose.is_empty(), "factors: `whose` must name a source");
+    /// A message naming `whose` and the offending mode or field.
+    pub fn check(&self, whose: &str) -> Result<(), String> {
+        debug_assert!(!whose.is_empty(), "check: `whose` must name a source");
         // A per-layer-type map (Gemma 3 and friends) names no mode of its own,
         // so it would otherwise read as plain. Refuse on the nesting itself —
         // whatever the sub-objects say, per-layer RoPE is not implemented.
@@ -102,7 +99,7 @@ impl RopeScaling {
             .collect();
         if !nested.is_empty() {
             return Err(format!(
-                "{whose}: rope_scaling nests a RoPE object per layer type ({}) — Mummu computes                  one rotary table for every layer, so a per-layer-type map cannot be honored",
+                "{whose}: rope_scaling nests a RoPE object per layer type ({}) — Mummu computes one rotary table for every layer, so a per-layer-type map cannot be honored",
                 nested.join(", ")
             ));
         }
@@ -119,21 +116,64 @@ impl RopeScaling {
         let whole = self.factor.unwrap_or(1.0);
         if self.is_plain() {
             // A factor without a mode would be passed over.
-            return if (whole - 1.0).abs() < 1e-9 { Ok(None) } else { Err(format!("{whose}: rope_scaling has a factor of {whole} and no mode")) };
+            return if (whole - 1.0).abs() < 1e-9 { Ok(()) } else { Err(format!("{whose}: rope_scaling has a factor of {whole} and no mode")) };
         }
-        if !["linear", "llama3", "yarn"].contains(&kind.as_str()) {
-            return Err(format!("{whose}: rope_scaling mode '{kind}' is not implemented (linear, llama3 and yarn are)"));
+        if !["linear", "llama3", "yarn", "dynamic", "longrope"].contains(&kind.as_str()) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' is not implemented (linear, llama3, yarn, dynamic and longrope are)"));
         }
-        if self.factor.is_none() || !(whole.is_finite() && whole >= 1.0) {
+        // LongRoPE's divisors are its factor arrays; its `factor` is carried
+        // by checkpoints but computes nothing, so it is not required.
+        if kind != "longrope" && (self.factor.is_none() || !(whole.is_finite() && whole >= 1.0)) {
             return Err(format!("{whose}: rope_scaling mode '{kind}' with factor {:?}", self.factor));
         }
-        const KNOWN: [&str; 14] = [
+        if kind == "longrope" && self.factor.is_some_and(|f| !(f.is_finite() && f >= 1.0)) {
+            return Err(format!("{whose}: rope_scaling mode 'longrope' with factor {:?}", self.factor));
+        }
+        const KNOWN: [&str; 16] = [
             "low_freq_factor", "high_freq_factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim", "yarn_log_multiplier", "attention_factor",
-            "attn_factor", "finetuned", "truncate", "rope_theta", "partial_rotary_factor", "mrope_section",
+            "attn_factor", "finetuned", "truncate", "rope_theta", "partial_rotary_factor", "mrope_section", "short_factor", "long_factor",
         ];
         if let Some(k) = self.extra.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(format!("{whose}: rope_scaling mode '{kind}' has a '{k}', which nothing here computes"));
         }
+        if kind == "longrope" {
+            for k in ["short_factor", "long_factor"] {
+                let Some(v) = self.extra.get(k) else {
+                    return Err(format!("{whose}: rope_scaling mode 'longrope' without a '{k}'"));
+                };
+                let ok = v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_f64().is_some_and(|f| f.is_finite() && f > 0.0)));
+                if !ok {
+                    return Err(format!("{whose}: rope_scaling mode 'longrope' with a '{k}' that is not a list of positive factors"));
+                }
+            }
+        } else if let Some(k) = ["short_factor", "long_factor"].into_iter().find(|k| self.extra.contains_key(*k)) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' has a '{k}', which nothing here computes"));
+        }
+        if kind != "linear" && self.original_max_position_embeddings.is_none_or(|n| n == 0) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' without the context length it was trained at"));
+        }
+        Ok(())
+    }
+
+    /// What the declared mode does to the frequencies of `dim` rotated
+    /// components at base `theta`: a divisor for each pair and a factor on
+    /// the cosines and sines, or a [`Stretch`] when either depends on the
+    /// sequence length. `None` when it changes nothing.
+    ///
+    /// `whose` labels the source in the message (`"qwen2 config.json"`,
+    /// `"GGUF qwen2.rope.scaling.type"`) so a consumer knows which file to
+    /// look at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check`], or a `longrope` factor list that is not one a pair.
+    pub fn factors(&self, dim: usize, theta: f32, whose: &str) -> Result<Option<(Option<Vec<f32>>, f32, Option<Stretch>)>, String> {
+        self.check(whose)?;
+        if self.is_plain() {
+            return Ok(None);
+        }
+        let kind = self.kind();
+        let whole = self.factor.unwrap_or(1.0);
         let extra = |k: &str| self.extra.get(k).and_then(serde_json::Value::as_f64);
         let pairs = dim / 2;
         #[allow(clippy::cast_precision_loss)]
@@ -155,7 +195,7 @@ impl RopeScaling {
                 };
                 (0..pairs).map(one).collect()
             }
-            _ => {
+            "yarn" => {
                 let trained = trained()?;
                 let at = |beta: f64| d * (trained / (beta * tau)).ln() / (2.0 * base.ln());
                 let low = at(extra("beta_fast").unwrap_or(32.0)).floor().max(0.0);
@@ -172,9 +212,27 @@ impl RopeScaling {
                 };
                 (0..pairs).map(one).collect()
             }
+            // Settled per table length, in `Stretch::at`.
+            "dynamic" => {
+                let trained = self.original_max_position_embeddings.filter(|&n| n > 0).ok_or_else(|| format!("{whose}: rope_scaling mode 'dynamic' without the context length it was trained at"))?;
+                return Ok(Some((None, 1.0, Some(Stretch::Dynamic { factor: whole, trained }))));
+            }
+            _ => {
+                let trained = self.original_max_position_embeddings.filter(|&n| n > 1).ok_or_else(|| format!("{whose}: rope_scaling mode 'longrope' without the context length it was trained at"))?;
+                let list = |k: &str| -> Result<std::sync::Arc<[f32]>, String> {
+                    let a = self.extra[k].as_array().expect("checked a list of positive factors");
+                    if a.len() != pairs {
+                        return Err(format!("{whose}: rope_scaling mode 'longrope' has {} '{k}' factors for {pairs} rotated pairs", a.len()));
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    Ok(a.iter().map(|x| x.as_f64().expect("checked positive") as f32).collect())
+                };
+                let stretch = Stretch::Long { short: list("short_factor")?, long: list("long_factor")?, trained, attention_factor: extra("attention_factor") };
+                return Ok(Some((None, 1.0, Some(stretch))));
+            }
         };
         #[allow(clippy::cast_possible_truncation)]
-        Ok(Some((divide.into_iter().map(|v| v as f32).collect(), gain as f32)))
+        Ok(Some((Some(divide.into_iter().map(|v| v as f32).collect()), gain as f32, None)))
     }
 
     /// Every position divided by `factor`.
@@ -202,7 +260,11 @@ impl RopeScaling {
             .and_then(GgufValue::as_u64)
             .and_then(|v| usize::try_from(v).ok());
         let prefix = format!("{arch}.rope.scaling.");
-        let number = |v: &GgufValue| v.as_f32().map(serde_json::Value::from).or_else(|| v.as_u64().map(serde_json::Value::from)).or_else(|| v.as_bool().map(serde_json::Value::from));
+        // Scalars, and lists of them (`longrope`'s factor arrays).
+        let number = |v: &GgufValue| match v {
+            GgufValue::Array(items) => Some(serde_json::Value::Array(items.iter().filter_map(|i| i.as_f32().map(serde_json::Value::from)).collect())),
+            _ => v.as_f32().map(serde_json::Value::from).or_else(|| v.as_u64().map(serde_json::Value::from)).or_else(|| v.as_bool().map(serde_json::Value::from)),
+        };
         let extra: std::collections::BTreeMap<_, _> = f
             .metadata
             .iter()
@@ -323,12 +385,12 @@ mod tests {
             }
         };
         let s = parse(r#"{"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}"#);
-        let (d, gain) = s.factors(128, 5e5, "test").unwrap().unwrap();
+        let (Some(d), gain, None) = s.factors(128, 5e5, "test").unwrap().unwrap() else { panic!("fixed divisors") };
         near(&d, [20, 28, 30, 40], [1.000000, 1.000000, 1.553415, 8.000000]);
         assert!(d.len() == 64 && (gain - 1.0).abs() < 1e-9);
 
         let s = parse(r#"{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}"#);
-        let (d, gain) = s.factors(128, 1e6, "test").unwrap().unwrap();
+        let (Some(d), gain, None) = s.factors(128, 1e6, "test").unwrap().unwrap() else { panic!("fixed divisors") };
         near(&d, [10, 30, 35, 60], [1.000000, 1.446809, 2.125000, 4.000000]);
         assert!((gain - 1.138629).abs() < 1e-5, "{gain}");
         // Said outright, or cancelled by the other scale.
@@ -337,7 +399,7 @@ mod tests {
             assert!((s.factors(128, 1e6, "test").unwrap().unwrap().1 - 1.0).abs() < 1e-6);
         }
 
-        let (d, _) = parse(r#"{"type": "linear", "factor": 2.0}"#).factors(8, 1e4, "test").unwrap().unwrap();
+        let (Some(d), _, None) = parse(r#"{"type": "linear", "factor": 2.0}"#).factors(8, 1e4, "test").unwrap().unwrap() else { panic!("fixed divisors") };
         assert_eq!(d, [2.0; 4]);
     }
 
@@ -363,7 +425,7 @@ mod tests {
 
     #[test]
     fn other_modes_are_refused_by_name() {
-        for ty in ["dynamic", "longrope", "someone_invented_this"] {
+        for ty in ["someone_invented_this"] {
             let s = parse(&format!(r#"{{"rope_type": "{ty}"}}"#));
             let err = s.factors(64, 1e4, "test").expect_err("must be refused");
             assert!(err.contains(ty), "message should name '{ty}': {err}");
@@ -405,6 +467,36 @@ mod tests {
         assert_eq!(s.factors(64, 1e4, "test"), Ok(None), "scalar extras are harmless");
         let yarn = parse(r#"{"rope_type": "yarn", "factor": 4.0, "beta_slow": 1, "original_max_position_embeddings": 2048}"#);
         assert!(yarn.factors(64, 1e4, "test").unwrap().is_some());
+    }
+
+    /// Dynamic and longrope come back as a stretch, settled per length
+    /// (`Stretch::at` pins the arithmetic); what they need is refused by name.
+    #[test]
+    fn dynamic_and_longrope_become_a_stretch() {
+        let s = parse(r#"{"rope_type": "dynamic", "factor": 2.0, "original_max_position_embeddings": 100}"#);
+        let (None, gain, Some(Stretch::Dynamic { factor, trained })) = s.factors(4, 1e4, "test").unwrap().unwrap() else { panic!("a dynamic stretch") };
+        assert_eq!((factor, trained), (2.0, 100));
+        assert!((gain - 1.0).abs() < 1e-9);
+
+        let s = parse(r#"{"rope_type": "longrope", "factor": 8.0, "original_max_position_embeddings": 100, "short_factor": [1.0, 2.0], "long_factor": [3.0, 4.0]}"#);
+        let (None, _, Some(Stretch::Long { short, long, trained, attention_factor })) = s.factors(4, 1e4, "test").unwrap().unwrap() else { panic!("a longrope stretch") };
+        assert_eq!(&*short, [1.0, 2.0]);
+        assert_eq!(&*long, [3.0, 4.0]);
+        assert_eq!((trained, attention_factor), (100, None));
+
+        for (json, says) in [
+            (r#"{"rope_type": "dynamic", "factor": 2.0}"#, "trained"),
+            (r#"{"rope_type": "dynamic", "original_max_position_embeddings": 100}"#, "factor"),
+            (r#"{"rope_type": "longrope", "original_max_position_embeddings": 100, "short_factor": [1.0]}"#, "long_factor"),
+            (r#"{"rope_type": "longrope", "original_max_position_embeddings": 100, "short_factor": [1.0, -2.0], "long_factor": [3.0, 4.0]}"#, "short_factor"),
+            (r#"{"rope_type": "linear", "factor": 2.0, "short_factor": [1.0]}"#, "short_factor"),
+        ] {
+            let e = parse(json).factors(4, 1e4, "test").expect_err(json);
+            assert!(e.contains(says), "{e}");
+        }
+        // One factor a pair, or refused.
+        let s = parse(r#"{"rope_type": "longrope", "original_max_position_embeddings": 100, "short_factor": [1.0], "long_factor": [3.0, 4.0]}"#);
+        assert!(s.factors(4, 1e4, "test").unwrap_err().contains("short_factor"));
     }
 
     #[test]

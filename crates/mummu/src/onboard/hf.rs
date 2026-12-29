@@ -186,7 +186,7 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
     let mut base = c.get("rope_theta").and_then(float);
     for k in ["rope_scaling", "rope_parameters"] {
         let Some(v) = nested(k) else { continue };
-        let scaling: RopeScaling = serde_json::from_value(v.clone()).map_err(|e| format!("{whose}: {k}: {e}"))?;
+        let mut scaling: RopeScaling = serde_json::from_value(v.clone()).map_err(|e| format!("{whose}: {k}: {e}"))?;
         if let Some(b) = v.get("rope_theta").and_then(float) {
             if base.is_some_and(|a| a.to_bits() != b.to_bits()) {
                 return Err(format!("{whose}: rope_theta given twice and disagreeing: {base:?} and {b} (in {k})"));
@@ -195,21 +195,30 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
         }
         // Read back as any header's is.
         if !scaling.is_plain() || scaling.factor.is_some() || scaling.legacy_type.is_some() || scaling.extra.values().any(Value::is_object) {
+            // The trained length may stand at the top level instead.
+            if scaling.original_max_position_embeddings.is_none() {
+                scaling.original_max_position_embeddings = size("max_position_embeddings").and_then(|n| usize::try_from(n).ok());
+            }
             // Its own refusals first: two modes, a map by layer type.
-            scaling.factors(2, 10_000.0, &whose)?;
+            scaling.check(&whose)?;
             let mut put = |k: &str, v| out_scaling.push((format!("{arch}.rope.scaling.{k}"), v));
             put("type", GgufValue::Str(scaling.kind()));
             #[allow(clippy::cast_possible_truncation)]
             if let Some(f) = scaling.factor {
                 put("factor", GgufValue::F32(f as f32));
             }
-            let trained = scaling.original_max_position_embeddings.map(|n| n as u64).or_else(|| size("max_position_embeddings"));
-            if let Some(n) = trained {
-                put("original_context_length", GgufValue::U64(n));
+            if let Some(n) = scaling.original_max_position_embeddings {
+                put("original_context_length", GgufValue::U64(n as u64));
             }
             for (k, v) in &scaling.extra {
                 if let Some(v) = float(v) {
                     put(k, GgufValue::F32(v));
+                } else if let Some(a) = v.as_array() {
+                    // Lists of factors (`longrope`'s) ride as they are.
+                    let items: Vec<GgufValue> = a.iter().filter_map(float).map(GgufValue::F32).collect();
+                    if items.len() == a.len() {
+                        put(k, GgufValue::Array(items));
+                    }
                 }
             }
         }

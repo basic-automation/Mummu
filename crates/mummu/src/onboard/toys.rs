@@ -78,7 +78,7 @@ impl Toy {
             causal: true,
             positions: None,
             given: false,
-            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
+            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0, stretch: None },
             local: None,
             scales: Scales::NONE,
             caps: Caps::default(),

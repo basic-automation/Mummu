@@ -2770,6 +2770,7 @@
       vision `mmproj-Q8_0` sidecar is untested with this checkpoint.
 - [ ] **RoPE scaling + sliding-window attention** *(mistral.rs parity)* — *(2026-12-23)* **scaling is
   *(2026-12-28, still open: Dynamic and longrope positions are still refused by `attn_config.rs`. Per-layer windows exist since Gemma (#227), but YaRN was only compared with llama.cpp at about 25 tokens, so the long comparison is missing.)*
+  *(2026-12-28, dynamic + longrope implemented as a length-settled `nn::Stretch` — dynamic NTK base growth past the trained length, longrope short/long factor arrays with the attention-factor gain; long-context parity leg still gated, so this stays open.)*
       done**: linear, llama3 and YaRN (header keys, `config.json`, or a stored `rope_freqs.weight`) are
       divisors and a gain on the shared table (`nn::Rope`); checked against llama.cpp on
       DeepSeek-R1-0528-Qwen3-8B (YaRN) and EXAONE-Deep-7.8B (stored factors) at short prompts. Open:
