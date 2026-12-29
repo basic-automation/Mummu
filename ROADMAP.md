@@ -8955,7 +8955,8 @@
 - [x] **Requests that never get the recorded step.** Read from the code on 25 Dec 2026, not traced:
   requests with pictures, two or more chats at once, a request longer than the context, and a split
   model whose speed race has not finished. Models with a token table or index per layer needed
-  special handling. List what remains after #270 and record it or say why not. Done 29 Dec 2026:
+  special handling. List what remains after #270 and record it or say why not.
+- [x] **First prompts take a slower route until the server has been idle.** Noted 23 Dec 2026: long  special handling. List what remains after #270 and record it or say why not. Done 29 Dec 2026:
   audited each case against main and closed the one that was only plumbing. Pictures now record:
   only the prefill differs, so `capture::generate_placed` splices the image rows into the dynamic
   prefill (`CausalLm::forward_placed`), seeds the static state, and decodes plain tokens by
@@ -8973,10 +8974,18 @@
   the recorded-in-parts step where it applies. Test written, not run (no build/test during the
   buildout): a spliced picture prompt through the recorded driver decodes the same tokens as the
   ordinary multimodal path.
-- [ ] **First prompts take a slower route until the server has been idle.** Noted 23 Dec 2026: long
-  prompts stay on the slower route until 20 s of idle time have let the race run, and a fused
+- [ ] **First prompts take a slower route until the server has been idle.** Noted 23 Dec 2026: long  prompts stay on the slower route until 20 s of idle time have let the race run, and a fused
   attention kernel was used before its quality had been checked for that shape. Later merges (#204,
   #209, #246) changed both areas. Check on main whether either still happens and close or fix it.
+  Checked 29 Dec 2026: both still happened, bounded to first-ever shapes (picks persist per machine).
+  The fused kernel was the default before its race, and that race is a long one, so it also waited
+  for 20 s quiet; now the first call of a shape probes the fused kernel on sampled rows against the
+  exact f64 reference before serving it, and a wrong kernel falls back to the materialised path
+  until the race records its pick. The quiet-gated races (long launch races, kernel settings, prompt
+  piece size) no longer starve in a chat that never leaves 20 s idle: after waiting five minutes
+  they run in any gap where nobody wants the model, giving way between their pieces as before.
+  Weight retiming still waits for quiet. Unmeasured: the probe's first-prompt readback cost and
+  whether five minutes is the right age, both for release testing.
 - [ ] **A running team that loses a core.** 25 Dec 2026. Once a worker has claimed a piece nobody
   else can take it, so a team whose core is taken away waits at every kernel: a slow run on the
   Pixel 10a took about 330 ms a plain step against 65 ms, with about 592,000 forced context switches

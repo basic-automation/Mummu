@@ -1203,14 +1203,55 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
     })
 }
 
+/// Shapes whose fused kernel failed its first-use quality probe (below):
+/// the materialised path until the race records a pick of its own.
+fn fused_rejected() -> &'static std::sync::Mutex<std::collections::HashSet<Shape>> {
+    static REJECTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Shape>>> = std::sync::OnceLock::new();
+    REJECTED.get_or_init(Default::default)
+}
+
+/// Shapes already probed, so the probe runs once per shape per process.
+fn fused_probed() -> &'static std::sync::Mutex<std::collections::HashSet<Shape>> {
+    static PROBED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Shape>>> = std::sync::OnceLock::new();
+    PROBED.get_or_init(Default::default)
+}
+
+/// The probe's bar: the house absolute floor ([`as_exact`] against no
+/// rival). The race later applies its stricter relative bar; this only
+/// catches a kernel computing the wrong thing at a shape nobody has
+/// checked yet, before its answer is served.
+fn probe_ok(err: f64) -> bool {
+    as_exact(err, 0.0)
+}
+
 /// Does the fused kernel beat the materialised path at this shape? Raced
 /// once per machine and (device, head shape, power-of-two `t` and `kv`), best
 /// of three each. The fused kernel until then: it computes the same f32
 /// attention, and it is one kernel to compile where the other path is several
-/// matmuls to tune.
+/// matmuls to tune. Until the race has run, though, the first call of a
+/// shape probes the fused kernel's quality on sampled rows of one kv head
+/// against the exact f64 reference: a shape whose kernel computes wrongly
+/// is refused here rather than served until an idle race notices (the
+/// race still runs, and its relative bar decides the pick for good).
 fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
     let shape = path_shape("attention-path-v2", query, k_all, mask.is_some(), sight);
-    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, true, |c, t| {
+    if super::launch::known(&shape).is_none() && fused_probed().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(shape.clone()) {
+        let [_, nh, _, _] = query.dims();
+        let group = nh / k_all.dims()[1];
+        let call = Call { query: query.clone(), keys: k_all.clone(), values: v_all.clone(), mask: mask.cloned(), scale, sight };
+        let out = call.fused().cast(query.dtype());
+        // One kv head's group of query heads is enough to catch a wrong
+        // kernel, and bounds the readback on a long prompt.
+        let (q, k, v, o) = (query.clone().narrow(1, 0, group), k_all.clone().narrow(1, 0, 1), v_all.clone().narrow(1, 0, 1), out.narrow(1, 0, group));
+        let (err, _) = sampled_errors(&q, &k, &v, &o, &o, scale, sight);
+        if !probe_ok(err) {
+            if crate::auto::trace_on() {
+                eprintln!("auto: attention fused probe rejected at t~{} kv~{}: sampled rel err {err:.2e}", shape.dims[4], shape.dims[5]);
+            }
+            fused_rejected().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(shape.clone());
+        }
+    }
+    let wins = path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, true, |c, t| {
         // Quality first, judged against an exact (f64, host) reference on
         // sampled rows: the fused path races only if it is as good as or
         // better than the materialised path on those rows. (The materialised
@@ -1236,7 +1277,9 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
             );
         }
         Some(([u32::from(tf <= tm), 0, 0], tf.min(tm)))
-    })
+    });
+    // A recorded pick (the race's own quality bar) outranks the probe.
+    wins && (super::launch::known(&shape).is_some() || !fused_rejected().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&shape))
 }
 
 /// The host tiled kernel's view of this call ([`super::attn_host`]), when
@@ -1740,6 +1783,15 @@ mod tests {
     fn rounding_does_not_choose_a_path() {
         assert!(as_exact(1.96e-6, 9.06e-7) && as_exact(1.7e-5, 1.67e-5));
         assert!(!as_exact(5e-5, 1e-6) && !as_exact(f64::INFINITY, 1e-6) && !as_exact(f64::NAN, 0.0));
+    }
+
+    /// The first-use fused probe: f32 rounding passes, a kernel computing
+    /// the wrong thing (or nothing finite) does not, so it is never served
+    /// while its race waits for idle time.
+    #[test]
+    fn the_fused_probe_catches_a_wrong_kernel() {
+        assert!(probe_ok(0.0) && probe_ok(1e-6) && probe_ok(1e-5));
+        assert!(!probe_ok(5e-5) && !probe_ok(f64::INFINITY) && !probe_ok(f64::NAN));
     }
 
     /// Causality: changing a future token must not change an earlier output row.

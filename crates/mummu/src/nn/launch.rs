@@ -534,6 +534,13 @@ pub fn waiting() -> bool {
     !process().state().noted.is_empty()
 }
 
+/// A waiting shape's race cannot give way for seconds ([`Later::long`]), so
+/// [`settle`] runs it only when quiet.
+#[must_use]
+pub fn waiting_long() -> bool {
+    process().state().noted.iter().any(|n| n.later.long)
+}
+
 /// Drop the races that wait, with whatever they hold: their model is gone.
 /// The shapes are noted again when they are launched again.
 pub fn forget() {
