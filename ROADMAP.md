@@ -7574,7 +7574,15 @@
   for the "as floats" runs, and LFM2.5 350M as stored, one token at a time, was 0.124 off. Left: the
   test takes the limit from the first down matrix it finds, which is wrong for the planned files
   with a mix of types per layer; and at the time of the report the 4- and 5-bit files had been
-  checked only on the processor. Run it on every compact file before it is published.
+  checked only on the processor. Run it on every compact file before it is published. (2026-12-29:
+  the first-matrix leg is done — the limit is now every `down` matrix's measured limit weighted by
+  its share of the elements, shared expert included, so a uniform file keeps its old limit exactly
+  and a mixed one is held between its types; the old catch-all that gave every other type the 4-bit
+  limit now maps by number of bits, and a type coarser than 4 bits stops the run naming itself
+  until someone measures it. Two judgement calls to confirm at review: weighting by element share
+  rather than holding a mixed file to its coarsest layer's limit, and stopping on sub-4-bit types
+  rather than borrowing the 4-bit limit. Tests written, not run. Left open for the publishing runs
+  themselves, card included.)
 - [ ] **Converted 16-bit experts and experts without a gate still take an older, slower path on the
   card.** The two merged card launches per compact layer cover gated experts in block formats; f16
   and gateless ones have no norm and sum inside the launch. This concerns Whisper, MiniLM and any
