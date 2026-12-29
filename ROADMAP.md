@@ -9137,10 +9137,19 @@
   only: a speech tune made on a busy machine is used as saved. Weight placement and precision levels
   kept from a busy moment were also outside #218; #224 handles placement timings. Next step: let the
   voice join the same idle list.
-- [ ] **Every machine tunes Kokoro once more after an update.** When options change, the saved key
+- [x] **Every machine tunes Kokoro once more after an update.** When options change, the saved key
   changes (`knobs-v24` on main) and every model is tuned again; on a phone that is the long
   background tune, with safe defaults meanwhile. The first tune also covers all core limits Android
   may set since #250. Aim: retune only the settings whose behaviour changed, not the whole model.
+  *(2026-12-29: each saved pick now carries a stamp — the version of its knob's meaning
+  (`KNOB_VERSIONS` in `auto.rs`, bumped per knob) and how many settings it had — and only a knob
+  whose stamp no longer matches is raced again; the rest keep their picks, in a finished tune, a
+  stopped one, and the served graph's apply (exact until its race). `KNOBS_KEY` is bumped only when
+  the judging or the saved form changes for every knob at once. Tunes saved before stamps stand as
+  they are and are stamped as they stand, so this update itself retunes nothing. Not measured: one
+  changed knob's race on the phone. A knob whose offered count itself varies — `weights-precision`'s
+  modes that fit in memory — is raced alone whenever the count differs, since its indices may have
+  shifted.)*
 - [ ] **LFM2.5 and Gemma 3 4B re-tuned with the final rules.** #256 was only shown on a toy: the 4B
   was not tuned again after it. Its earlier run finished in 9.5 minutes (3 min 40 s for the
   settings), 1.06% behind llama.cpp plus or minus 1.07, writing 173 tok/s on the fast path against
