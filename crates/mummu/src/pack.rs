@@ -238,8 +238,9 @@ pub enum ImportAction {
     Vector,
     /// A squeezed depthwise conv kernel `[k, channels]` → `[channels, 1, k]`.
     Conv,
-    /// A fused expert bank `[experts, out, in]`: split into members, each
-    /// stored `[in, out]` as `Role::Expert`.
+    /// A fused expert bank `[experts, out, in]`, or experts end to end
+    /// (layout v3) in two dimensions: split into members at the header's
+    /// widths, each stored `[in, out]` as `Role::Expert`.
     ExpertBank { layer: usize, proj: String },
 }
 
@@ -577,36 +578,70 @@ fn materialize(
             items.push((info.name.clone(), Role::Conv, vec![ch, 1, k], values));
         }
         ImportAction::ExpertBank { layer, proj } => {
-            let &[e, out, inp] = dims_rev else {
-                return Err(format!(
-                    "'{}' expert bank must be 3-D, got {dims_rev:?}",
-                    info.name
-                ));
-            };
-            let stride = out * inp;
-            // Experts of different widths (`{arch}.expert_feed_forward_lengths`):
-            // a bank is padded to its widest expert with all-zero neurons; each
-            // member keeps only its own. The neurons are the bank's rows for
-            // gate and up (`[out = width, in]`) and its columns for down.
             let down = proj.contains("down");
-            for expert in 0..e {
-                let member = &values[expert * stride..(expert + 1) * stride];
-                let real = widths.map_or(if down { inp } else { out }, |w| w[expert]);
-                let (member, o, i): (Vec<f32>, usize, usize) = if down {
-                    (member.chunks_exact(inp).flat_map(|r| r[..real].iter().copied()).collect(), out, real)
-                } else {
-                    (member[..real * inp].to_vec(), real, inp)
-                };
+            // One expert's member as the loaders hold it: `[in, out]`.
+            let mut member = |expert: usize, rows: Vec<f32>, out: usize, inp: usize| {
                 items.push((
                     format!("{}/e{expert}", info.name),
-                    Role::Expert {
-                        layer,
-                        index: expert,
-                        proj: proj.clone(),
-                    },
-                    vec![i, o],
-                    transpose(&member, o, i),
+                    Role::Expert { layer, index: expert, proj: proj.clone() },
+                    vec![inp, out],
+                    transpose(&rows, out, inp),
                 ));
+            };
+            match dims_rev {
+                &[e, out, inp] => {
+                    let stride = out * inp;
+                    // Experts of different widths (`{arch}.expert_feed_forward_lengths`):
+                    // a bank is padded to its widest expert with all-zero neurons; each
+                    // member keeps only its own. The neurons are the bank's rows for
+                    // gate and up (`[out = width, in]`) and its columns for down.
+                    if let Some(w) = widths.filter(|w| w.len() != e) {
+                        return Err(format!("'{}' has {e} experts, the header says {} widths for blk.{layer}", info.name, w.len()));
+                    }
+                    for expert in 0..e {
+                        let rows = &values[expert * stride..(expert + 1) * stride];
+                        let real = widths.map_or(if down { inp } else { out }, |w| w[expert]);
+                        if real > if down { inp } else { out } {
+                            return Err(format!("'{}' expert {expert} is {real} wide, its bank holds {}", info.name, if down { inp } else { out }));
+                        }
+                        if down {
+                            member(expert, rows.chunks_exact(inp).flat_map(|r| r[..real].iter().copied()).collect(), out, real);
+                        } else {
+                            member(expert, rows[..real * inp].to_vec(), real, inp);
+                        }
+                    }
+                }
+                // Layout v3: the experts lie end to end at their true widths
+                // (`widths`), gate and up as rows of units, down as columns
+                // of units each rounded up to a block of its type. Cut at
+                // the widths, a member is the bank's member again.
+                &[a, b] => {
+                    let widths = widths.ok_or_else(|| format!("'{}' stores its experts end to end and the header does not say their widths", info.name))?;
+                    let units: usize = widths.iter().sum();
+                    if down {
+                        let block = usize::try_from(info.dtype.block_size()).map_err(|e| e.to_string())?.max(1);
+                        let cols: usize = widths.iter().map(|w| w.next_multiple_of(block)).sum();
+                        if b != cols {
+                            return Err(format!("'{}' has {b} columns, widths {widths:?} rounded to {block} make {cols}", info.name));
+                        }
+                        let mut at = 0;
+                        for (expert, &w) in widths.iter().enumerate() {
+                            let rows: Vec<f32> = values.chunks_exact(b).flat_map(|r| r[at..at + w].iter().copied()).collect();
+                            member(expert, rows, a, w);
+                            at += w.next_multiple_of(block);
+                        }
+                    } else {
+                        if a != units {
+                            return Err(format!("'{}' has {a} units, widths {widths:?} make {units}", info.name));
+                        }
+                        let mut at = 0;
+                        for (expert, &w) in widths.iter().enumerate() {
+                            member(expert, values[at * b..(at + w) * b].to_vec(), w, b);
+                            at += w;
+                        }
+                    }
+                }
+                _ => return Err(format!("'{}' expert bank must be 2-D end to end or 3-D, got {dims_rev:?}", info.name)),
             }
         }
     }
@@ -708,10 +743,16 @@ pub fn import_gguf(
 ) -> Result<Manifest, String> {
     let source = source_of(gguf_path);
     let f = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
-    // A pack stores an expert as tensors of its own at several levels; these
-    // are kept as the file has them and only run from it.
-    if let Some(t) = f.tensors.iter().find(|t| t.dims.len() == 2 && matches!(map(t), Some(ImportAction::ExpertBank { .. }))) {
-        return Err(format!("'{}' stores its experts end to end ('{}' is {:?}): that layout has no pack, run the GGUF itself", gguf_path.display(), t.name, t.dims));
+    // Experts end to end with a gate (layout v3) are cut at their widths
+    // into members of their own, as a bank is. Without a gate there is no
+    // member a pack can hold: those run from the file itself.
+    if let Some(t) = f.tensors.iter().find(|t| {
+        t.dims.len() == 2
+            && matches!(map(t), Some(ImportAction::ExpertBank { .. }))
+            && !t.name.contains("ffn_gate_exps")
+            && !f.tensors.iter().any(|g| g.name == t.name.replace("ffn_up_exps", "ffn_gate_exps").replace("ffn_down_exps", "ffn_gate_exps"))
+    }) {
+        return Err(format!("'{}' stores its experts end to end without a gate ('{}' is {:?}): that layout has no pack, run the GGUF itself", gguf_path.display(), t.name, t.dims));
     }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     copy_header(gguf_path, out_dir, f.data_offset)?;
@@ -750,7 +791,21 @@ pub fn import_gguf(
             .collect::<Result<Vec<usize>, String>>()?;
         let values = f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
         let widths = match &action {
-            ImportAction::ExpertBank { layer, .. } => ragged.as_ref().map(|w| &w[layer * dims_rev[0]..(layer + 1) * dims_rev[0]]),
+            // A bank says its experts; end to end, the header's count does.
+            ImportAction::ExpertBank { layer, .. } => match &ragged {
+                None => None,
+                Some(w) => {
+                    let experts = if dims_rev.len() == 3 {
+                        dims_rev[0]
+                    } else {
+                        f.get(&format!("{}.expert_count", f.architecture().unwrap_or("")))
+                            .and_then(crate::gguf::GgufValue::as_u64)
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| format!("'{}' stores its experts end to end and the header does not say how many", info.name))?
+                    };
+                    Some(w.get(layer * experts..(layer + 1) * experts).ok_or_else(|| format!("the header's {} expert widths hold none for blk.{layer}'s {experts} experts", w.len()))?)
+                }
+            },
             _ => None,
         };
         let items = materialize(info, action, &dims_rev, values, widths)?;
@@ -1979,6 +2034,35 @@ mod tests {
                 assert!(f32::from(qq.abs()) <= range_max);
             }
         }
+    }
+
+    /// Layout v3 cut at its widths: gate rows by expert, down columns by
+    /// expert with each expert's padding to a whole `Q8_0` block left out.
+    #[test]
+    fn experts_end_to_end_are_cut_at_their_widths() {
+        let info = |name: &str, dtype| GgufTensorInfo { name: name.into(), dims: vec![], dtype, offset: 0 };
+        let widths = [8usize, 40];
+        // Gate: 48 units of 4, a unit's row its index.
+        let gate: Vec<f32> = (0..48).flat_map(|u| [u as f32; 4]).collect();
+        let items = materialize(&info("blk.0.ffn_gate_exps.weight", crate::gguf::GgmlType::F32), ImportAction::ExpertBank { layer: 0, proj: "gate".into() }, &[48, 4], gate, Some(&widths)).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].2, [4, 8]);
+        assert_eq!(items[1].2, [4, 40]);
+        // Stored `[in, out]`: expert 1's first column is units 8..48.
+        assert_eq!(items[1].3[..40], (8..48).map(|u| u as f32).collect::<Vec<_>>()[..]);
+        // Down: 2 outputs, columns 8 rounded to 32 then 40 rounded to 64,
+        // a column's value its index; the padding columns are dropped.
+        let down: Vec<f32> = (0..2).flat_map(|_| (0..96).map(|c| c as f32)).collect();
+        let items = materialize(&info("blk.0.ffn_down_exps.weight", crate::gguf::GgmlType::Q80), ImportAction::ExpertBank { layer: 0, proj: "down".into() }, &[2, 96], down, Some(&widths)).unwrap();
+        assert_eq!(items[0].2, [8, 2]);
+        assert_eq!(items[1].2, [40, 2]);
+        // Stored `[in, out]`: a unit's two outputs side by side.
+        assert_eq!(items[0].3, (0..8).flat_map(|c| [c as f32; 2]).collect::<Vec<_>>());
+        assert_eq!(items[1].3, (32..72).flat_map(|c| [c as f32; 2]).collect::<Vec<_>>());
+        // No widths, or widths that do not make the tensor up: refused.
+        let gate: Vec<f32> = vec![0.0; 48 * 4];
+        assert!(materialize(&info("blk.0.ffn_gate_exps.weight", crate::gguf::GgmlType::F32), ImportAction::ExpertBank { layer: 0, proj: "gate".into() }, &[48, 4], gate.clone(), None).is_err());
+        assert!(materialize(&info("blk.0.ffn_gate_exps.weight", crate::gguf::GgmlType::F32), ImportAction::ExpertBank { layer: 0, proj: "gate".into() }, &[48, 4], gate, Some(&[8, 39])).is_err());
     }
 
     #[test]

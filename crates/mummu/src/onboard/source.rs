@@ -153,6 +153,16 @@ impl Sources {
         let level = self.level(e, rank).ok_or_else(|| format!("'{}' has no stored level", e.name))?;
         if D == 2 && !matches!(e.role, Role::Vector | Role::Conv) {
             let t = self.pack.tensor::<2>(e, level, device)?;
+            // A matrix asked for at another shape than it is stored: the
+            // always-on expert's down matrix holds whole blocks of units
+            // and only its first rows are its, and its gate and up are
+            // filled with columns of zeros up to those blocks. Nothing
+            // else is read so.
+            let t = match (e.shape.as_slice(), shape[0], shape[1]) {
+                (&[inp, out], rows, cols) if inp == rows && cols > out => Tensor::cat(vec![t.clone(), Tensor::<2>::zeros([inp, cols - out], device).cast(t.dtype())], 1),
+                (&[inp, out], rows, cols) if out == cols && rows < inp => t.narrow(0, 0, rows),
+                _ => t,
+            };
             return (Box::new(t) as Box<dyn Any>).downcast::<Tensor<D>>().map(|b| *b).map_err(|_| format!("'{}': not a matrix parameter", e.name));
         }
         let values = self.pack.read_f32(e)?;

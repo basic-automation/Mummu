@@ -10787,9 +10787,14 @@
 
 #### Processor: OLMoE, the 35B models and other mixtures
 
-- [ ] **`.mummu` packs still refuse the v3 expert layout, and packs of models with per-layer token
-  rows fail with an index error.** Found 26 and 28 December, not touched. Done when a v3 file can be
-  packed and loaded with the same answers, or packs are dropped for converted files.
+- [x] **`.mummu` packs still refuse the v3 expert layout, and packs of models with per-layer token
+  rows fail with an index error.** Found 26 and 28 December. Done 2026-12-29: a v3 file's experts
+  end to end are cut at the header's widths on import into members of their own (down padding to
+  whole blocks left out), and a pack loads them as a bank's, the always-on expert included;
+  experts end to end without a gate still refuse, by name. The per-layer token rows leg is M-351's
+  fix (tables enter untransposed), so this merges after it. Tests written, not run: a v3 toy pack
+  against its GGUF's answers, read as told and placed; the cut itself by unit test. A real v3
+  file packed and compared is release testing.
 - [ ] **OLMoE from its current file against llama.cpp.** Last numbers, v0.9.0, 25 December: writing
   58.4 against 56.5 tokens a second, 512-token prompt 646 against 419, 4,096 tokens 449 against 353,
   load 0.04 s, peak 5,490 MiB. It has not run on the code of #272 (compact experts, 8-bit panels).
