@@ -9375,11 +9375,16 @@
   sent home between two on the device is charged its crossings, and the plain knapsack over the
   same groups elsewhere, the free `shed` included. This tick is only true once that change is on
   main.
-- [ ] **Remember an amount of card memory that failed.** `onboard/place.rs` halves the extra room it
+- [x] **Remember an amount of card memory that failed.** `onboard/place.rs` halves the extra room it
   learned from running out after every 8 clean requests, even below an amount that is known to fail,
   so steady long prompts fail again for good every second step (proof: halving_forgets_the_need;
   still so on main). Fix: keep the last failed amount and go below it only after a much longer quiet
-  stretch.
+  stretch. Done 2026-12-29: `out_of_memory` persists the amount that failed as a floor
+  (`place-extra-floor-v1-…`, the same key M-317's reserve floor uses); the ordinary halving stops
+  there, and only 512 clean requests (64 ordinary stretches) let floor and extra fall by half
+  together, so a stale floor is eventually retried but a steady long prompt no longer rebuys the
+  failure every second step. A floor raised mid-session restarts the quiet count. Test written, not
+  run (no build/test during the buildout).
 - [ ] **Price split rows by measured points, not one line.** `Rates::fit` draws a line through three
   timed splits, which cannot show that past a balance point more experts on the card slow the row; a
   split is never priced below the whole row. Harmless on this card if crossings are dear (not

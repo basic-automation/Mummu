@@ -102,6 +102,13 @@ const SETTLED: Duration = Duration::from_secs(600);
 /// without a failure before the room one asked for is halved.
 const RECENT: usize = 8;
 
+/// Clean requests before the room a failure asked for may go below an amount
+/// that already failed once: sixty-four times the ordinary halving stretch,
+/// so a steady long prompt does not buy the same failure every second step,
+/// but a floor learned from a machine that has since changed is not kept
+/// for ever either.
+const QUIET: usize = RECENT * 64;
+
 /// How often [`retime`] looks whether the machine is quiet.
 const ASKED: Duration = Duration::from_secs(60);
 
@@ -170,11 +177,11 @@ pub struct State {
     wide: usize,
     /// Bytes the reserve fell short by, learned from running out.
     extra: u64,
-    /// The most `extra` ever was when running out happened anyway:
-    /// halving after clean requests never goes below it, or the same
-    /// failure is bought again at the same reserve.
+    /// The least `extra` may be halved to on the ordinary stretch: an amount
+    /// that already failed once ([`out_of_memory`]). Only [`QUIET`] clean
+    /// requests let it fall further.
     extra_floor: u64,
-    /// Requests since `extra` was last halved.
+    /// Requests since `extra` last fell.
     clean: usize,
     /// Contexts of the last requests.
     contexts: VecDeque<usize>,
@@ -1183,26 +1190,33 @@ fn extra_floor_key(id: &str, device: &Device) -> String {
     format!("place-extra-floor-v1-{id}-{}", side(device))
 }
 
-/// `extra` after `clean` requests without a failure: halved, but never
-/// below `floor`, the amount that already failed once; `None` where it
-/// would not move.
-fn halved_extra(extra: u64, floor: u64) -> Option<u64> {
-    let next = Some(extra / 2).filter(|e| *e >> 26 > 0).unwrap_or(0).max(floor.min(extra));
-    (next < extra).then_some(next)
+/// `extra` and its floor after `clean` requests without a failure, or `None`
+/// where nothing may move yet. Above the floor, halving stops at the floor;
+/// at the floor, only the much longer [`QUIET`] stretch lets both fall, by
+/// half, so the amount that failed is tried again only after the machine has
+/// been quiet for a long while — and a failure there raises the floor again.
+fn decayed_extra(extra: u64, floor: u64, clean: usize) -> Option<(u64, u64)> {
+    let halved = |e: u64| Some(e / 2).filter(|e| *e >> 26 > 0).unwrap_or(0);
+    if extra > floor {
+        return (clean >= RECENT).then(|| (halved(extra).max(floor.min(extra)), floor)).filter(|(next, _)| *next < extra);
+    }
+    (clean >= QUIET && floor > 0).then(|| { let next = halved(floor); (extra.min(next), next) })
 }
 
 /// The accelerator ran out of memory with the weights `id` on it: the
 /// reserve was too small for what was asked. The next load keeps twice as
 /// much more free, on this machine, whatever process loads it; as long as
 /// nothing fails, that is halved every few requests, but never below an
-/// amount that already failed (#235 and #239 freed room after a failure;
-/// neither kept the halving from buying the same failure again).
+/// amount that already failed until a much longer quiet stretch has passed
+/// ([`QUIET`]; #235 and #239 freed room after a failure, neither kept
+/// the halving from buying the same failure again).
 pub fn out_of_memory(id: &str, device: &Device) {
     let (key, total) = (extra_key(id, device), card().map_or(0, |c| c.0));
     let before = read::<u64>(&key).unwrap_or(0);
     let after = more_extra(before, total);
     write(&key, &after);
-    // `before` is an amount that failed: halving may not return below it.
+    // `before` is an amount that failed: the ordinary halving may not return
+    // below it, however many clean requests pass.
     let floor = read::<u64>(&extra_floor_key(id, device)).unwrap_or(0).max(before);
     write(&extra_floor_key(id, device), &floor);
     eprintln!("[mummu] placement: out of device memory: {} MiB more stay free from the next load on (before: {})", after >> 20, before >> 20);
@@ -1502,8 +1516,10 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         ctx: IDLE_CTX,
         piece: widest,
         wide: widest,
-        extra: read(&extra_key(id, device)).unwrap_or(0),
         extra_floor: read(&extra_floor_key(id, device)).unwrap_or(0),
+        // An amount that failed is kept even where the halving of an older
+        // build had already gone below it.
+        extra: read(&extra_key(id, device)).unwrap_or(0).max(read(&extra_floor_key(id, device)).unwrap_or(0)),
         clean: 0,
         contexts: VecDeque::new(),
         slow: [1.0; 2],
@@ -2418,12 +2434,19 @@ pub fn due(g: &mut Graph) -> bool {
         }
         fold(pool.as_deref(), st);
         if st.clean >= RECENT && st.extra > 0 {
-            st.clean = 0;
-            // A failure this session may have raised the floor since load.
-            st.extra_floor = st.extra_floor.max(read(&extra_floor_key(&st.id, &st.device)).unwrap_or(0));
-            if let Some(next) = halved_extra(st.extra, st.extra_floor) {
-                st.extra = next;
+            // A failure this session may have raised the floor since load;
+            // the quiet stretch starts again from there.
+            let floor = st.extra_floor.max(read(&extra_floor_key(&st.id, &st.device)).unwrap_or(0));
+            if floor > st.extra_floor {
+                st.clean = 0;
+            }
+            st.extra_floor = floor;
+            // Not resetting `clean` where nothing may move yet is what lets
+            // it reach the longer stretch that may go below the floor.
+            if let Some((extra, floor)) = decayed_extra(st.extra, st.extra_floor, st.clean) {
+                (st.extra, st.extra_floor, st.clean) = (extra, floor, 0);
                 write(&extra_key(&st.id, &st.device), &st.extra);
+                write(&extra_floor_key(&st.id, &st.device), &st.extra_floor);
             }
         }
         fit_piece(g, st, false);
@@ -3227,16 +3250,20 @@ mod tests {
         assert!(read::<u64>(&extra_key(&id, &device)).is_some(), "the next process knows it too");
     }
 
-    /// Halving after clean requests stops at an amount that already
-    /// failed, and above it still halves.
+    /// The halving stops at an amount that already failed, however many
+    /// ordinary stretches pass; only the much longer quiet stretch lets it
+    /// fall below, and then by half at a time.
     #[test]
-    fn the_extra_reserve_is_never_halved_below_a_failed_amount() {
+    fn halving_waits_at_the_failed_amount_for_a_long_quiet() {
         let gib = 1u64 << 30;
-        assert_eq!(halved_extra(gib, 0), Some(gib / 2));
-        assert_eq!(halved_extra(gib, gib / 4), Some(gib / 2));
-        assert_eq!(halved_extra(gib / 2, gib / 2), None, "at the failed amount it stays");
-        assert_eq!(halved_extra(gib, gib * 3 / 4), Some(gib * 3 / 4), "clamped at the floor");
-        assert_eq!(halved_extra(1 << 20, 0), Some(0), "small enough to forget");
+        assert_eq!(decayed_extra(gib, 0, RECENT), Some((gib / 2, 0)));
+        assert_eq!(decayed_extra(gib, gib / 4, RECENT), Some((gib / 2, gib / 4)));
+        assert_eq!(decayed_extra(gib, gib * 3 / 4, RECENT), Some((gib * 3 / 4, gib * 3 / 4)), "clamped at the floor");
+        assert_eq!(decayed_extra(gib / 2, gib / 2, RECENT), None, "at the failed amount it stays");
+        assert_eq!(decayed_extra(gib / 2, gib / 2, QUIET - 1), None, "an ordinary stretch is not enough");
+        assert_eq!(decayed_extra(gib / 2, gib / 2, QUIET), Some((gib / 4, gib / 4)), "a long quiet tries half of it");
+        assert_eq!(decayed_extra(1 << 26, 1 << 26, QUIET), Some((0, 0)), "small enough to forget");
+        assert_eq!(decayed_extra(gib, 0, RECENT - 1), None);
     }
 
     /// A state over fake costs: four parts of 1 GiB, a card that runs them
