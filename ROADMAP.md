@@ -7036,11 +7036,92 @@
 
 #### Reviews
 
-- [ ] **Restart the nightly review of main.** Since 23 December one review a night reads everything
+- [x] **Restart the nightly review of main.** Since 23 December one review a night reads everything
   merged since the last one: five readers, and a second one that tries to disprove every finding.
   The last recorded one covered 08bd196 to 0eab5c8 (24 to 25 December: 13 findings, all 13 held).
   Not reviewed that way since: v0.9.0, #237 to #267, and #270 and #272 as a whole. Done means a
-  review of 0eab5c8 to current main with its findings on the follow-up list.
+  review of 0eab5c8 to current main with its findings on the follow-up list. *(2026-12-29, done:
+  reviewed 0eab5c8 to ac598bdb — 523 commits, 415 files, v0.9.0, #237 to #267, #270 and #272 and
+  the buildout merges to the pinned head. Five readers, then a disprover: 40 findings, none
+  refuted, 10 downgraded (8 high, 12 medium, 20 low). Record in `docs/reviews/2026-12-29.md`;
+  the standing shape is `docs/nightly-review.md`, the range sizer `tools/nightly-review.sh`, and
+  the last-reviewed marker `docs/reviews/last-reviewed`, so the next night starts where this one
+  stopped. Commits after ac598bdb are the next review's range. Inspection only — nothing built
+  or run; the two compile breaks below are source mismatches for the build before release to
+  confirm. The held findings follow, grouped; each says how to settle it.)*
+- [ ] **Main does not compile at ac598bdb (nightly review 2026-12-29, high).** Two sites:
+  `Positions::get` returns a 3-tuple destructured as 2 and `PositionTables` literals miss
+  `qcos`/`qsin` (`onboard/run.rs:1384-1397`, `onboard/reference.rs:166`); the shed chain builds
+  `ChainItem` without `switch_ms` and calls `place_chain` with 4 arguments against 3
+  (`nn/placement.rs:666-673`), with a latent no-zero-byte-fallback panic behind it for parts
+  held on another device. Settle: `cargo check -p mummu` and `--tests`; fix both sites, then
+  the shed fallback.
+- [ ] **Wrong answers found by the nightly review (2026-12-29).** `cut_native` mispairs neurons
+  when the kept prefix is a permuted whole block (gate/up layout order, down original order;
+  `onboard/skip_cut.rs:301-302` — high, no production caller yet); packed K-block GPU batch
+  writes at the wrong stride when grid > 1 and the timing-only race can persist the broken
+  configuration (`nn/packed_gemv.rs:522` — high); `Switching::snapshot` caches one level's
+  weights under another's bits (`onboard/skip_switch.rs:161-169`); schema `enum`/`const` drop
+  sibling keywords and duplicate keys pass `const` (`constrain/schema.rs:294-303`); the e4m3
+  KV scale fold tiles instead of interleaving for GQA (dormant until e4m3 is enabled;
+  `nn/attention.rs:534-544`); the bounded head's "exact" bound has no upward-rounding margin
+  (`flex/head.rs:370-382`). Settle each with the test named in `docs/reviews/2026-12-29.md`'s
+  partition reports: permuted-prefix cut, forced grid-split K-block batch against a reference,
+  level-flip stress, `admits_all` on the two schemas, `attend_all` with distinct per-head
+  scales, adversarial bounded-vs-dense top-k.
+- [ ] **Crashes, deadlocks and panics found by the nightly review (2026-12-29).** JSON Schema
+  `$ref` cycles stack-overflow the server from an unauthenticated request and shared `$defs`
+  make feasibility exponential (`constrain/schema.rs:756-759` — high); the decode thread can
+  deadlock itself at session end when a drained Join's admission fails
+  (`mummu-serve/src/decoder.rs:598-601,639` — high, pre-existing); `Droppable::restore`
+  concurrent snapshots panic (`onboard/skip_drop.rs:253-300`); `Switching` accepts a quantized
+  expert at level 0 and panics on the first switch (`skip_switch.rs:128-140`); convert split
+  arithmetic panics or hangs on narrow widths and `balanced`'s sentinel collides with `ALWAYS`
+  (`convert/mod.rs:63-68`, `convert/group.rs:16-29`); the judge panics past 5 choices
+  (`convert/judge.rs:35-42`). Settle: cyclic-schema compile/admit test, fault-injection join at
+  session end, barrier-blocked restore from two threads, k-quant `Switching` at level 0,
+  `for_width` property test, 6-choice question.
+- [ ] **Serving and identity faults found by the nightly review (2026-12-29).** The retrieval
+  background tune flips the resident model's precision while it serves "exact" (one knob group
+  for both copies — high); placement persistence is keyed `"float"` for every float-expert
+  model (`onboard/place.rs:1632-1636`); `Card::release` drops the away handle and reports
+  success when the MTP graph is shared, so `held_bytes` undercounts (`place.rs:620-624`);
+  retrieval `weights_id` is first-shard only and `file_id` hashes head/tail MiB, so different
+  weights share picks, verdicts and persisted KV; `SourceId` samples ~0.05% of a large file's
+  tail, so a same-size patch keeps the resident model; persisted KV stores plaintext prompt
+  token ids by default with default-umask permissions and a pid-only temp name that races
+  (`reuse.rs:550-763`); ollama `repeat_last_n: 0` (disable) maps to whole-history penalty.
+  Settle: two-copies-one-id knob test, two float models' persisted keys, shared-MTP settle
+  test, second-shard and window-gap identity tests, stat-mode and concurrent-write tests,
+  sampler-options test.
+- [ ] **Convert and eval faults found by the nightly review (2026-12-29).** `asr_bytes`
+  reserves 0 for a converted GGUF Whisper (`eval.rs:66-99`); convert writers silently drop
+  neurons on a mismatched grouping and `k=0`/`block=0` give inf/panic
+  (`convert/whisper.rs:564-593`, `convert/write.rs:412-466`); `emit` truncates and renames over
+  its output, only the text writer checks existence and racily; duplicate GGUF metadata keys
+  keep stale values in the encoder/Whisper writers; the Whisper dense-refusal test is broken
+  where a converted checkpoint is installed and vacuous elsewhere. Settle: temp-dir writer
+  tests expecting `Err` and no output, concurrent `emit`, reopen-and-assert metadata, separate
+  dense/converted temp dirs.
+- [ ] **Claims ahead of code, found by the nightly review (2026-12-29).** `env_policy` is red
+  on arrival — `MUMMU_NO_PREFETCH` and `MUMMU_KV_PERSIST` are behaviour-choosing variables
+  neither removed nor allowlisted, so the env-removal tick is false (high); M-670 claims a
+  first-call fused-kernel probe that does not exist, and with `race_later` the fused kernel
+  serves unchecked (medium); `tools/gates.sh`'s skip regex misses `leg skipped for …` lines, so
+  `--require-fixtures` can pass unrun gates (medium); docs still document removed env vars and
+  deleted criterion benches, `gpu_has_room_for` is callerless; `paired-tps` silently measures
+  CPU under a CUDA header; joint-solver tenant weights are not scale-invariant as documented
+  (no production caller yet); `real_keep_all_gate` silently skips bit-identity;
+  `compete.sh` trailing slash drops the ranking row and a failed rank leaves a stale row;
+  `tools/kokoro-g2p` has an absolute path dependency and is unlabelled. Settle: run
+  `env_policy`, implement or un-tick the probe, feed both skip-line shapes to the grep, sweep
+  the docs, explicit device arm in `paired-tps`, weights-×100 solver test.
+- [ ] **Memory and race leftovers found by the nightly review (2026-12-29, low).** `Droppable`
+  re-copies its kept prefix every run, uncounted in `resident_bytes`; Winograd matrices are
+  materialised for every dense k=3 conv (~+133% tap bytes) though the switch defaults off;
+  launch `pick` is not single-flight and the host kquant race key omits thread count and dtype
+  (both perf-only). Settle: snapshot param-id identity across runs, resident-bytes measurement
+  with the switch off, barrier-synchronised `pick` test, thread count in `host_route_shape`.
 - [x] **Two older doubts from reviews.** `styled.rs:287` may panic if 8-bit is dropped for a later
   stack but kept for the first one (not confirmed). Look also for other locks that are held across
   the thread pool, the cause of two freezes. *(2026-12-29, done: the panic was real inside one
