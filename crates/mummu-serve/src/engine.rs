@@ -1465,6 +1465,12 @@ pub fn spawn_placement_watch() {
     placement::spawn_watch();
 }
 
+/// The retained placement view for the status object (`placement::VIEW`):
+/// taken where the model is held, so the poll never waits on the slot.
+pub fn placement_json() -> serde_json::Value {
+    placement::view_json()
+}
+
 /// Watch host memory continuously and give the slot back before the machine
 /// runs out.
 ///
