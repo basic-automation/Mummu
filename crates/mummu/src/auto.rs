@@ -2217,6 +2217,7 @@ struct Before {
     team: bool,
     draft_team: bool,
     kv_half_from: usize,
+    kv_e4m3_from: usize,
     /// What that cache loses, in the ledger it is entered in.
     kv_loss: (Ledger, f64),
     ways: Option<Arc<crate::flex::ways::Ways>>,
@@ -2233,6 +2234,7 @@ impl Before {
             team: graph.host.team(),
             draft_team: graph.host.draft_team(),
             kv_half_from: graph.host.kv_half_from(),
+            kv_e4m3_from: graph.host.kv_e4m3_from(),
             kv_loss: { let loss = ledger.entry(ledger::KV_CACHE); (ledger, loss) },
             ways: graph.host.ways(),
             draft_ways: graph.host.draft_ways(),
@@ -2246,6 +2248,7 @@ impl Before {
         graph.host.set_team(self.team);
         graph.host.set_draft_team(self.draft_team);
         graph.host.set_kv_half_from(self.kv_half_from);
+        graph.host.set_kv_e4m3_from(self.kv_e4m3_from);
         self.kv_loss.0.debit(ledger::KV_CACHE, self.kv_loss.1);
         graph.host.set_ways(self.ways);
         graph.host.set_draft_ways(self.draft_ways);

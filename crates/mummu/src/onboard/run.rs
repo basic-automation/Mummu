@@ -64,12 +64,12 @@ impl GraphCache {
         let mut to = self.snapshot();
         for s in &mut to.states {
             match s {
-                NodeState::Kv(Some((k, v))) => {
+                NodeState::Kv(Some(entry)) => {
                     let grow = |x: &Tensor<4>| {
                         let have = x.dims()[2];
                         Tensor::cat(vec![x.clone(); rows.div_ceil(have)], 2).narrow(2, 0, rows)
                     };
-                    (*k, *v) = (grow(k), grow(v));
+                    (entry.k, entry.v) = (grow(&entry.k), grow(&entry.v));
                 }
                 NodeState::Kv(None) | NodeState::Index(_) => return None,
                 _ => {}
@@ -88,9 +88,12 @@ impl SpecCache for GraphCache {
         for s in &mut self.states {
             match s {
                 NodeState::Kv(kv) => {
-                    if let Some((k, v)) = kv.take() {
-                        let have = k.dims()[2];
-                        *kv = Some(if have > len { (k.narrow(2, 0, len), v.narrow(2, 0, len)) } else { (k, v) });
+                    if let Some(mut entry) = kv.take() {
+                        let have = entry.k.dims()[2];
+                        if have > len {
+                            (entry.k, entry.v) = (entry.k.narrow(2, 0, len), entry.v.narrow(2, 0, len));
+                        }
+                        *kv = Some(entry);
                     }
                 }
                 NodeState::Index(ix) => ix.truncate_tokens(len),
@@ -102,16 +105,21 @@ impl SpecCache for GraphCache {
     fn reserve(&mut self, rows: usize) {
         for s in &mut self.states {
             if let NodeState::Kv(kv) = s
-                && let Some((k, v)) = kv.take()
+                && let Some(mut entry) = kv.take()
             {
-                let host = |x: &Tensor<4>| crate::backend::is_flex(&x.device()) && matches!(x.dtype(), burn::tensor::DType::F32 | burn::tensor::DType::F16);
-                let half = rows >= self.host.kv_half_from();
+                let host = |x: &Tensor<4>| {
+                    crate::backend::is_flex(&x.device()) && matches!(x.dtype(), burn::tensor::DType::F32 | burn::tensor::DType::F16 | burn::tensor::DType::U8)
+                };
+                // e4m3 past its length wins over f16, in one rounding at
+                // the append that crosses it; room alone is reserved here.
+                let half = rows >= self.host.kv_half_from() && rows < self.host.kv_e4m3_from();
                 let room = |x: Tensor<4>| match x.dtype() {
                     _ if !host(&x) => x,
                     burn::tensor::DType::F32 if half => crate::nn::attn_host::halved(x, rows),
                     _ => crate::nn::attn_host::reserve(x, rows),
                 };
-                *kv = Some((room(k), room(v)));
+                (entry.k, entry.v) = (room(entry.k), room(entry.v));
+                *kv = Some(entry);
             }
         }
     }
@@ -121,7 +129,8 @@ impl SpecCache for GraphCache {
         self.states
             .iter()
             .map(|s| match s {
-                NodeState::Kv(kv) | NodeState::Memory(kv) => kv_bytes(kv),
+                NodeState::Kv(kv) => kv_bytes(kv),
+                NodeState::Memory(m) => m.as_ref().map_or(0, |(k, v)| tensor_bytes(k) + tensor_bytes(v)),
                 NodeState::Conv(c) => c.as_ref().map_or(0, |t| tensor_bytes(t)),
                 NodeState::Delta(d) => {
                     d.conv.as_ref().map_or(0, |t| tensor_bytes(t))
@@ -994,7 +1003,7 @@ impl Graph {
                         let pos = host_ints(*positions);
                         per_slot(arg(0), |s, xs| {
                             let NodeState::Kv(kv) = st.slot_state(*state, s) else { unreachable!("per-slot KV") };
-                            debug_assert_eq!(kv.as_ref().map_or(0, |(k, _)| k.dims()[2]), pos[s]);
+                            debug_assert_eq!(kv.as_ref().map_or(0, |e| e.k.dims()[2]), pos[s]);
                             attn.forward_unrotated(xs, *shape, None, kv, None)
                         })
                     }

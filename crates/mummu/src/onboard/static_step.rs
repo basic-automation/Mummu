@@ -485,8 +485,9 @@ impl Graph {
         for (i, s) in states.iter().enumerate() {
             match (st.index[i], s) {
                 (Idx::Kv { store, at }, NodeState::Kv(kv)) => {
-                    let (k, v) = kv.as_ref().expect("seed_static: a prefilled cache");
-                    st.kv[store].1.seed(at, slot, k.clone(), v.clone());
+                    let entry = kv.as_ref().expect("seed_static: a prefilled cache");
+                    let (k, v) = entry.dequantized();
+                    st.kv[store].1.seed(at, slot, k, v);
                 }
                 (Idx::Host(h), NodeState::Delta(ds)) => {
                     let conv = ds.host_conv.clone().or_else(|| ds.conv.as_ref().map(host_vec));

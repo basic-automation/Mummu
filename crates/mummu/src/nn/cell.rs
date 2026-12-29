@@ -1,10 +1,12 @@
-//! What a cache on the host holds its values in, f32 or f16, and reading
-//! either as f32.
+//! What a cache on the host holds its values in — f32, f16, or an e4m3
+//! code in a byte — and reading any of them as f32.
 //!
 //! An f16 cache is half the bytes to keep and, once it no longer fits the
 //! processor's caches, half the bytes to stream on every decode step
-//! ([`super::attn_host`]). The kernels compute in f32: they widen a row at a
-//! time into a buffer the size of a few registers' worth of cache lines.
+//! ([`super::attn_host`]). An e4m3 cache is half of that again, with a
+//! scale a head beside it ([`super::attention::KvEntry`]). The kernels
+//! compute in f32: they widen a row at a time into a buffer the size of a
+//! few registers' worth of cache lines.
 
 use burn::tensor::f16;
 
@@ -136,6 +138,88 @@ pub(super) unsafe fn mul_add<const ISA: u8>(a: &[f32; LANES], b: &[f32; LANES], 
         let mut y = *c;
         for i in 0..LANES {
             y[i] = a[i].mul_add(b[i], y[i]);
+        }
+        y
+    }
+}
+
+/// An e4m3 code (OCP FP8: sign, 4 exponent bits biased by 7, 3 mantissa
+/// bits; the only NaN is `S.1111.111`, so the largest finite is 448) read
+/// as f32. The cache's per-head scale is the caller's to fold in.
+#[inline(always)]
+pub(super) fn e4m3_decode(code: u8) -> f32 {
+    let (exp, mant) = ((code >> 3) & 0xf, code & 7);
+    let mag = if exp == 0 {
+        f32::from(mant) * (1.0 / 512.0)
+    } else if exp == 15 && mant == 7 {
+        f32::NAN
+    } else {
+        f32::from_bits((u32::from(exp) + 120) << 23 | u32::from(mant) << 20)
+    };
+    if code & 0x80 == 0 { mag } else { -mag }
+}
+
+/// Every e4m3 code's value, for the widening lanes.
+const E4M3: [f32; 256] = {
+    let mut table = [0f32; 256];
+    let mut code = 0;
+    while code < 256 {
+        table[code] = e4m3_decode(code as u8);
+        code += 1;
+    }
+    table
+};
+
+/// `x` as the nearest e4m3 code (ties to even), saturating at ±448: a
+/// cache value past the range is an outlier to clamp, not an infinity to
+/// propagate. NaN keeps its sign in the one NaN code.
+#[inline]
+pub(super) fn e4m3_encode(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    if x.is_nan() {
+        return sign | 0x7f;
+    }
+    let mag = f32::from_bits(bits & 0x7fff_ffff);
+    if mag >= 448.0 {
+        return sign | 0x7e;
+    }
+    let field = (bits >> 23) & 0xff;
+    if field == 0 {
+        return sign;
+    }
+    // The value is `m · 2^(e-23)` with `m` 24 bits; round it to the
+    // e4m3 quantum at its size (a normal's own, else the subnormals').
+    let (m, e) = ((bits & 0x7f_ffff) | 0x80_0000, field as i32 - 127);
+    let round = |shift: u32| -> u32 {
+        if shift >= 25 {
+            return 0;
+        }
+        let (q, rem, half) = (m >> shift, m & ((1 << shift) - 1), 1 << (shift - 1));
+        q + u32::from(rem > half || rem == half && q % 2 == 1)
+    };
+    if e < -6 {
+        // Subnormal quantum 2^-9; 8 of them is the smallest normal.
+        return sign | round((14 - e) as u32) as u8;
+    }
+    let (mut q, mut e) = (round(20), e);
+    if q == 16 {
+        (q, e) = (8, e + 1);
+    }
+    sign | (((e + 7) as u8) << 3) | (q - 8) as u8
+}
+
+impl Cell for u8 {
+    const PLAIN: bool = false;
+    #[inline(always)]
+    fn one(self) -> f32 {
+        E4M3[usize::from(self)]
+    }
+    #[inline(always)]
+    unsafe fn lanes<const ISA: u8>(x: &[Self; LANES]) -> [f32; LANES] {
+        let mut y = [0f32; LANES];
+        for i in 0..LANES {
+            y[i] = E4M3[usize::from(x[i])];
         }
         y
     }
@@ -283,5 +367,39 @@ mod tests {
             let want = f16::from_f32(*x);
             assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "{x:e}: {g:?}, not {want:?}");
         }
+    }
+
+    /// Every e4m3 code decodes to the value its fields name and encodes
+    /// back to itself; between two codes the nearest is taken, ties to
+    /// even, and past 448 the code saturates instead of going infinite.
+    #[test]
+    fn every_e4m3_there_and_back() {
+        assert_eq!(e4m3_decode(0x00), 0.0);
+        assert_eq!(e4m3_decode(0x01), 1.0 / 512.0);
+        assert_eq!(e4m3_decode(0x08), 1.0 / 64.0);
+        assert_eq!(e4m3_decode(0x38), 1.0);
+        assert_eq!(e4m3_decode(0x7e), 448.0);
+        assert_eq!(e4m3_decode(0xfe), -448.0);
+        assert!(e4m3_decode(0x7f).is_nan() && e4m3_decode(0xff).is_nan());
+        for code in 0..=u8::MAX {
+            assert_eq!(e4m3_encode(e4m3_decode(code)), code, "code {code:#04x}");
+            assert_eq!(code.one(), e4m3_decode(code));
+        }
+        // Nearest, ties to even: 1.0625 is between 1.0 and 1.125.
+        assert_eq!(e4m3_encode(1.0625), 0x38);
+        assert_eq!(e4m3_encode(1.1875), 0x3a);
+        assert_eq!(e4m3_encode(1.07), 0x39);
+        assert_eq!(e4m3_encode(-1.07), 0xb9);
+        // Subnormals: half the smallest ties to zero, above it rounds up.
+        assert_eq!(e4m3_encode(1.0 / 1024.0), 0x00);
+        assert_eq!(e4m3_encode(1.5 / 1024.0), 0x01);
+        assert_eq!(e4m3_encode(15.0 / 1024.0), 0x08);
+        // Saturation, infinities included; NaN keeps its sign.
+        assert_eq!(e4m3_encode(464.0), 0x7e);
+        assert_eq!(e4m3_encode(1e30), 0x7e);
+        assert_eq!(e4m3_encode(f32::INFINITY), 0x7e);
+        assert_eq!(e4m3_encode(f32::NEG_INFINITY), 0xfe);
+        assert_eq!(e4m3_encode(f32::NAN), 0x7f);
+        assert_eq!(e4m3_encode(-0.0), 0x80);
     }
 }

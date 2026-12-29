@@ -107,8 +107,9 @@ pub struct StepInputs {
 /// The preallocated cache and constants of a static decode.
 pub struct StaticKv {
     cfg: StaticKvConfig,
-    /// Per layer, `Some((k, v))` at `[slots, kv_heads, max_ctx, head_dim]`.
-    /// An `Option` so a step can move the pair out, write it in place (a
+    /// Per layer, an entry at `[slots, kv_heads, max_ctx, head_dim]`
+    /// (never e4m3: the static cache is the accelerator's shape). An
+    /// `Option` so a step can move it out, write it in place (a
     /// uniquely-held buffer), and put it back.
     layers: Vec<super::LayerKv>,
     /// Full `RoPE` tables, `[max_ctx, rope_dim]`.
@@ -151,7 +152,7 @@ impl StaticKv {
         let shape = [cfg.slots, cfg.kv_heads, cfg.max_ctx, cfg.head_dim];
         let layers = (0..cfg.layers)
             .map(|_| {
-                Some((
+                Some(super::KvEntry::plain(
                     Tensor::<4>::zeros(shape, (device, dtype)),
                     Tensor::<4>::zeros(shape, (device, dtype)),
                 ))
@@ -328,15 +329,16 @@ impl StaticKv {
         );
         let kept = slots.min(old.slots);
         for (pair, room) in self.layers.iter_mut().zip(&mut bigger.layers) {
-            let (k, v) = pair.take().expect("resize: layer checked out");
-            let (kb, vb) = room.take().expect("a fresh cache");
+            let (k, v) = pair.take().expect("resize: layer checked out").dequantized();
+            let room = room.take().expect("a fresh cache");
+            let (kb, vb) = (room.k, room.v);
             let at = [0..kept, 0..old.kv_heads, 0..old.max_ctx, 0..old.head_dim];
             let (k, v) = if kept < old.slots {
                 (k.narrow(0, 0, kept), v.narrow(0, 0, kept))
             } else {
                 (k, v)
             };
-            *room = Some((kb.slice_assign(at.clone(), k), vb.slice_assign(at, v)));
+            *room = Some(super::KvEntry::plain(kb.slice_assign(at.clone(), k), vb.slice_assign(at, v)));
         }
         *self = bigger;
     }
@@ -366,9 +368,9 @@ impl StaticKv {
             return;
         }
         for pair in &mut self.layers {
-            let (k, v) = pair.as_mut().expect("move_slot: layer checked out");
-            move_row(k, from, to);
-            move_row(v, from, to);
+            let entry = pair.as_mut().expect("move_slot: layer checked out");
+            move_row(&mut entry.k, from, to);
+            move_row(&mut entry.v, from, to);
         }
     }
 
@@ -404,9 +406,9 @@ impl StaticKv {
             self.cfg
         );
         assert_eq!(keys.dims(), values.dims(), "seed: k/v shapes differ");
-        let (kc, vc) = self.layers[layer].as_mut().expect("seed: layer checked out");
-        overwrite_slot(kc, slot, keys);
-        overwrite_slot(vc, slot, values);
+        let entry = self.layers[layer].as_mut().expect("seed: layer checked out");
+        overwrite_slot(&mut entry.k, slot, keys);
+        overwrite_slot(&mut entry.v, slot, values);
     }
 }
 
@@ -560,7 +562,9 @@ pub fn write_and_view(
     rows: &Tensor<1, Int>,
     len: usize,
 ) -> (Tensor<4>, Tensor<4>) {
-    let (kc, vc) = kv.take().expect("static cache layer checked out twice");
+    let entry = kv.take().expect("static cache layer checked out twice");
+    assert!(entry.scales.is_none(), "the static cache is never e4m3");
+    let (kc, vc) = (entry.k, entry.v);
     let [slots, kv_heads, cap, head_dim] = kc.dims();
     // The step's slots: the cache's first `k`.
     let [k, ..] = k_new.dims();
@@ -586,7 +590,7 @@ pub fn write_and_view(
     let vc = put(vc, v_new);
     let keys = kc.clone().narrow(0, 0, k).narrow(2, 0, len);
     let values = vc.clone().narrow(0, 0, k).narrow(2, 0, len);
-    *kv = Some((kc, vc));
+    *kv = Some(super::KvEntry::plain(kc, vc));
     (keys, values)
 }
 

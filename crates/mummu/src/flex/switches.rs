@@ -69,6 +69,7 @@ pub struct Profile {
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
+    kv_e4m3_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
     draft_ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
@@ -87,6 +88,7 @@ impl Default for Profile {
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
+            kv_e4m3_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
             draft_ways: std::sync::Mutex::new(None),
         }
@@ -166,6 +168,20 @@ impl Profile {
     /// Set [`Self::kv_half_from`] (auto's pick).
     pub fn set_kv_half_from(&self, rows: usize) {
         self.kv_half_from.store(rows, Ordering::Relaxed);
+    }
+    /// Rows from which the host's key/value cache is kept as e4m3 codes
+    /// with a scale a head (`usize::MAX`: never, 0: always). Past
+    /// [`Self::kv_half_from`] it wins: a quarter of the f32 bytes, half
+    /// the f16 ones. Nothing sets it yet — auto has not judged e4m3
+    /// against the quality budget the way it judges f16, so the default
+    /// never takes it.
+    #[must_use]
+    pub fn kv_e4m3_from(&self) -> usize {
+        self.kv_e4m3_from.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::kv_e4m3_from`].
+    pub fn set_kv_e4m3_from(&self, rows: usize) {
+        self.kv_e4m3_from.store(rows, Ordering::Relaxed);
     }}
 
 thread_local! {
@@ -208,6 +224,13 @@ fn read<R>(f: impl FnOnce(&Profile) -> R, d: R) -> R {
 #[must_use]
 pub fn kv_half_from() -> usize {
     read(Profile::kv_half_from, usize::MAX)
+}
+
+/// Rows from which the running model's host cache is e4m3
+/// ([`Profile::kv_e4m3_from`]).
+#[must_use]
+pub fn kv_e4m3_from() -> usize {
+    read(Profile::kv_e4m3_from, usize::MAX)
 }
 
 /// Does the running model keep the fused host gated-delta-net?

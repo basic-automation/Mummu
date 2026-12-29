@@ -4822,6 +4822,7 @@
       on pre.3.*
 - [ ] **KV-cache quantization (FP8/e4m3)** — quantize the KV cache (and optionally the QK/ScoreV attention
   *(2026-12-28, still open: The cache is f32 or f16 today, chosen and judged by auto (#135, #202). 8 bits, as Strata uses, are listed as a further option.)*
+  *(2026-12-28, host e4m3 cache landed, item stays open: codes in a U8 tensor at an uncalibrated scale a head (largest magnitude at conversion is 448 of it, later rows saturate), read where they lie by the host kernel with the scales folded into the queries and the result, dequantized for every other path; `kv_e4m3_from` switch, default never. What remains: auto judging it against the quality budget like f16 (the parity + budgets gate), layer-selective use, and an accelerator cache — burn has no f8 dtype here, so the card's cache is still f16.)*
       matmuls) to 8-bit, halving per-token cache footprint — the *other* VRAM lever besides weights, and the
       one that grows with context length. vLLM shipped exactly this (April 2026) and published the lessons
       that transfer: uncalibrated per-head e4m3 scales recover 97%+ on reasoning tasks and 94–98% AUC at

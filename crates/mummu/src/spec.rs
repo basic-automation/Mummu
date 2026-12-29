@@ -70,7 +70,7 @@ pub fn tensor_bytes<const D: usize>(t: &burn::tensor::Tensor<D>) -> u64 {
 /// Bytes of one layer's KV.
 #[must_use]
 pub fn kv_bytes(kv: &LayerKv) -> u64 {
-    kv.as_ref().map_or(0, |(k, v)| tensor_bytes(k) + tensor_bytes(v))
+    kv.as_ref().map_or(0, |e| tensor_bytes(&e.k) + tensor_bytes(&e.v))
 }
 
 /// Proposes tokens to verify. A model with multi-token-prediction heads
