@@ -11643,8 +11643,16 @@
   long. A busy server therefore keeps long prompts on the slower integer route. Next: time a first
   4,096-token prompt in that state, then make those races interruptible or start from a better
   default.
-- [ ] **The fused attention kernel may answer before its per-shape quality check has run.** Noted
-  with #169. Decide whether the exact kernel should answer until the check is done.
+- [x] **The fused attention kernel may answer before its per-shape quality check has run.** Noted
+  with #169. Decide whether the exact kernel should answer until the check is done. Decided
+  29 Dec 2026 (M-457): neither unchecked nor exact-until-raced — the first call of a shape with no
+  recorded pick probes the fused kernel on sampled rows of one kv head against the exact f64
+  reference before serving it, and a shape that fails answers on the materialised path until the
+  race records its pick under its stricter relative bar. Checked the same day that `fused_wins` is
+  the kernel's only serving entry (the tensor-core arm defaults off until its own race), so the
+  probe gates every first answer. The probe's bar is the house absolute floor, weaker than the
+  race's, so a kernel between the two bars can still serve until the race runs; that bound is
+  accepted and stated here rather than hidden.
 - [ ] **A tighter bound for the card against the processor.** The bound of
   `gpu_kquant_matches_host_decode` was widened to 2e-4 with #163 on 22 Dec 2026 although the user
   had asked not to widen bounds. The old test compared two approximations with each other; both lie
