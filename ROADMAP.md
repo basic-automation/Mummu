@@ -7046,6 +7046,8 @@
   slower (matters for phones and integrated GPUs); rows filled only in part catch fewer steps as
   topics change (0.87 down to 0.73) while the plan keeps the first share. The reserve kept after a
   failed allocation should not be halved below an amount that already failed; check whether #235 and
+  #239 settled that.
+- [x] **Say in the documentation what no longer holds.** `docs/onboarding.md` was written on 12
   #239 settled that. Done 2026-12-29: shedding is the exact solve (`place_chain` where the trunk
   is placed, so crossings are charged; the plain knapsack elsewhere), the split-row fit bends up
   where the timed points do (`mixed` gained a `hits²` term, saved rates re-keyed), partly
@@ -7057,7 +7059,13 @@
   December: six principles, seven steps from a checkpoint to the shared path, how to generalise a
   feature with 19 examples, and the rules. It described some code of that time and some targets.
   Update it for one loader, one placement and converted files only, and say which types and layouts
-  a converted file may have.
+  a converted file may have. Done 2026-12-29: the header now states one loader (`crate::onboard`,
+  `disk::Stored` the one door) and one placement (`onboard::place`, host home, copies on the card),
+  names what no longer holds (dense refused and converted first, no split at load time, no checkpoint
+  way around the mixture check), step 3 describes conversion before loading, and a new section gives
+  the converted file's three layouts (gated v3, ungated, voice v1), the pack's stored precisions,
+  and which types run as stored. Claims checked against `mixture.rs`, `disk.rs`, `place.rs`,
+  `convert/write.rs`, `convert/rank`, `convert/kokoro/write.rs` and `pack.rs`.
 - [ ] **Write down how a model gets into Mummu now.** For users: the models folder, what a refused
   file reports, that dense files have to be converted first, and where the converted files are. For
   Tang: it may pick any model, but it has to be converted for Mummu first.
