@@ -344,6 +344,12 @@ impl Reranker {
         Self::assemble(lm, tokenizer, Head::Vocabulary { yes, no }, Prompt::of_checkpoint(instruction), None, dir)
     }
 
+    /// The experts it runs (their counts say which did); `None` without any.
+    #[must_use]
+    pub fn experts(&self) -> Option<std::sync::Arc<crate::nn::ExpertPool>> {
+        crate::onboard::moe::pool(&self.lm)
+    }
+
     /// The instruction used when a caller gives none; `None`: this one takes
     /// no instruction.
     #[must_use]
