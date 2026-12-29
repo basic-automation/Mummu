@@ -54,6 +54,11 @@ convert = ["burn/optim"]
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
 flamegraph = ["dep:inferno"]
+# ONNX import front end (crate::onnx): parse an .onnx graph, extract its
+# initializer weights, refuse unsupported ops by name. No new dependency
+# (protobuf wire format read directly); off by default until a converter
+# or interpreter consumes it.
+onnx = []
 # Random-weight toy models of every family, for other crates' tests.
 toy-models = []
 

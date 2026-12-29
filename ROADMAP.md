@@ -3334,6 +3334,13 @@
       parity-verified set with known-good URLs); it just stops being the only door. *(2026-08-21,
       mistral.rs scan.)*
 - [ ] **ONNX** (optional) — `burn-import` ONNX→Burn for models distributed as ONNX graphs.
+      *(2026-12-28, front end landed, item stays open: `burn-import` is build-time codegen for one known
+      file, not a runtime door, and is not in the lockfile at the pinned burn 0.22.0-pre.3 — so
+      `crate::onnx` (feature `onnx`, off by default, no new dependency) reads the protobuf directly:
+      graph inputs/outputs with shapes, every node's op type, initializer weights out as named tensors,
+      unsupported ops refused by name with counts, external-data initializers refused by name. What
+      remains is execution — a converter onto Mummu's blocks or a burn-import codegen path — and tests
+      are written but unrun under the test-before-release rule.)*
 - [x] **Dtype handling** — a `CastFloatAdapter` (bf16→f32/f16); quantized→dequant on import; keep-quantized
       handed to P9. *(2026-07-17)* All three legs are in place and proven across the zoo: `CastFloatAdapter`
       (`import.rs`) casts bf16 (HF's shipping dtype) to the backend's float on load — f32 on the `Gpu`/`Cpu`
