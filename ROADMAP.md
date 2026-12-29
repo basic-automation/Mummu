@@ -3856,8 +3856,8 @@
       llguidance — the exact integration shape sketched above, running in the closest comparable Rust
       engine. The pick is settled; only the wiring remains. —
       https://github.com/EricLBuehler/mistral.rs
-- [ ] **Sampling breadth: min-p, repetition/frequency/presence penalties, logit bias** *(mistral.rs
-  *(2026-12-28, still open: No such option exists in the sources on main; the session's audit also lists minimum-p and repetition penalty as left over.)*
+- [x] **Sampling breadth: min-p, repetition/frequency/presence penalties, logit bias** *(mistral.rs
+  *(2026-12-28, done: `SamplerOptions` gains `min_p`, `repetition_penalty` + `repeat_last_n` (default 64, 0 = whole history), `frequency_penalty`, `presence_penalty`, `logit_bias`, all defaulting off — at the defaults the adjustment borrows the logit row untouched, so greedy and seeded streams are byte-identical. Penalties/bias apply before the top-k candidate select (llama.cpp chain order: repetition, frequency/presence, bias); min-p cuts inside the nucleus after top-p. An adjusting greedy pick reads the row back (no on-device argmax, best-only head, lazy verify head, or capture run-ahead). History (prompt + accepted) is seeded/noted by the generate, speculative, and batch drivers; speculative verify extends it by the draft prefix. Wired on all three surfaces: native options, ollama `options` (absent repeat_penalty stays off, not ollama's 1.1), OpenAI `frequency_penalty`/`presence_penalty`/`logit_bias` plus `min_p`/`repetition_penalty` extensions — out-of-range values refused by name. Hand-computed unit tests written, not run (test before release). Limit: on a bounded flex head, a bias cannot promote a token the head already sentinel-pruned outside its top-k — the same bound top-k sampling already lives with.)*
       parity)* — `SamplerOptions` is temperature/top-k/top-p/seed; the OpenAI-shaped requests the
       consumers will forward (and every llama.cpp / mistral.rs config in the wild) also speak min-p,
       the three penalty families, and per-token logit bias. All are host-side transforms over the

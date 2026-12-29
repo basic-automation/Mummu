@@ -1188,6 +1188,33 @@ struct ChatOptions {
     top_k: Option<usize>,
     seed: Option<u64>,
     max_tokens: Option<usize>,
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+    repeat_last_n: Option<usize>,
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    /// Token id (as a string) to bias, OpenAI's shape.
+    logit_bias: Option<std::collections::BTreeMap<String, f32>>,
+}
+
+/// Parse and validate a `logit_bias` map: ids are token ids, values finite
+/// in OpenAI's [-100, 100]. Refused by name rather than dropped.
+pub(crate) fn parse_logit_bias(
+    map: Option<&std::collections::BTreeMap<String, f32>>,
+) -> Result<Vec<(u32, f32)>, String> {
+    let Some(map) = map else { return Ok(Vec::new()) };
+    if map.len() > 1024 {
+        return Err(format!("logit_bias has {} entries; at most 1024", map.len()));
+    }
+    map.iter()
+        .map(|(k, &v)| {
+            let id: u32 = k.parse().map_err(|_| format!("logit_bias key {k:?} is not a token id"))?;
+            if !(-100.0..=100.0).contains(&v) {
+                return Err(format!("logit_bias[{k}] must be in [-100, 100], got {v}"));
+            }
+            Ok((id, v))
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1289,6 +1316,24 @@ fn sampler_options(o: &ChatOptions) -> Result<SamplerOptions, String> {
     if top_k == 0 {
         return Err("top_k must be >= 1".into());
     }
+    let min_p = o.min_p.unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(format!("min_p must be in [0, 1], got {min_p}"));
+    }
+    let repetition_penalty = o.repetition_penalty.unwrap_or(1.0);
+    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+        return Err(format!(
+            "repetition_penalty must be finite and > 0, got {repetition_penalty}"
+        ));
+    }
+    let frequency_penalty = o.frequency_penalty.unwrap_or(0.0);
+    let presence_penalty = o.presence_penalty.unwrap_or(0.0);
+    for (name, v) in [("frequency_penalty", frequency_penalty), ("presence_penalty", presence_penalty)] {
+        if !(-2.0..=2.0).contains(&v) {
+            return Err(format!("{name} must be in [-2, 2], got {v}"));
+        }
+    }
+    let logit_bias = parse_logit_bias(o.logit_bias.as_ref())?;
     // A fresh seed per request unless pinned — reproducibility on demand.
     let seed = o.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -1300,6 +1345,12 @@ fn sampler_options(o: &ChatOptions) -> Result<SamplerOptions, String> {
         top_p,
         top_k,
         seed,
+        min_p,
+        repetition_penalty,
+        repeat_last_n: o.repeat_last_n.unwrap_or(defaults.repeat_last_n),
+        frequency_penalty,
+        presence_penalty,
+        logit_bias,
     })
 }
 
@@ -1683,6 +1734,18 @@ mod tests {
             r#"{"model": "m", "messages": [], "options": {"max_tokens": 7}, "max_tokens": 12}"#,
         );
         assert_eq!(parsed.max_tokens(), 7);
+    }
+
+    #[test]
+    fn logit_bias_parses_and_refuses_by_name() {
+        let map: std::collections::BTreeMap<String, f32> =
+            serde_json::from_str(r#"{"12": 2.5, "3": -100}"#).unwrap();
+        assert_eq!(parse_logit_bias(Some(&map)).unwrap(), [(3, -100.0), (12, 2.5)]);
+        assert!(parse_logit_bias(None).unwrap().is_empty());
+        for bad in [r#"{"x": 1}"#, r#"{"3": 101}"#] {
+            let map: std::collections::BTreeMap<String, f32> = serde_json::from_str(bad).unwrap();
+            assert!(parse_logit_bias(Some(&map)).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -145,7 +145,7 @@ fn speculation_answers_as_plain_decoding() {
         // A text that never repeats gives a prompt lookup nothing.
         assert!(n > 0 || g.mtp.is_none(), "{}: a draft layer drafts", t.name);
         drafted += n;
-        let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7 };
+        let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7, ..crate::decode::SamplerOptions::default() };
         crate::decode::spec_check::identical(&g, &seeded, 24);
     }
     assert!(drafted > 0, "speculation ran");

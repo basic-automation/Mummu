@@ -296,6 +296,7 @@ fn end_to_end<M: CausalLm>(
             top_p: 0.95,
             top_k: 20,
             seed: 11,
+            ..SamplerOptions::default()
         };
         let t = Instant::now();
         for i in 0..200u64 {
@@ -312,6 +313,7 @@ fn end_to_end<M: CausalLm>(
         top_p: 0.95,
         top_k: 20,
         seed: 11,
+        ..SamplerOptions::default()
     };
     // (name, mode, acceptance, bench arm, lazy head)
     let mut modes: Vec<(String, Mode, usize, Option<usize>, Option<bool>)> = vec![

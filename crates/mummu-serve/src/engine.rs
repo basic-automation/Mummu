@@ -2094,7 +2094,7 @@ fn token_bytes_for(source: &SourceId, model: &str, tok: &Tokenizer) -> Arc<mummu
 fn head_k_for(req: &GenerationRequest<'_>) -> usize {
     match &req.format {
         Some(_) => CONSTRAINED_HEAD_K,
-        None if req.opts.temperature == 0.0 => 1,
+        None if req.opts.temperature == 0.0 && !req.opts.adjusts_logits() => 1,
         None => req.opts.top_k,
     }
 }

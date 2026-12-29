@@ -459,7 +459,7 @@ fn only_the_best_token_is_worth_two_passes() {
         (plain, drafted, m.rows.into_inner().unwrap())
     };
     let greedy = SamplerOptions::greedy();
-    let warm = |top_k| SamplerOptions { temperature: 0.8, top_p: 0.9, top_k, seed: 7 };
+    let warm = |top_k| SamplerOptions { temperature: 0.8, top_p: 0.9, top_k, seed: 7, ..SamplerOptions::default() };
     let (one, two) = (ask(false, &greedy, false, 0), ask(true, &greedy, false, 0));
     assert_eq!((&one.0, &one.1), (&two.0, &two.1), "the same tokens");
     assert_eq!(one.2.len(), two.2.len());

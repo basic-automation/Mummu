@@ -650,7 +650,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     // the next step: that one is submitted before the pick is read, and the
     // device does not wait for the host in between. `ahead`: the pick of a
     // step submitted so. The step past the last token is wasted.
-    let runs_on = greedy && constraint.is_none();
+    let runs_on = greedy && constraint.is_none() && !opts.adjusts_logits();
     let mut early: Option<EarlyRead> = None;
     let mut ahead: Option<Queued> = None;
     let last_fed = prompt_len.saturating_add(max_tokens).saturating_sub(2);
