@@ -71,7 +71,11 @@ makespan, [`mummu-mix`](crates/mummu-mix) places per-tensor precision under a by
 
 For a server rather than a library, `mummu-serve` exposes `/api/chat`, `/api/models`, embeddings
 (`/api/embed`, `/v1/embeddings`), reranking (`/v1/rerank`), retrieval for RAG (`/api/rag`) and a web
-chat UI; it is built from this repo rather than installed from crates.io.
+chat UI; it is built from this repo rather than installed from crates.io. It supervises itself:
+after a card fault the server exits with code 75 and a fresh process starts in its place, so a
+plain start recovers without Docker or a service manager; any other exit passes through unchanged.
+`deploy/mummu-serve.service` adds the outer layer for systemd (start on boot, restart after a
+crash).
 
 Embedding and reranking from the library — the checkpoint's own sentence-transformers files decide the
 pooling, the normalization and the instruction a query gets:

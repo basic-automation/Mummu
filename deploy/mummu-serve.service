@@ -1,0 +1,36 @@
+# mummu-serve under systemd.
+#
+# The binary already supervises itself: after a card fault it exits with
+# code 75 and its own supervisor starts a clean process (see
+# crates/mummu-serve/src/main.rs). This unit adds the outer layer — start
+# on boot, restart after a crash the inner supervisor cannot cure, and a
+# stop that reaches the server. Adjust the paths and user, then:
+#
+#   sudo cp deploy/mummu-serve.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mummu-serve
+#
+# Restart=on-failure, not always: a clean stop stays stopped, and the
+# exit-75 restarts are handled inside without systemd counting them
+# against StartLimitBurst.
+
+[Unit]
+Description=Mummu inference server
+After=network.target
+
+[Service]
+Type=simple
+User=mummu
+WorkingDirectory=/srv/mummu
+ExecStart=/srv/mummu/mummu-serve
+Environment=MUMMU_ADDR=0.0.0.0:8095
+Environment=MUMMU_OLLAMA_ADDR=0.0.0.0:11435
+Environment=MUMMU_MODELS_DIR=/srv/mummu/models
+Restart=on-failure
+RestartSec=5
+# The supervisor forwards SIGTERM to the server child; give a chat in
+# flight time to deliver its error frame before systemd escalates.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
