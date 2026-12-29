@@ -28,6 +28,9 @@ struct Part {
     inp: usize,
     out: usize,
     kind: Option<Kind>,
+    /// Of a fused gate/up bank (`ffn_gate_up_exps`): which half of each
+    /// expert's rows is this part's (0 gate, 1 up).
+    half: Option<usize>,
 }
 
 /// The three projections of `layer` (`blk.7`), checked against each other: `n`
@@ -43,7 +46,7 @@ fn parts(f: &GgufFile, layer: &str, n: usize, hidden: usize) -> Result<[Part; 3]
             }
             let &[inp, out] = dims.as_slice() else { return Err(format!("{}: dims {dims:?}, want 2", each[0])) };
             let size = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
-            return Ok(Part { name, each, inp: size(inp)?, out: size(out)?, kind: None });
+            return Ok(Part { name, each, inp: size(inp)?, out: size(out)?, kind: None, half: None });
         }
         let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
         let dims: Vec<usize> = info.dims.iter().map(|&d| usize::try_from(d).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
@@ -54,9 +57,25 @@ fn parts(f: &GgufFile, layer: &str, n: usize, hidden: usize) -> Result<[Part; 3]
             return Err(format!("{name}: {e} experts, the header says {n}"));
         }
         let kind = crate::nn::kquant::Kind::of(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
-        Ok(Part { name, each: Vec::new(), inp, out, kind })
+        Ok(Part { name, each: Vec::new(), inp, out, kind, half: None })
     };
-    let [g, u, d] = [part("gate")?, part("up")?, part("down")?];
+    // Gate and up in one bank (Gemma 4's mixture): each expert's rows are
+    // its gate units, then its up units.
+    let fused = f.tensor(&format!("{layer}.ffn_gate_exps.weight")).is_none() && f.tensor(&format!("{layer}.ffn_gate_up_exps.weight")).is_some();
+    let [g, u, d] = if fused {
+        let name = format!("{layer}.ffn_gate_up_exps.weight");
+        let info = f.tensor(&name).expect("just seen");
+        let dims: Vec<usize> = info.dims.iter().map(|&d| usize::try_from(d).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+        let &[inp, units, e] = dims.as_slice() else { return Err(format!("{name}: dims {dims:?}, want 3")) };
+        if e != n || !units.is_multiple_of(2) {
+            return Err(format!("{name}: {e} experts of {units} gate/up units, the header says {n}"));
+        }
+        let kind = crate::nn::kquant::Kind::of(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
+        let half = |h: usize| Part { name: name.clone(), each: Vec::new(), inp, out: units / 2, kind, half: Some(h) };
+        [half(0), half(1), part("down")?]
+    } else {
+        [part("gate")?, part("up")?, part("down")?]
+    };
     if g.inp != hidden || (u.inp, u.out) != (g.inp, g.out) || (d.inp, d.out) != (g.out, g.inp) {
         return Err(format!(
             "{layer} experts: gate {}->{}, up {}->{}, down {}->{} on a hidden size of {hidden}",
@@ -109,12 +128,29 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, act: Activation, policy: Quant
     for p in parts {
         let params: Vec<Param<Tensor<2>>> = if let Some(kind) = p.kind.filter(|_| native_on(device, policy)) {
             let blocks = f.tensor_blocks(&p.name).map_err(|e| e.to_string())?.ok_or("no native blocks")?;
-            bytes += blocks.len() as u64;
+            bytes += blocks.len() as u64 / if p.half.is_some() { 2 } else { 1 };
+            let blocks = match p.half {
+                None => blocks,
+                Some(h) => {
+                    // Each expert's half, gathered so the bank is whole.
+                    let row = blocks.len() / (2 * p.out * n);
+                    let mut kept = Vec::with_capacity(blocks.len() / 2);
+                    for e in 0..n {
+                        let at = (e * 2 * p.out + h * p.out) * row;
+                        kept.extend_from_slice(&blocks[at..at + p.out * row]);
+                    }
+                    kept.into()
+                }
+            };
             let whole = KQuantWeight::new(kind, p.out * n, p.inp, blocks).ok_or_else(|| format!("{}: not whole {kind:?} blocks", p.name))?;
             kquant::bank_params(&whole, n, &group)
         } else {
             let read = |name: &String| f.read_tensor_f32(name).map_err(|e| e.to_string());
             let values = if p.each.is_empty() { read(&p.name)? } else { p.each.iter().map(read).collect::<Result<Vec<_>, _>>()?.concat() };
+            let values = match p.half {
+                None => values,
+                Some(h) => values.chunks_exact(2 * p.out * p.inp).flat_map(|v| v[h * p.out * p.inp..(h + 1) * p.out * p.inp].iter().copied()).collect(),
+            };
             let ws: Vec<Tensor<2>> =
                 values.par_chunks_exact(p.out * p.inp).map(|v| crate::import::packed_or_float(v, p.out, p.inp, policy, device)).collect();
             bytes += ws.iter().map(held).sum::<u64>();

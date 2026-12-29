@@ -1476,6 +1476,10 @@ impl Graph {
                     routed(p, x, route, matches!(cx, Exec::Static { .. }))
                 }
                 Block::Route(r) => r.forward(arg(0)),
+                Block::Mlp(m) => {
+                    let x = arg(0);
+                    crate::nn::linear(&m.down_proj, m.act.apply(crate::nn::linear(&m.gate_proj, x.clone())).mul(crate::nn::linear(&m.up_proj, x)))
+                }
                 Block::Features => match cx {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
                     Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
@@ -2681,7 +2685,7 @@ mod layer_tests {
                         top_k: k,
                         by: By::Router(Router {
                             linear: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
-                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None, weighted: true, off: Vec::new() },
+                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None, weighted: true, off: Vec::new() }, scale: None, per_expert: None, eps: 0.0,
                         }),
                     },
                 };

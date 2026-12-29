@@ -261,17 +261,23 @@ impl Reference<'_> {
                 Block::Route(r) => {
                     let h = flat(x(0));
                     let (n, k) = (h.dims()[0], r.top_k);
+                    let e = h.dims()[1];
+                    let h = flat(r.router.prepare(h.reshape([1, n, e])));
                     let routing = crate::nn::route_by(&r.router.gate, crate::nn::linear2(&r.router.linear, h), r.n_experts, k);
                     let mut rows = vec![(Vec::new(), Vec::new()); n];
                     for (e, (of, weights)) in routing.per_expert.iter().enumerate() {
                         for (row, w) in of.iter().zip(weights) {
                             let (ws, ids) = &mut rows[usize::try_from(*row).unwrap()];
-                            ws.push(*w);
+                            ws.push(w * r.router.per_expert.as_ref().map_or(1.0, |per| per[e]));
                             ids.push(mummu_num::f32_from_usize(e));
                         }
                     }
                     let v: Vec<f32> = rows.into_iter().flat_map(|(w, ids)| [w, ids].concat()).collect();
                     row(Tensor::from_data(TensorData::new(v, [n, 2 * k]), (device, burn::tensor::DType::F32)))
+                }
+                Block::Mlp(m) => {
+                    let h = x(0);
+                    crate::nn::linear(&m.down_proj, m.act.apply(crate::nn::linear(&m.gate_proj, h.clone())).mul(crate::nn::linear(&m.up_proj, h)))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

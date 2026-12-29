@@ -45,10 +45,10 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
     Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, after: false, beside: false, scaled: false, ngram: None }
 }
 
-const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false };
+const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false, scaled: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
-    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared, ungated: None }
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared, ungated: None, beside: None }
 }
 
 const EXPERTS: FeedForward = routed(None);
@@ -126,7 +126,7 @@ impl Toy {
 
     /// Routed experts, q/k norms over the projection.
     pub fn routed() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None, ungated: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None, ungated: None, beside: None };
         Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
     }
 
@@ -194,7 +194,7 @@ impl Toy {
 
     /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, weighted: true, biased: true }), act: Activation::Silu, shared: None, ungated: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, weighted: true, biased: true, scaled: false }), act: Activation::Silu, shared: None, ungated: None, beside: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
@@ -276,6 +276,27 @@ impl Toy {
         t.x.rope.gain = root(32);
         t.x.local = Some(Rotary { theta: 1e4, dim: 16, stored: false, gain: root(16), ..t.x.rope.clone() });
         t.x.layer_rows = Some(LayerRows { width: 8, act: Activation::GeluTanh });
+        t
+    }
+
+    /// Gemma 4's mixture: a dense gated part beside the routed experts in
+    /// every layer, each on its own norms, the router scaled and reading
+    /// the residual, the experts in one fused gate/up bank.
+    pub fn gemma4_mixture() -> Self {
+        let mut t = Self::borrowing();
+        t.x.layer_rows = None;
+        for layer in &mut t.x.layers {
+            layer.ffn = FeedForward::Routed {
+                width: 32,
+                experts: 4,
+                top_k: 2,
+                by: Chosen::Router(Route { scaled: true, ..SOFTMAX }),
+                act: Activation::GeluTanh,
+                shared: None,
+                ungated: None,
+                beside: Some(48),
+            };
+        }
         t
     }
 
@@ -387,7 +408,7 @@ impl Toy {
             by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
             shared: Some(SharedExpert { width: 12, count: 1, gated: false }),
-            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }), beside: None,
         };
         t.x.expert_widths = vec![widths.to_vec()];
         t
@@ -507,7 +528,7 @@ impl Toy {
             by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
             shared: Some(SharedExpert { width: shared, count: 1, gated: false }),
-            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }), beside: None,
         };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("qwen3", vec![layer(attn, ffn(64, 20)), layer(attn, ffn(48, 12))]);
@@ -543,7 +564,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 23] = [
+        let all: [(&str, fn() -> Self); 24] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -558,6 +579,7 @@ impl Toy {
             ("windowed", Self::windowed),
             ("capped", Self::capped),
             ("borrowing", Self::borrowing),
+            ("gemma4_mixture", Self::gemma4_mixture),
             ("pairs", Self::pairs),
             ("one_choice", Self::one_choice),
             ("gelu_routed", Self::gelu_routed),

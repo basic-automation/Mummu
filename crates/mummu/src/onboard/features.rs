@@ -110,6 +110,11 @@ pub struct Route {
     pub weighted: bool,
     /// The file has a bias on the scores for the choice alone.
     pub biased: bool,
+    /// The router reads the residual itself, normed without a learned
+    /// weight and scaled per dimension (`ffn_gate_inp.scale`, by
+    /// `hidden^-0.5` too), and each chosen expert's weight is scaled by
+    /// its own (`ffn_down_exps.scale`): Gemma 4's mixture.
+    pub scaled: bool,
 }
 
 /// Where a routed layer's choice of experts comes from: every one has a
@@ -154,10 +159,13 @@ pub enum FeedForward {
     /// An image tower's ([`Features::of_tower`]): two matrices and an
     /// activation between them.
     Tower { width: usize, act: Activation, bias: bool },
+    /// `beside`: a dense gated part of that width runs beside the routed
+    /// experts on its own norms, the two added and normed together
+    /// (Gemma 4's mixture); its experts lie in one fused gate/up bank.
     /// `act`: on the gate of all its experts, those every token runs too.
     /// `ungated`: its experts have no gate ([`Ungated`]); `act` is then
     /// between their two matrices, and `width` is every unit of the layer.
-    Routed { width: usize, experts: usize, top_k: usize, by: Chosen, act: Activation, shared: Option<SharedExpert>, ungated: Option<Ungated> },
+    Routed { width: usize, experts: usize, top_k: usize, by: Chosen, act: Activation, shared: Option<SharedExpert>, ungated: Option<Ungated>, beside: Option<usize> },
 }
 
 /// An n-gram embedding mixed into the residual ahead of a layer.
@@ -730,6 +738,10 @@ impl<'a> Names<'a> {
         if let Some(width) = self.dim(l, "ffn_gate_exps.weight", 1) {
             return Some((self.dim(l, "ffn_gate_exps.weight", 2).unwrap_or(1), width));
         }
+        // Gate and up in one bank, gate's units first (Gemma 4's mixture).
+        if let Some(units) = self.dim(l, "ffn_gate_up_exps.weight", 1).filter(|u| u.is_multiple_of(2)) {
+            return Some((self.dim(l, "ffn_gate_up_exps.weight", 2).unwrap_or(1), units / 2));
+        }
         let width = self.dim(l, "ffn_gate_exps.0.weight", 1)?;
         Some(((0..).take_while(|e| self.has(l, &format!("ffn_gate_exps.{e}.weight"))).count(), width))
     }
@@ -1269,7 +1281,7 @@ impl Features {
                         }
                     }
                 }
-                FeedForward::Routed { width, experts, shared, by, ungated, .. } => {
+                FeedForward::Routed { width, experts, shared, by, ungated, beside, .. } => {
                     if let Chosen::Router(route) = by {
                         t("ffn_gate_inp.weight", Matrix, &[e, experts]);
                         if ungated.is_some_and(|u| u.router_bias) {
@@ -1277,6 +1289,10 @@ impl Features {
                         }
                         if route.biased {
                             t("exp_probs_b.bias", Vector, &[experts]);
+                        }
+                        if route.scaled {
+                            t("ffn_gate_inp.scale", Vector, &[e]);
+                            t("ffn_down_exps.scale", Vector, &[experts]);
                         }
                     }
                     let packed = self.expert_widths.get(l).filter(|w| !w.is_empty());
@@ -1303,10 +1319,19 @@ impl Features {
                         t("ffn_gate_exps.weight", Matrix, &[e, width]);
                         t("ffn_up_exps.weight", Matrix, &[e, width]);
                         t("ffn_down_exps.weight", Matrix, &[wide, e]);
+                    } else if beside.is_some() {
+                        t("ffn_gate_up_exps.weight", Kind::Bank, &[e, 2 * width, experts]);
+                        t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
                     } else {
                         t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
+                    }
+                    if let Some(dense) = beside {
+                        ffn(&mut t, "", dense, dense);
+                        for n in ["pre_ffw_norm_2.weight", "post_ffw_norm_1.weight", "post_ffw_norm_2.weight"] {
+                            t(n, Vector, &[e]);
+                        }
                     }
                     if let Some(s) = shared.filter(|_| ungated.is_none()) {
                         ffn(&mut t, "_shexp", s.width, self.shared_down(l, s));
@@ -1625,7 +1650,19 @@ impl Look<'_> {
             Some(units) => count().map(|experts| (experts, units)),
             None => self.names.experts(l),
         };
-        let ffn = match (has("ffn_gate.weight"), routed) {
+        // A dense part beside routed experts is Gemma 4's mixture, known by
+        // the norms and scales only it has; without them it is refused.
+        let beside = match (has("ffn_gate.weight"), routed) {
+            (true, Some(_)) => {
+                let missing: Vec<&str> = ["pre_ffw_norm_2.weight", "post_ffw_norm_1.weight", "post_ffw_norm_2.weight", "ffn_gate_inp.scale", "ffn_down_exps.scale"].into_iter().filter(|n| !has(n)).collect();
+                if !missing.is_empty() {
+                    return Err(format!("blk.{l} has a dense part beside its routed experts without {}: not a mixture this loader knows", missing.join(", ")));
+                }
+                Some(width)
+            }
+            _ => None,
+        };
+        let ffn = match (has("ffn_gate.weight") && beside.is_none(), routed) {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
             (true, None) => FeedForward::Unrouted { width },
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
@@ -1640,10 +1677,13 @@ impl Look<'_> {
                 }
                 // Beside experts without a gate, the ones every token runs have
                 // none either: up (with its bias) and down. How many share the
-                // part is the header's count; their units divide evenly.
-                let shared = match ungated {
-                    Some(_) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| (width, false)),
-                    None => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| (width, has("ffn_gate_inp_shexp.weight"))),
+                // part is the header's count; their units divide evenly. A
+                // dense part beside the experts (Gemma 4's mixture) is itself
+                // what every token runs, so there is no shared part beside it.
+                let shared = match (beside, ungated) {
+                    (Some(_), _) => None,
+                    (None, Some(_)) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| (width, false)),
+                    (None, None) => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| (width, has("ffn_gate_inp_shexp.weight"))),
                 };
                 let shared = shared
                     .map(|(width, gated)| {
@@ -1677,8 +1717,9 @@ impl Look<'_> {
                     renormalize: norm.unwrap_or(self.facts.renormalize),
                     weighted: ungated.is_none() && !only,
                     biased: has("exp_probs_b.bias"),
+                    scaled: beside.is_some(),
                 };
-                FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared, ungated }
+                FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared, ungated, beside }
             }
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };

@@ -21,7 +21,7 @@ use super::styled::Stacks;
 use crate::nn::lstm::BiLstm;
 use crate::nn::stft::Stft;
 use crate::nn::{
-    Activation, Choice, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
+    Activation, Choice, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv, SwiGluMlp,
 };
 
 /// A value slot index.
@@ -140,9 +140,33 @@ pub struct Router {
     /// `hidden → n_experts`.
     pub linear: Linear,
     pub gate: Gate,
+    /// Gemma 4's router: the residual is normed without a learned weight
+    /// (epsilon `eps`), scaled by these per dimension and by
+    /// `hidden^-0.5` before the projection, and a chosen expert's weight
+    /// is scaled by its `per_expert` value. `None`: the projection reads
+    /// its input as it is.
+    pub scale: Option<Vec<f32>>,
+    pub per_expert: Option<Vec<f32>>,
+    pub eps: f64,
 }
 
 impl Router {
+    /// The rows as this router reads them: itself when unscaled, else
+    /// weightless-normed and scaled (Gemma 4's router).
+    pub(crate) fn prepare(&self, x: Tensor<3>) -> Tensor<3> {
+        match &self.scale {
+            None => x,
+            Some(scale) => {
+                let [_, _, e] = x.dims();
+                let device = x.device();
+                #[allow(clippy::cast_precision_loss)]
+                let by: Vec<f32> = scale.iter().map(|v| v / (e as f32).sqrt()).collect();
+                let rms = x.clone().powf_scalar(2.0).mean_dim(2).add_scalar(self.eps as f32).sqrt();
+                x.div(rms).mul(Tensor::<1>::from_floats(by.as_slice(), &device).reshape([1, 1, e]))
+            }
+        }
+    }
+
     pub(super) fn map(&self, m: &mut impl burn::module::ModuleMapper) -> Self {
         use burn::module::Module as _;
         let bias = self.gate.bias.clone().map(|p| m.map_float(p));
@@ -171,7 +195,18 @@ impl RouteLayer {
         let _s = crate::prof::scope("moe.route");
         let [b, t, e] = x.dims();
         let k = self.pool.top_k(self.top_k);
-        crate::nn::route_rows(&self.router.linear, &self.router.gate, x.reshape([b * t, e]), self.n_experts, k).reshape([b, t, 2 * k])
+        let x = self.router.prepare(x);
+        let route = crate::nn::route_rows(&self.router.linear, &self.router.gate, x.reshape([b * t, e]), self.n_experts, k).reshape([b, t, 2 * k]);
+        match &self.router.per_expert {
+            None => route,
+            Some(per) => {
+                let ids = route.clone().narrow(2, k, k).into_data().convert::<f32>().try_into_vec::<f32>().unwrap_or_default();
+                let device = route.device();
+                let by: Vec<f32> = ids.iter().map(|i| per.get(*i as usize).copied().unwrap_or(1.0)).collect();
+                let weights = route.clone().narrow(2, 0, k).mul(Tensor::<1>::from_floats(by.as_slice(), &device).reshape([b, t, k]));
+                Tensor::cat(vec![weights, route.narrow(2, k, k)], 2)
+            }
+        }
     }
 }
 
@@ -277,6 +312,9 @@ pub enum Block {
     },
     /// A feed-forward layer's experts and its router ([`super::moe`]).
     Experts(ExpertLayer),
+    /// A dense gated feed-forward part beside routed experts (Gemma 4's
+    /// mixture): `act(gate·x) * (up·x)` back through `down`.
+    Mlp(SwiGluMlp),
     /// The choice of experts the [`Self::Experts`] of a block read as their
     /// second input.
     Route(RouteLayer),
@@ -422,6 +460,7 @@ impl Block {
             Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
             Self::Experts(_) => "routed_moe",
+            Self::Mlp(_) => "mlp",
             Self::Route(_) => "route",
             Self::Add => "add",
             Self::Div => "div",

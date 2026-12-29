@@ -234,6 +234,7 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
             p.pool.always(p.layer).iter().for_each(|a| a.visit(v));
         }
         Block::Route(r) => r.router.linear.visit(v),
+        Block::Mlp(m) => m.visit(v),
         _ => {}
     }
 }
@@ -571,6 +572,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             },
         }),
         Block::Route(r) => Block::Route(RouteLayer { router: r.router.map(m), ..r.clone() }),
+        Block::Mlp(m) => Block::Mlp(m.clone().map(m)),
         _ => return None,
     })
 }
@@ -599,6 +601,7 @@ fn check(b: &Block) -> Result<(), String> {
         Block::LayerInput(m) => m.visit(&mut c),
         Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(&mut c)),
         Block::Route(r) => r.router.linear.visit(&mut c),
+        Block::Mlp(m) => m.visit(&mut c),
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }

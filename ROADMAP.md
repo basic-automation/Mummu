@@ -8110,7 +8110,14 @@
     padding masked as keys; synthetic toy + mask tests written, not run. Left: a real file
     compared with the original, its dense projection head and pooling, and the Hugging Face
     directory form, whose sliding window is still refused there.)*
-  - [ ] Gemma 4's own mixture version: refused when Gemma support landed.
+  - [x] Gemma 4's own mixture version: refused when Gemma support landed. 2026-12-29: the dense
+    gated part beside the routed experts runs on its own norms (`ffn_norm`/`post_ffw_norm_1`), the
+    experts on theirs (`pre_ffw_norm_2`/`post_ffw_norm_2`), the sum normed by `post_ffw_norm` before
+    it joins; the router reads the residual weightless-normed and scaled (`ffn_gate_inp.scale` at
+    `hidden^-0.5`), chosen weights scaled per expert (`ffn_down_exps.scale`), and the fused
+    `ffn_gate_up_exps` bank is split gate/up per expert (native blocks gathered, floats sliced).
+    A dense part without those norms/scales is still refused by name. GGUF path; a real 26B-A4B
+    file has not been compared yet (release testing), and the safetensors path is not wired for it.
   - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel. (2026-12-29:
     the format computes now — type 39 read, dequantized, and dotted natively on the processor
     and the card as a flat kind, its E2M1 codes being whole numbers under the E8M0 exponent.
