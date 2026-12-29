@@ -203,6 +203,34 @@ impl Mat {
         }
     }
 
+    /// Read output rows `r` in ahead of use, where they are a mapped
+    /// file's pages (the disk tier's read-ahead). Bytes advised.
+    pub fn prefetch_rows(&self, r: &Range<usize>) -> u64 {
+        match self {
+            Self::Blocks(w) => w.split_rows(r.clone()).prefetch(),
+            Self::Floats(w) => {
+                let n = w.size();
+                if w.pitch == w.inp {
+                    w.bytes.prefetch_range(r.start * w.pitch * n..r.end * w.pitch * n)
+                } else {
+                    r.clone().map(|o| w.bytes.prefetch_range(o * w.pitch * n..(o * w.pitch + w.inp) * n)).sum()
+                }
+            }
+        }
+    }
+
+    /// Read inputs `r` of every row in ahead of use, as
+    /// [`Self::prefetch_rows`].
+    pub fn prefetch_cols(&self, r: &Range<usize>) -> u64 {
+        match self {
+            Self::Blocks(w) => w.split_cols(r).prefetch(),
+            Self::Floats(w) => {
+                let n = w.size();
+                (0..w.out).map(|o| w.bytes.prefetch_range((o * w.pitch + r.start) * n..(o * w.pitch + r.end) * n)).sum()
+            }
+        }
+    }
+
     /// Row `o`'s stored bytes over its inputs.
     pub(crate) fn gathered(&self) -> Vec<u8> {
         match self {
@@ -485,6 +513,15 @@ impl PackedRow {
         let rows = |m: &Mat| (m.bytes() / m.out() * units) as u64;
         let down = self.down.bytes() as u64 * cols as u64 / self.down.inp() as u64;
         self.gate.as_ref().map_or(0, rows) + rows(&self.up) + down + self.bias.as_ref().map_or(0, |_| 4 * units as u64)
+    }
+
+    /// Read expert `e`'s blocks in ahead of use where they are a mapped
+    /// file's pages: gate/up rows of its units and its columns of `down`.
+    /// Bytes advised; 0 where the weights are already in RAM.
+    pub fn prefetch(&self, e: usize) -> u64 {
+        let one = e..e + 1;
+        let (units, cols) = (self.units(&one), self.cols(&one));
+        self.gate.as_ref().map_or(0, |g| g.prefetch_rows(&units)) + self.up.prefetch_rows(&units) + self.down.prefetch_cols(&cols)
     }
 
     /// Expert `e` as floats on `device`, one without kernels for blocks.
@@ -895,6 +932,10 @@ impl ExpertExec for PackedExpert {
 
     fn packed(&self) -> Option<(&Arc<PackedRow>, usize)> {
         Some((&self.row, self.e))
+    }
+
+    fn prefetch(&self) -> u64 {
+        self.row.prefetch(self.e)
     }
 }
 

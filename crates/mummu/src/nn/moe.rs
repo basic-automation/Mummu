@@ -811,6 +811,14 @@ pub trait ExpertExec: Send + Sync {
         f32::INFINITY
     }
 
+    /// Read this expert's weights in ahead of use where they live on
+    /// disk as a mapped file's pages (the third tier's read-ahead:
+    /// [`super::kquant::Blocks::prefetch`]). Bytes advised; the default
+    /// expert is already resident and advises nothing.
+    fn prefetch(&self) -> u64 {
+        0
+    }
+
     /// Int8 form: the output lane groups (bit `g` = channels
     /// `g·LANE..(g+1)·LANE`) this expert owns in its layer's int8 kernel
     /// ([`ExpertPool::run_int8`]). 0: not an int8 expert.
@@ -1132,6 +1140,9 @@ pub struct ExpertPool {
     /// Per row, the rows its experts got from prompts routed on a card, there,
     /// and those prompts' tokens: not yet in `hits` and `counted`.
     pub(super) card_uses: std::sync::Mutex<std::collections::BTreeMap<usize, (Tensor<1, burn::tensor::Int>, u64)>>,
+    /// Disk-tier read-ahead ([`Self::prefetch_ahead`]): experts advised
+    /// and bytes advised, over the pool's life.
+    prefetched: [std::sync::atomic::AtomicU64; 2],
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
@@ -1159,6 +1170,36 @@ impl GroupedRace {
 
 /// Calls the device-routed race samples before it decides.
 const GROUPED_RACE_CALLS: usize = 48;
+
+/// One layer's disk-tier read-ahead budget: enough for a routed set of
+/// experts at keep-quantized sizes, small enough that a wrong guess
+/// cannot evict a working set worth more than it stages.
+const PREFETCH_BUDGET_BYTES: u64 = 256 << 20;
+/// And at most this many experts a layer, hottest first.
+const PREFETCH_EXPERTS: usize = 8;
+
+/// A layer's learned hot set for read-ahead: experts with routing hits,
+/// hottest first (ties by expert), skipping device-resident ones, until
+/// `budget` bytes or `most` experts. An expert larger than the whole
+/// budget is still taken when it is the hottest — staging part of the
+/// likeliest expert beats staging none of it — and then nothing else.
+fn hot_set(hits: &[u64], sizes: &[u64], resident: &[bool], budget: u64, most: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..hits.len()).filter(|&e| hits[e] > 0 && !resident.get(e).copied().unwrap_or(false)).collect();
+    order.sort_by(|&a, &b| hits[b].cmp(&hits[a]).then(a.cmp(&b)));
+    let mut out = Vec::new();
+    let mut spent = 0u64;
+    for e in order {
+        if out.len() >= most || (!out.is_empty() && spent + sizes[e] > budget) {
+            continue;
+        }
+        spent += sizes[e];
+        out.push(e);
+        if spent >= budget {
+            break;
+        }
+    }
+    out
+}
 
 impl ExpertPool {
     /// Build from `[layer][expert]` executors (every layer the same width).
@@ -1192,6 +1233,7 @@ impl ExpertPool {
             lending_read: std::sync::atomic::AtomicBool::new(false),
             kept: std::sync::atomic::AtomicU64::new(0),
             card_uses: std::sync::Mutex::default(),
+            prefetched: Default::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
@@ -1672,10 +1714,57 @@ impl ExpertPool {
         self.run_layer_read(layer, xt, routing, None)
     }
 
+    /// The disk tier's read-ahead, one layer ahead: while `layer`
+    /// computes, ask the kernel to page in the next layer's likeliest
+    /// experts — its learned hot set, the routing hits this pool has
+    /// counted — where their weights are a mapped file's pages and no
+    /// device copy already holds them. Bounded by
+    /// [`PREFETCH_BUDGET_BYTES`] and [`PREFETCH_EXPERTS`] a layer, so a
+    /// cold pool (no history) and a resident one advise nothing, and a
+    /// wrong guess costs bounded readahead, never correctness:
+    /// placement only affects speed. `MUMMU_NO_PREFETCH` turns it off.
+    /// Returns the bytes advised.
+    pub fn prefetch_ahead(&self, layer: usize) -> u64 {
+        use std::sync::atomic::Ordering;
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("MUMMU_NO_PREFETCH").is_some()) {
+            return 0;
+        }
+        let next = layer + 1;
+        if next >= self.num_layers() || self.counted[next].load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let bank = self.bank(next);
+        let hits: Vec<u64> = self.hits[next].iter().map(|h| h.load(Ordering::Relaxed)).collect();
+        let sizes: Vec<u64> = (0..self.row_len(next)).map(|e| self.home(next, e).resident_bytes()).collect();
+        let resident: Vec<bool> = (0..self.row_len(next)).map(|e| bank.as_ref().is_some_and(|b| b.slot(e).is_some())).collect();
+        let mut advised = 0u64;
+        for e in hot_set(&hits, &sizes, &resident, PREFETCH_BUDGET_BYTES, PREFETCH_EXPERTS) {
+            let bytes = self.home(next, e).prefetch();
+            if bytes > 0 {
+                self.prefetched[0].fetch_add(1, Ordering::Relaxed);
+                advised += bytes;
+            }
+        }
+        self.prefetched[1].fetch_add(advised, Ordering::Relaxed);
+        advised
+    }
+
+    /// Disk-tier read-ahead so far: `(experts advised, bytes advised)`.
+    #[must_use]
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (self.prefetched[0].load(Ordering::Relaxed), self.prefetched[1].load(Ordering::Relaxed))
+    }
+
     /// [`Self::run_layer`], `host` being `xt`'s values when the caller read
     /// them along with the routing.
     fn run_layer_read(&self, layer: usize, xt: Tensor<2>, routing: &Routing, host: Option<Vec<f32>>) -> Tensor<2> {
         use std::sync::atomic::Ordering;
+        // Stage the next layer's hot experts from disk while this one
+        // computes (the third tier); a no-op without history or mapped
+        // weights.
+        self.prefetch_ahead(layer);
         let [bt, _] = xt.dims();
         for (e, (rows, _)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
             self.hits[layer][e].fetch_add(rows.len() as u64, Ordering::Relaxed);
@@ -1707,6 +1796,7 @@ impl ExpertPool {
         let first = self.home(layer, 0);
         first.packed()?;
         let routing = routing();
+        self.prefetch_ahead(layer);
         let active: Vec<super::residency::Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
         let homes: Vec<std::sync::Arc<dyn ExpertExec>> = active.iter().map(|(e, _)| self.home(layer, *e)).collect();
         let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
@@ -2286,6 +2376,23 @@ mod tests {
     use super::*;
     use burn::tensor::TensorData;
     use mummu_num::f32_from_usize;
+
+    #[test]
+    fn the_hot_set_is_hottest_first_bounded_and_skips_residents() {
+        // Hits: e1 hottest but resident, then e3, e0; e2 never routed.
+        let (hits, sizes, resident) = ([5u64, 9, 0, 7], [100u64; 4], [false, true, false, false]);
+        assert_eq!(hot_set(&hits, &sizes, &resident, 1_000, 8), [3, 0]);
+        // Budget binds after the first that fits; a too-big later expert
+        // is skipped, a smaller hotter-than-rest one still stages.
+        let (hits, sizes) = ([9u64, 8, 7], [60u64, 60, 30]);
+        assert_eq!(hot_set(&hits, &sizes, &[false; 3], 100, 8), [0, 2]);
+        // Count binds.
+        assert_eq!(hot_set(&hits, &sizes, &[false; 3], 1_000, 2), [0, 1]);
+        // The hottest alone over budget still stages, and only it.
+        assert_eq!(hot_set(&[3u64, 2], &[500u64, 10], &[false; 2], 100, 8), [0]);
+        // No history, no read-ahead.
+        assert!(hot_set(&[0u64, 0], &[10u64, 10], &[false; 2], 100, 8).is_empty());
+    }
 
     /// A host Q8 expert copied onto the GPU (a row bank)
     /// computes what the host computes. Moving the packed Q8 tensor across
