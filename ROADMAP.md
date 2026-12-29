@@ -6209,6 +6209,12 @@
   load.** It sees the profiler stacks of other tests running at the same time (failed once in
   train-13 on 23 December, passed on the rerun). Fix: give the profiler test its own state. Done
   means it passes 100 times with the whole library suite running beside it.
+  - 2026-12-29: the profiler's state is now an instance type (`prof::Profiler`: own flag, own
+    totals, frames tagged by instance on the shared thread-local stack); the process profiler is
+    one instance behind the unchanged free functions, and every prof test makes its own — no gate,
+    no toggling the global flag. New test pins two interleaved instances not seeing each other.
+    Left open for the done-when itself: the 100 runs beside the whole suite are release testing
+    (no build/test during the buildout).
 - [ ] **`progress::the_one_time_phases` fails when another test loads a model.** The other test
   moves the global phase. Seen in two shared runs of 23 December, also without #169. Fix: a phase
   per load, or a test that does not depend on the global one.
