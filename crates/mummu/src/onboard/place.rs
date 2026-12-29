@@ -189,6 +189,10 @@ pub struct State {
     racing: Option<u64>,
     /// What experts follow under [`Arm::Fresh`].
     fresh: Fresh,
+    /// Why placement last held still instead of following the card, in the
+    /// words the log used. Retained for the status view: the log line
+    /// scrolls away, and "why is it not moving" is asked hours later.
+    last_hold: Option<&'static str>,
 }
 
 /// Experts of split rows after the last tokens ([`plan::Arm::Fresh`]).
@@ -434,8 +438,9 @@ impl State {
 }
 
 impl State {
-    /// How many parts run at each level, where a file has several.
-    fn levels(&self) -> String {
+    /// How many parts run at each level, where a file has several:
+    /// `(on the accelerator, level, parts)`.
+    fn level_counts(&self) -> Vec<(bool, &'static str, usize)> {
         let mut n: BTreeMap<(bool, u16), usize> = BTreeMap::new();
         for i in (0..self.rows.len()).filter(|&i| !self.rows[i].levels.is_empty()) {
             let there = self.held[i].as_ref().map(|(_, on)| on[0]);
@@ -444,8 +449,12 @@ impl State {
             }
         }
         let name = |l: u16| ["exact", "Q8", "Q4"][usize::from(l.min(source::Q4))];
+        n.into_iter().map(|((there, l), n)| (there, name(l), n)).collect()
+    }
+
+    fn levels(&self) -> String {
         let side = |there: bool| if there { "there" } else { "at home" };
-        n.iter().map(|((there, l), n)| format!("{n} parts {} {}", name(*l), side(*there))).collect::<Vec<_>>().join(", ")
+        self.level_counts().iter().map(|(there, name, n)| format!("{n} parts {name} {}", side(*there))).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -967,6 +976,7 @@ fn guess(g: &mut Graph, st: &mut State) {
         .map(|(of, p)| p.table.is_none() && graph_of(g, *of).is_some_and(|h| h.nodes[p.nodes.clone()].iter().all(|n| matches!(n.block, Block::Embed(_)))))
         .collect();
     (st.rates, st.cross_s, st.guessed) = (guesses(&st.rows, &gather), GUESSED_CROSS_S, true);
+    st.last_hold = Some("the machine is too busy to time anything");
     eprintln!("[mummu] placement: the machine is too busy to time anything, the card is filled by size until it is quiet");
 }
 
@@ -1101,6 +1111,9 @@ fn write<T: serde::Serialize>(key: &str, v: &T) {
 pub fn limit(g: &mut Graph, most: u64) {
     with(g, |_, st| {
         if st.most != most {
+            if most == 0 {
+                st.last_hold = Some("the card is given to another program");
+            }
             // Whatever it amounts to, the next look is a full one.
             (st.most, st.looked) = (most, (u64::MAX, 0.0));
         }
@@ -1454,6 +1467,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         trial: None,
         still: 0,
         fresh: Fresh::default(),
+        last_hold: None,
     };
     st.open_levels();
     if crate::trace::on("place") {
@@ -2064,6 +2078,7 @@ pub fn hold(g: &Graph, on: bool) {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return };
     if on {
+        st.last_hold = Some("auto is timing arms");
         fold(pool.as_deref(), st);
     } else {
         st.say();
@@ -2146,6 +2161,7 @@ pub fn after_request(g: &mut Graph) -> bool {
                 eprintln!("[mummu] placement: tokens went from {:.1} to {:.1} ms, the move is undone", was * 1e3, now * 1e3);
                 served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
                 st.still = st.steps + plan::HORIZON as u64;
+                st.last_hold = Some("the last move made tokens slower and was undone");
                 st.say();
                 return trunk_held(st) != before;
             }
@@ -2537,6 +2553,61 @@ pub fn describe_placement(g: &Graph) -> Option<String> {
         st.predicted_s * 1e3,
         st.levels()
     ))
+}
+
+/// A graph's placement as numbers, for the serve status object: what the
+/// log line [`State::say`] prints, without having to read the log. Counts
+/// are of trunk parts and expert rows — the two things placed — on the
+/// accelerator against their totals; the rest run at home.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub arm: String,
+    /// The device is the host: only levels are planned.
+    pub hosted: bool,
+    pub parts_held: usize,
+    pub parts: usize,
+    pub rows_whole: usize,
+    pub rows: usize,
+    /// Experts of partial rows on the accelerator.
+    pub slots: usize,
+    /// Share of expert runs those rows serve.
+    pub hit_rate: f64,
+    /// Bytes of weights on the accelerator.
+    pub held_bytes: u64,
+    /// Bytes requests may need beside the weights.
+    pub reserve_bytes: u64,
+    /// Bytes the weights may take in all, from the card as it is now.
+    pub room_bytes: Option<u64>,
+    /// Bytes that have to stay free beside the weights now.
+    pub keep_free_bytes: Option<u64>,
+    /// The parts histogram: `(on the accelerator, level, parts)`.
+    pub levels: Vec<(bool, &'static str, usize)>,
+    /// Why placement last held still, if it ever has.
+    pub last_hold: Option<&'static str>,
+}
+
+/// The placement view of `g`; `None` when it was not placed.
+#[must_use]
+pub fn view(g: &Graph) -> Option<View> {
+    let slot = lock(g);
+    let st = slot.as_ref()?;
+    let (whole, rows, slots, hit) = st.rows_held();
+    Some(View {
+        arm: format!("{:?}", st.arm),
+        hosted: st.hosted(),
+        parts_held: st.parts_held(),
+        parts: st.parts.len(),
+        rows_whole: whole,
+        rows,
+        slots,
+        hit_rate: hit,
+        held_bytes: st.held_bytes(),
+        reserve_bytes: st.reserved(),
+        room_bytes: st.room(),
+        keep_free_bytes: st.keep_free(),
+        levels: st.level_counts(),
+        last_hold: st.last_hold,
+    })
 }
 
 /// Have every part of a graph on the host run at level `at`.
@@ -3010,6 +3081,7 @@ mod tests {
             trial: None,
             still: 0,
             fresh: Fresh::default(),
+            last_hold: None,
         }
     }
 

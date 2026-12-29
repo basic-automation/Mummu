@@ -1,0 +1,6 @@
+#!/bin/bash
+# b <cargo args...> : cargo through the queue, from my worktree, into my target folder; the log in log/b.log
+S=/home/physics515/Projects/mummu-scratch-keep/scratch/spline-select
+export CARGO_TARGET_DIR=/home/physics515/Projects/cargo-target-spline-select; cd /mnt/deepmem/Development/mummu-wt-spline-select || exit 1
+/home/physics515/Projects/mummu-scratch-keep/gate/mummu-build cargo "$@" > $S/log/b.log 2>&1; rc=$?
+grep -E "^error|^test result|panicked|FAILED|NOT RUN|behind|^  - " -A9 $S/log/b.log | grep -v "^\[mummu-gate" | head -${LINES_MAX:-60}; echo "rc=$rc"; exit $rc

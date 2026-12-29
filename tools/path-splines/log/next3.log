@@ -1,0 +1,69 @@
+[mac-run] job 1227-124753-spline-moe-2288797; it runs on if this is stopped (--stop, --wait)
+737 have no curve and stay; the middle original curve holds 41.2% of its neuron
+cu20: 15255 gone, 41.38%; 50.9% of the always-on part, 40.0% of the experts; by layer 41 41 43 42 40 40 41 44 40 44 41 40 39 40 42 41 44 41; 0 by no curve; nothing more fits; the furthest is 20% off; the middle curve holds 45.9% of its neuron; 1369s
+cu30: 20175 gone, 54.73%; 65.6% of the always-on part, 53.2% of the experts; by layer 50 52 54 53 53 54 55 58 55 59 56 53 54 55 57 56 58 54; 0 by no curve; nothing more fits; the furthest is 30% off; the middle curve holds 44.1% of its neuron; 2221s
+cu40: 24008 gone, 65.13%; 76.1% of the always-on part, 63.6% of the experts; by layer 57 60 64 62 64 63 66 68 67 70 67 65 66 66 67 66 69 63; 0 by no curve; nothing more fits; the furthest is 40% off; the middle curve holds 42.5% of its neuron; 3058s
+cu50: 26981 gone, 73.19%; 82.7% of the always-on part, 71.8% of the experts; by layer 62 66 72 69 73 72 75 76 76 78 76 73 73 74 76 75 77 73; 0 by no curve; nothing more fits; the furthest is 50% off; the middle curve holds 41.0% of its neuron; 3984s
+whole {'ARC-Easy': 91, 'ARC-Challenge': 89, 'MMLU': 86, 'MMLU-stop': 156, 'MMLU-fresh': 146} 219s
+cx1 {'ARC-Easy': 75, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 145, 'MMLU-fresh': 146} 185s
+cx2 {'ARC-Easy': 73, 'ARC-Challenge': 77, 'MMLU': 48, 'MMLU-stop': 134, 'MMLU-fresh': 146} 209s
+cx5 {'ARC-Easy': 72, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 143, 'MMLU-fresh': 149} 237s
+cx10 {'ARC-Easy': 73, 'ARC-Challenge': 68, 'MMLU': 70, 'MMLU-stop': 171, 'MMLU-fresh': 157} 201s
+cu20 {'ARC-Easy': 62, 'ARC-Challenge': 55, 'MMLU': 69, 'MMLU-stop': 157, 'MMLU-fresh': 145} 207s
+cu30 {'ARC-Easy': 69, 'ARC-Challenge': 57, 'MMLU': 65, 'MMLU-stop': 157, 'MMLU-fresh': 146} 171s
+cu40 {'ARC-Easy': 73, 'ARC-Challenge': 64, 'MMLU': 68, 'MMLU-stop': 157, 'MMLU-fresh': 149} 164s
+cu50 {'ARC-Easy': 74, 'ARC-Challenge': 78, 'MMLU': 76, 'MMLU-stop': 137, 'MMLU-fresh': 159} 141s
+layer-g20 {'ARC-Easy': 76, 'ARC-Challenge': 78, 'MMLU': 63, 'MMLU-stop': 132, 'MMLU-fresh': 157} 188s
+layer-g20-trained {'ARC-Easy': 92, 'ARC-Challenge': 88, 'MMLU': 84, 'MMLU-stop': 157, 'MMLU-fresh': 145} 232s
+layer-g35 {'ARC-Easy': 81, 'ARC-Challenge': 91, 'MMLU': 67, 'MMLU-stop': 153, 'MMLU-fresh': 160} 178s
+random-g20 {'ARC-Easy': 69, 'ARC-Challenge': 61, 'MMLU': 61, 'MMLU-stop': 158, 'MMLU-fresh': 155} 204s
+random-g35 {'ARC-Easy': 63, 'ARC-Challenge': 61, 'MMLU': 71, 'MMLU-stop': 153, 'MMLU-fresh': 160} 194s
+727 have no curve and stay; the middle original curve holds 38.5% of its neuron
+cpx1: 3987 gone, 10.82%; 0.0% of the always-on part, 12.4% of the experts; by layer 12 9 11 12 11 9 10 11 10 12 11 11 11 11 11 11 11 11; 0 by no curve; nothing more fits; the furthest is 0.996% off; the middle curve holds 40.8% of its neuron; 352s
+cpx2: 4379 gone, 11.88%; 0.0% of the always-on part, 13.6% of the experts; by layer 13 10 13 13 12 11 11 12 12 13 11 12 12 11 12 12 12 12; 0 by no curve; nothing more fits; the furthest is 2% off; the middle curve holds 40.2% of its neuron; 490s
+cpx5: 6413 gone, 17.40%; 0.0% of the always-on part, 19.9% of the experts; by layer 19 17 19 19 18 17 17 18 17 19 16 17 16 16 18 17 18 16; 0 by no curve; nothing more fits; the furthest is 5% off; the middle curve holds 38.9% of its neuron; 863s
+cpx10: 9466 gone, 25.68%; 0.0% of the always-on part, 29.3% of the experts; by layer 25 25 29 25 27 25 27 26 25 27 24 25 25 26 27 26 26 24; 0 by no curve; nothing more fits; the furthest is 10% off; the middle curve holds 39.1% of its neuron; 1341s
+cpx20: 14573 gone, 39.53%; 0.0% of the always-on part, 45.2% of the experts; by layer 36 38 43 38 41 39 40 40 39 42 39 37 38 41 42 41 41 37; 0 by no curve; nothing more fits; the furthest is 20% off; the middle curve holds 39.8% of its neuron; 1991s
+cpx30: 18565 gone, 50.36%; 0.0% of the always-on part, 57.6% of the experts; by layer 45 47 52 47 52 51 51 52 50 54 51 49 50 52 53 52 52 49; 0 by no curve; nothing more fits; the furthest is 30% off; the middle curve holds 39.4% of its neuron; 2631s
+cpx50: 24176 gone, 65.58%; 0.0% of the always-on part, 75.0% of the experts; by layer 57 60 65 61 66 65 66 69 67 70 68 65 65 67 69 67 68 64; 0 by no curve; nothing more fits; the furthest is 50% off; the middle curve holds 38.1% of its neuron; 3539s
+cpx1 {'ARC-Easy': 75, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 145, 'MMLU-fresh': 151} 218s
+cpx2 {'ARC-Easy': 75, 'ARC-Challenge': 73, 'MMLU': 53, 'MMLU-stop': 147, 'MMLU-fresh': 151} 208s
+cpx5 {'ARC-Easy': 73, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 146, 'MMLU-fresh': 148} 204s
+cpx10 {'ARC-Easy': 73, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 146, 'MMLU-fresh': 149} 168s
+cpx20 {'ARC-Easy': 73, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 146, 'MMLU-fresh': 148} 178s
+cpx30 {'ARC-Easy': 73, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 146, 'MMLU-fresh': 148} 157s
+cpx50 {'ARC-Easy': 73, 'ARC-Challenge': 73, 'MMLU': 54, 'MMLU-stop': 145, 'MMLU-fresh': 148} 177s
+cx5: 29799 neurons stay; before training: held-out KL 2.9833, same top token 39.3%; 13s
+cx5 step 1/300: KL 2.9207, layers' state 0.1246, 20.9s a step
+cx5 step 25/300: KL 0.5505, layers' state 0.0986, 7.5s a step
+cx5 step 50/300: KL 0.5004, layers' state 0.0638, 7.3s a step
+cx5 step 75/300: KL 0.3414, layers' state 0.0450, 7.0s a step
+cx5 step 100/300: KL 0.2179, layers' state 0.0441, 7.0s a step
+cx5 step 125/300: KL 0.3242, layers' state 0.0421, 7.2s a step
+cx5 step 150/300: KL 0.3740, layers' state 0.0420, 7.2s a step
+cx5 step 175/300: KL 0.1844, layers' state 0.0326, 7.1s a step
+cx5 step 200/300: KL 0.1855, layers' state 0.0347, 7.1s a step
+cx5 step 225/300: KL 0.1380, layers' state 0.0309, 7.1s a step
+cx5 step 250/300: KL 0.1428, layers' state 0.0314, 7.1s a step
+cx5 step 275/300: KL 0.2251, layers' state 0.0372, 7.1s a step
+cx5 step 300/300: KL 0.1124, layers' state 0.0309, 7.1s a step
+cx5: after 300 steps: held-out KL 0.3046, same top token 78.1%; 2144s
+cx10: 26356 neurons stay; before training: held-out KL 3.5367, same top token 27.4%; 13s
+cx10 step 1/300: KL 3.6835, layers' state 0.1723, 19.3s a step
+cx10 step 25/300: KL 0.7758, layers' state 0.1397, 7.4s a step
+cx10 step 50/300: KL 0.6738, layers' state 0.0809, 7.3s a step
+cx10 step 75/300: KL 0.4803, layers' state 0.0582, 7.1s a step
+cx10 step 100/300: KL 0.2981, layers' state 0.0586, 7.1s a step
+cx10 step 125/300: KL 0.4612, layers' state 0.0566, 7.1s a step
+cx10 step 150/300: KL 0.5085, layers' state 0.0567, 7.1s a step
+cx10 step 175/300: KL 0.2705, layers' state 0.0449, 7.1s a step
+cx10 step 200/300: KL 0.2769, layers' state 0.0469, 7.1s a step
+cx10 step 225/300: KL 0.1986, layers' state 0.0430, 7.1s a step
+cx10 step 250/300: KL 0.2115, layers' state 0.0432, 7.0s a step
+cx10 step 275/300: KL 0.3311, layers' state 0.0504, 6.9s a step
+cx10 step 300/300: KL 0.1573, layers' state 0.0425, 6.9s a step
+cx10: after 300 steps: held-out KL 0.4384, same top token 73.3%; 2085s
+[mac-run 17:11:45] starts again later: less than 20 GB free on the disk
+[mac-run 17:11:50] waits: less than 20 GB free on the disk
+737 have no curve and stay; the middle original curve holds 41.2% of its neuron
+[mac-run 17:23:01] exit 143 after 107 s

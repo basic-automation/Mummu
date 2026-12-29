@@ -14,10 +14,8 @@
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
-pub mod bits;
 pub mod hadamard;
 pub mod joint;
-pub mod scales;
 
 use mummu_num::f64_from_u64;
 

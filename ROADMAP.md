@@ -875,8 +875,8 @@
         *(2026-12-28, done: A weight's home is the host and the card holds a copy, so a native weight goes up from the mapped file in memory and comes back without an upload (`onboard/rehome.rs`, #163). Only files that keep several precisions still read the wanted level from the file.)*
         it from the array (~107 MB/s here) even when the same precision is already in host RAM; a
         host->card copy at PCIe speed would make improvements ~50x cheaper and change what (4) admits.
-      - [ ] **A `placement` view on `/logs`/status.** Placement is only visible as log lines; the status
-        *(2026-12-28, still open: No placement view was found in `status.rs` on main; what runs where is still only in log lines.)*
+      - [x] **A `placement` view on `/logs`/status.** Placement is only visible as log lines; the status
+        *(2026-12-28, done: The status object carries `placement` — trunk parts and expert rows per device, the parts histogram by level, card capacity/guard/residual, and the last hold reason, retained by the placement watch where the model is held so the poll never waits on the slot.)*
         object should carry layers-per-device, the parts histogram, capacity/guard/residual, and the last
         hold reason.
 - [ ] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is
@@ -1535,8 +1535,8 @@
       roofline speeds the width matters again. Next: lift the launcher's pin (auto races thread counts), then re-run `MUMMU_INSITU_REPORT=1` under real serve — with
       priority, contention and width ruled out or fixed, the remaining suspects for live 5.2 ms
       vs quiet 1.4-1.6 are wgpu-interleave effects the contender thread does not model.
-- [ ] **The scheduling/allocation library grew five planned-but-unwired solvers; wiring is
-  *(2026-12-28, still open: `choices` is the planner every placement uses and the governor, placement and prefill solvers were deleted (#154). `mummu-mix`'s `bits` and `scales` still have no caller outside their own crate: wire them or delete them.)*
+- [x] **The scheduling/allocation library grew five planned-but-unwired solvers; wiring is
+  *(2026-12-28, done: `choices` is the planner every placement uses, governor/placement/prefill were deleted (#154), and `mummu-mix`'s `bits` and `scales` — still callerless outside their crate — were deleted too; the code is in git history.)*
       measurement-gated.** *(2026-12-21: the user chose to use (2) `choices` in the one expert
       placement, with `prefill`'s memory formula moved into it, and to delete `governor`,
       `placement` and `prefill`, so (1) and (5) below are gone; auto measures thread counts and
@@ -1655,7 +1655,7 @@
       host head cheap enough that `admit_head` should price the split against whole layers
       first. KIVI-class 2-bit KV and per-head KV bit allocation: approximate levers, held per
       the specs' own gate ("no approximate spec on the default serve path until the exact ones
-      hold the budget gates") — `mummu-mix::bits` is the allocator ready for that day.
+      hold the budget gates") — `mummu-mix::bits` was the allocator ready for that day (deleted 2026-12-28 as callerless; in git history).
 
 ## Phases
 

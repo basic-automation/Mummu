@@ -1,0 +1,6 @@
+[mac-run] job 1227-074244-spline-moe-741777; it runs on if this is stopped (--stop, --wait)
+== check 07:42:45
+against the converter's numbers: same top token 128 of 128, log-probabilities 0.0010 apart on average, 0.0076 at most
+== patterns 07:43:03
+36864 neurons, 9216 tokens to fit and 3072 to judge on; an expert is chosen on 16.0% to 59.6% of the tokens; 0 giants stay, 46 stand in for nobody, 0 never fired; 34s
+[mac-run 07:43:39] exit 0 after 54 s
