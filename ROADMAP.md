@@ -9556,8 +9556,14 @@
   - [ ] **Decide: is the remaining risk accepted.** Until a model passed on three prompts, a wrong
     kept state could be used for one reply before a later check withdraws it. The user was asked
     whether "three" must mean three separate chats; no answer is recorded.
-  - [ ] **Programs that embed Mummu without its server.** They still run the check during a request,
+  - [x] **Programs that embed Mummu without its server.** They still run the check during a request,
     which matters for Tang. The idle step must be callable from the library.
+    *(2026-12-29) `reuse::Store::judge_idle(model, device)` is the library idle step: one call judges
+    one kept entry against its own prompt (same hit rule and verdict folding as the request path),
+    does nothing with nothing kept or a verdict reached, and returns the verdict so an embedder can
+    call it between requests until it settles. The parent item's server-side idle check is still
+    open; Tang calling this between requests is Tang's side. Same-entry repeats are weaker evidence
+    than separate chats, stated in the doc. Test written, not run (testing before release).*
 - [ ] **Measure follow-ups on the 35B models from the start of a chat.** After #263: 0.8 to 1.9 s
   once trusted against 9 to 33 s rereading, one chat of seven messages per model on a busy PC, 6 of
   6 answers right. Before the merges Qwen4 took 8.7 and 18.0 s. Repeat on a quiet PC. A second text
