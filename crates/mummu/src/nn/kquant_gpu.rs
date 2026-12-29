@@ -69,6 +69,7 @@ const fn code(kind: Kind) -> u32 {
         Kind::Q80 => 3,
         Kind::Q40 => 4,
         Kind::Q50 => 5,
+        Kind::Mxfp4 => 6,
     }
 }
 
@@ -143,6 +144,18 @@ fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
             words_into(&b[192..208], &mut to[1..5]); // scales (i8 x16)
             words_into(&b[128..192], &mut to[5..21]); // qh
             words_into(&b[0..128], &mut to[21..]); // ql
+        }
+        6 => {
+            // MXFP4 laid out as Q8_0's device block: the exponent's scale
+            // as f32 bits, then the 32 E2M1 values as i8 — the kernels
+            // read it exactly as code 3, at 36 device bytes for 17 on disk.
+            to[0] = crate::gguf::mxfp4_scale(b[0]).to_bits();
+            let mut v = [0u8; 32];
+            for (j, &c) in b[1..17].iter().enumerate() {
+                v[j] = crate::gguf::MXFP4_VALUES[usize::from(c & 0x0F)].cast_unsigned();
+                v[j + 16] = crate::gguf::MXFP4_VALUES[usize::from(c >> 4)].cast_unsigned();
+            }
+            words_into(&v, &mut to[1..]);
         }
         _ => {
             to[0] = f16_bits_to_f32_bits(&b[0..2]);
@@ -777,7 +790,7 @@ pub(super) mod cube_impl {
     /// 4`, as i8 in a word: how `Q8_0` has them, and `Q4_0` and `Q5_0` packed.
     #[cube]
     pub(in crate::nn) fn flat(w: &Tensor<u32>, blk: usize, t: usize, #[comptime] code: u32) -> u32 {
-        if comptime!(code == 3) {
+        if comptime!(code == 3 || code == 6) {
             w[blk + 1 + t]
         } else {
             // Low nibbles are values 0..16, high ones 16..32.
@@ -2147,6 +2160,7 @@ pub(crate) mod tests {
                 }
                 Kind::Q6K => b[208..210].copy_from_slice(&h(0.002)),
                 Kind::Q80 | Kind::Q40 | Kind::Q50 => b[0..2].copy_from_slice(&h(0.004)),
+                Kind::Mxfp4 => b[0] = 119,
             }
             bytes.extend(b);
         }
@@ -2200,7 +2214,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_half_matches_host_to_f16() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4] {
             let (out, inp) = (72, 512);
             let w = random_weight(kind, out, inp, 11 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2244,7 +2258,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_matches_host_decode() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4] {
             let (out, inp) = (40, 512);
             let w = random_weight(kind, out, inp, 7 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2487,7 +2501,7 @@ mod layout_tests {
 
     #[test]
     fn a_block_is_laid_out_as_the_kernels_read_it() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4] {
             let code = code(kind);
             let mut seed = 7u32;
             let b: Vec<u8> = (0..kind.block_bytes())
@@ -2504,6 +2518,14 @@ mod layout_tests {
                     [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
                 }
                 2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
+                6 => {
+                    let mut v = [0u8; 32];
+                    for (j, &c) in b[1..17].iter().enumerate() {
+                        v[j] = crate::gguf::MXFP4_VALUES[usize::from(c & 0x0F)].cast_unsigned();
+                        v[j + 16] = crate::gguf::MXFP4_VALUES[usize::from(c >> 4)].cast_unsigned();
+                    }
+                    [vec![crate::gguf::mxfp4_scale(b[0]).to_bits()], words(&v)].concat()
+                }
                 _ => [vec![f(&b[0..2])], words(&b[2..])].concat(),
             };
             let mut got = vec![0; block_words(code)];
@@ -2516,7 +2538,7 @@ mod layout_tests {
     #[test]
     #[ignore = "a measurement"]
     fn how_fast_a_block_is_laid_out() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4] {
             let (code, n) = (code(kind), 4096);
             let b = vec![0x35u8; n * kind.block_bytes()];
             let mut to = vec![0u32; n * block_words(code)];

@@ -263,7 +263,7 @@ impl Mat {
     fn precision(&self) -> crate::pack::Precision {
         use crate::pack::Precision as P;
         match self {
-            Self::Blocks(w) if matches!(w.kind, Kind::Q4K | Kind::Q5K) => P::Q4,
+            Self::Blocks(w) if matches!(w.kind, Kind::Q4K | Kind::Q5K | Kind::Mxfp4) => P::Q4,
             Self::Blocks(_) => P::Q8,
             Self::Floats(_) => P::F32,
         }
@@ -965,7 +965,7 @@ pub(crate) mod tests {
         BF16,
         F32,
     }
-    pub(crate) const ALL: [Stored; 8] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::Blocks(Kind::Q40), Stored::Blocks(Kind::Q50), Stored::F16, Stored::BF16, Stored::F32];
+    pub(crate) const ALL: [Stored; 9] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::Blocks(Kind::Q40), Stored::Blocks(Kind::Q50), Stored::Blocks(Kind::Mxfp4), Stored::F16, Stored::BF16, Stored::F32];
 
     impl Stored {
         const fn block(self) -> usize {

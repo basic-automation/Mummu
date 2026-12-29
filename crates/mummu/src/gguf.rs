@@ -222,6 +222,10 @@ pub enum GgmlType {
     /// `PTQ1_0`: five base-3 trits per byte, scale per 128 (Prism-private id
     /// 143, 1.75 bits/weight — `TQ1_0`'s packing at group 128, not 256).
     Ptq10,
+    /// `MXFP4`: OCP microscaling FP4 — 32 E2M1 codes (nibbles, byte `j`
+    /// holding elements `j` and `j + 16`) under one E8M0 exponent byte,
+    /// 17 bytes a block (ggml id 39; what gpt-oss ships its experts in).
+    Mxfp4,
 }
 
 /// Prints [`GgmlType::canonical_name`], so every `{dtype:?}` diagnostic names
@@ -270,6 +274,7 @@ impl GgmlType {
             Self::Q20 => "Q2_0",
             Self::Pq20 => "PQ2_0",
             Self::Ptq10 => "PTQ1_0",
+            Self::Mxfp4 => "MXFP4",
         }
     }
 
@@ -301,6 +306,7 @@ impl GgmlType {
             42 => Self::Q20,
             142 => Self::Pq20,
             143 => Self::Ptq10,
+            39 => Self::Mxfp4,
             _ => return None,
         };
         Some(ty)
@@ -311,7 +317,7 @@ impl GgmlType {
     pub const fn block_size(self) -> u64 {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q40 | Self::Q41 | Self::Q50 | Self::Q51 | Self::Q80 | Self::Q81 | Self::Iq4Nl => {
+            Self::Q40 | Self::Q41 | Self::Q50 | Self::Q51 | Self::Q80 | Self::Q81 | Self::Iq4Nl | Self::Mxfp4 => {
                 32
             }
             Self::Q20 => 64,
@@ -357,6 +363,7 @@ impl GgmlType {
             Self::Iq2S => 82,   // f16 d + 64 B qs(idx lo + signs) + 8 B qh + 8 B scales
             Self::Iq3Xxs => 98, // f16 d + 64 B idx + 32 B (scale|signs) words
             Self::Ptq10 => 28,  // 24 B qs (5 trits/byte) + 2 B qh (4 trits/byte) + f16 d
+            Self::Mxfp4 => 17,  // E8M0 exponent byte + 16 B nibbles
         }
     }
 
@@ -1227,6 +1234,7 @@ fn dequantize_serial(dtype: GgmlType, bytes: &[u8]) -> Result<Vec<f32>, String> 
             GgmlType::Q20 => dequant_q2_slots(block, 64, &mut out),
             GgmlType::Pq20 => dequant_q2_slots(block, 128, &mut out),
             GgmlType::Ptq10 => dequant_ptq1_0(block, &mut out),
+            GgmlType::Mxfp4 => dequant_mxfp4(block, &mut out),
             other => return Err(format!("dequant for {other:?} is not implemented yet")),
         }
     }
@@ -1249,6 +1257,39 @@ fn dequant_q1_0(block: &[u8], out: &mut Vec<f32>) {
             out.push(if (byte >> bit) & 1 == 1 { d } else { -d });
         }
     }
+}
+
+/// The whole numbers an `MXFP4` nibble stands for: the E2M1 grid
+/// `{0, ½, 1, 1½, 2, 3, 4, 6}` doubled, sign in the top bit (ggml's
+/// `kvalues_mxfp4`). Whole numbers, so the native kernels dot them as i8
+/// like the other flat kinds and the doubling folds into the scale.
+pub(crate) const MXFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// An `MXFP4` block's scale from its E8M0 exponent byte: `2^(e−128)`,
+/// ggml's `ggml_e8m0_to_fp32_half` (the −128, not the format's −127,
+/// because [`MXFP4_VALUES`] is the E2M1 grid doubled). The two smallest
+/// exponents land in the subnormals; 255 is ggml's `2^127`, not the OCP
+/// NaN — a GGUF file's bytes mean what ggml reads them as.
+pub(crate) fn mxfp4_scale(e: u8) -> f32 {
+    let bits = match e {
+        0 => 0x0020_0000,
+        1 => 0x0040_0000,
+        _ => u32::from(e - 1) << 23,
+    };
+    f32::from_bits(bits)
+}
+
+/// `MXFP4`: exponent byte + 16 nibble bytes, byte `j` holding elements
+/// `j` (low) and `j + 16` (high); `x = scale · MXFP4_VALUES[code]`.
+fn dequant_mxfp4(block: &[u8], out: &mut Vec<f32>) {
+    assert_eq!(block.len(), 17, "MXFP4 block is 17 bytes");
+    let d = mxfp4_scale(block[0]);
+    let mut v = [0f32; 32];
+    for (j, &c) in block[1..17].iter().enumerate() {
+        v[j] = d * f32::from(MXFP4_VALUES[usize::from(c & 0x0F)]);
+        v[j + 16] = d * f32::from(MXFP4_VALUES[usize::from(c >> 4)]);
+    }
+    out.extend_from_slice(&v);
 }
 
 /// `Q2_0` (64 elements) and `PQ2_0` (128): f16 scale + 2-bit code slots, four
@@ -2272,6 +2313,31 @@ pub(crate) mod tests {
         assert_eq!(out[32], -32.0);
         // Zero scale zeroes the value even though q3 = −32.
         assert_eq!(out[64], 0.0);
+    }
+
+    #[test]
+    fn mxfp4_block_matches_hand_computation() {
+        // Exponent 128: scale 2^(128-128) = 1, so values are the table.
+        let mut block = vec![0u8; 17];
+        block[0] = 128;
+        block[1] = 0xF7; // element 0: code 7 -> 12; element 16: code 15 -> -12
+        block[2] = 0x91; // element 1: code 1 -> 1; element 17: code 9 -> -1
+        block[3] = 0x88; // both halves code 8 -> -0
+        let out = dequantize(GgmlType::Mxfp4, &block).unwrap();
+        assert_eq!(out.len(), 32);
+        assert_eq!((out[0], out[16], out[1], out[17]), (12.0, -12.0, 1.0, -1.0));
+        assert_eq!(out[2], 0.0);
+        // Every code at scale 1, and the exponent edges ggml defines.
+        for code in 0..16u8 {
+            block[1] = code;
+            let out = dequantize(GgmlType::Mxfp4, &block).unwrap();
+            assert_eq!(out[0], f32::from(MXFP4_VALUES[usize::from(code)]), "code {code}");
+        }
+        assert_eq!(mxfp4_scale(127), 0.5);
+        assert_eq!(mxfp4_scale(2), f32::from_bits(1 << 23));
+        assert_eq!(mxfp4_scale(1), f32::from_bits(0x0040_0000));
+        assert_eq!(mxfp4_scale(0), f32::from_bits(0x0020_0000));
+        assert_eq!(GgmlType::from_id(39), Some(GgmlType::Mxfp4));
     }
 
     #[test]
