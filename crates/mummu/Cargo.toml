@@ -46,10 +46,19 @@ cuda = ["burn/cuda", "dep:cudarc"]
 # (`backend::gpu_race`). Off by default: building it needs a ROCm install.
 rocm = ["burn/rocm"]
 jinja-template = ["dep:hf-chat-template"]
+# Converting a dense model into a mixture of experts (crate::convert): trains
+# the router and the experts by back-propagation, so it needs burn's autodiff
+# and optimisers. Off by default: nothing that runs a model needs either.
+convert = ["burn/optim"]
 # Render `prof`'s folded stacks to flame-graph SVGs (pulls inferno, the pure
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
 flamegraph = ["dep:inferno"]
+# ONNX import front end (crate::onnx): parse an .onnx graph, extract its
+# initializer weights, refuse unsupported ops by name. No new dependency
+# (protobuf wire format read directly); off by default until a converter
+# or interpreter consumes it.
+onnx = []
 # Random-weight toy models of every family, for other crates' tests.
 toy-models = []
 
@@ -139,3 +148,71 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 # Imports host memory into Vulkan (examples/device-throughput.rs); the version
 # wgpu-hal builds on, so its handles are the same types.
 ash = { version = "0.38", default-features = false }
+
+# Needs the conversion (crate::convert), which is off by default.
+[[example]]
+name = "convert-teacher"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-train"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-judge"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-write"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-data"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-gap"
+required-features = ["convert"]
+
+[[example]]
+name = "dump-hf"
+
+[[example]]
+name = "convert-whisper-judge"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-whisper-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-whisper-write"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-check"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-write"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-rank-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-rank-judge"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-search-write"
+required-features = ["convert"]

@@ -2092,7 +2092,7 @@ fn token_bytes_for(source: &SourceId, model: &str, tok: &Tokenizer) -> Arc<mummu
 /// Overlapping requests combine via `fetch_max`, and the drop falls back to
 /// the safe env default.
 fn head_k_for(req: &GenerationRequest<'_>) -> usize {
-    match req.format {
+    match &req.format {
         Some(_) => CONSTRAINED_HEAD_K,
         None if req.opts.temperature == 0.0 => 1,
         None => req.opts.top_k,
@@ -2155,10 +2155,16 @@ fn prepare(
 ) -> Result<Prepared, ChatError> {
     let spec = req.spec;
     let prompt_ids = encode_prompt(tok, prompt)?;
-    let constraint = req.format.map(|f| match f {
+    let constraint = req.format.as_ref().map(|f| match f {
         crate::OutputFormat::Json => Box::new(mummu::constrain::JsonConstraint::new(
             token_bytes_for(source, &spec.name, tok),
         )) as Box<dyn mummu::constrain::Constraint>,
+        crate::OutputFormat::JsonSchema(schema) => {
+            Box::new(mummu::constrain::SchemaConstraint::new(
+                token_bytes_for(source, &spec.name, tok),
+                std::sync::Arc::clone(schema),
+            )) as Box<dyn mummu::constrain::Constraint>
+        }
     });
     Ok(Prepared {
         prompt_ids,
@@ -2416,11 +2422,18 @@ async fn generate_on(
     let _head_k = mummu::flex::head::RequestTopK::set(head_k_for(req));
     // The grammar, if one was asked for. Held here so it outlives the
     // borrow the decode loop takes on it.
-    let mut constraint = req.format.map(|f| match f {
-        crate::OutputFormat::Json => {
-            mummu::constrain::JsonConstraint::new(token_bytes_for(&m.source, &spec.name, &m.tokenizer))
-        }
-    });
+    let mut constraint: Option<Box<dyn mummu::constrain::Constraint>> =
+        req.format.as_ref().map(|f| match f {
+            crate::OutputFormat::Json => Box::new(mummu::constrain::JsonConstraint::new(
+                token_bytes_for(&m.source, &spec.name, &m.tokenizer),
+            )) as Box<dyn mummu::constrain::Constraint>,
+            crate::OutputFormat::JsonSchema(schema) => {
+                Box::new(mummu::constrain::SchemaConstraint::new(
+                    token_bytes_for(&m.source, &spec.name, &m.tokenizer),
+                    std::sync::Arc::clone(schema),
+                )) as Box<dyn mummu::constrain::Constraint>
+            }
+        });
     let vision_started = Instant::now();
     let placed = encode_images(m, req, device, &prompt_ids)?;
     let vision_ms = if req.images.is_empty() {
@@ -2477,7 +2490,7 @@ async fn generate_on(
     };
     let constraint = constraint
         .as_mut()
-        .map(|c| c as &mut dyn mummu::constrain::Constraint);
+        .map(|c| &mut **c as &mut dyn mummu::constrain::Constraint);
     // Stopped before its next forward once the client hangs up — between the
     // prompt's chunks too, where there is no token to break on.
     let on_token = Cancellable {

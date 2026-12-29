@@ -39,7 +39,8 @@ const LOAD_BUDGET_SECS: f64 = 300.0;
             and ~28 GB of scratch disk beside the gguf"]
 async fn olmoe_moe_cpu_decode_stays_inside_its_budget() {
     let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF_PATH").map(PathBuf::from) else {
-        panic!("set MUMMU_OLMOE_GGUF_PATH to the OLMoE-1B-7B q4_k_m gguf");
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF_PATH to the OLMoE-1B-7B q4_k_m gguf");
+        return;
     };
     assert!(
         path.is_file(),

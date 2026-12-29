@@ -22,6 +22,7 @@ pub mod build;
 pub mod diag;
 pub mod features;
 pub mod fires;
+pub mod gptq;
 pub mod hf;
 pub(crate) mod ir;
 pub mod knobs;

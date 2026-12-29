@@ -174,15 +174,17 @@ const feed = $("feed");
 // showing lines the server has already forgotten, and a browser tab left open
 // for a week would grow without bound.
 //
-// TWO caps, like the server's two rings, and for the same reason. One cap over
-// every row lets the hidden health/poll rows push the visible ones off the top:
-// production polls ~360 times an hour, so a tab left open overnight would trim
-// away the very cold load it was left open to show, to make room for rows
-// nobody could see. Taken from each response (`capacity`, `quiet_capacity`),
-// so the page follows the server instead of a copy of its numbers; these are
-// only the values until the first answer arrives.
+// THREE caps, like the server's three rings, and for the same reason. One cap
+// over every row lets the hidden health/poll rows push the visible ones off
+// the top: production polls ~360 times an hour, so a tab left open overnight
+// would trim away the very cold load it was left open to show, to make room
+// for rows nobody could see — and a scanner sweep would do the same with
+// error rows. Taken from each response (`capacity`, `quiet_capacity`,
+// `error_capacity`), so the page follows the server instead of a copy of its
+// numbers; these are only the values until the first answer arrives.
 let maxRows = 2000;       // main ring: server output and loud requests
 let maxQuietRows = 500;   // quiet ring: health and monitor polls
+let maxErrorRows = 500;   // error ring: 4xx/5xx request entries
 // Never faster than this, whatever happens — a log reader must not be able to
 // cost the server more than the thing it is watching.
 const MIN_POLL_MS = 1000;
@@ -230,27 +232,38 @@ for (const el of ["source", "search", "quiet"]) $(el).addEventListener("input", 
 
 function toBottom() { feed.scrollTop = feed.scrollHeight; }
 
-// Cap the LINES, not every child — and the quiet ones on a count of their own.
+// Cap the LINES, not every child — and each ring's rows on a count of their
+// own.
 //
-// A gap marker only ever appears in front of a full ring's worth of lines —
-// that is what "the ring overran" means — so a cap that counted markers too
-// would trim away the confession along with the lines it was confessing
-// about, every single time. Counting rows keeps the newest marker pinned at
-// the top where it belongs; older ones reach the front as the rows ahead of
-// them go, and are dropped there, annotating nothing.
+// Each class is trimmed oldest first, wherever its rows sit, and only against
+// its own cap. Trimming loud rows from the front of the feed used to take
+// whatever sat ahead of them with it — after a main-ring overrun that meant
+// the quiet rows in front of the trimmed loud ones, so the "show health/poll
+// traffic" view lost its probe history until a reload, for no reason the
+// reader could see. No class's trim may now spend another class's rows.
 //
-// Quiet rows are trimmed first, oldest first, wherever they sit, and only
-// against their own cap, so they never cost a visible row its place. Loud rows
-// are then trimmed from the front exactly as before, and anything sitting ahead
-// of a trimmed row (an older quiet row, a spent marker) goes with it.
+// Gap markers are not rows and no cap counts them: a marker only ever appears
+// in front of a full ring's worth of lines, so counting it would trim away
+// the confession along with the lines it was confessing about. A marker
+// whose following rows have all been trimmed annotates nothing and goes; of
+// markers stacked at the top only the newest stays, pinned where it belongs.
 function trim() {
-  const quiet = feed.querySelectorAll(".row.quiet");
-  for (let i = 0; i < quiet.length - maxQuietRows; i++) quiet[i].remove();
-  let lines = feed.querySelectorAll(".row:not(.quiet)").length;
-  while (lines > maxRows && feed.firstElementChild) {
-    const first = feed.firstElementChild;
-    if (first.classList.contains("row") && !first.classList.contains("quiet")) lines--;
-    feed.removeChild(first);
+  const cap = (selector, max) => {
+    const rows = feed.querySelectorAll(selector);
+    for (let i = 0; i < rows.length - max; i++) rows[i].remove();
+  };
+  cap(".row.quiet", maxQuietRows);
+  cap(".row.erring", maxErrorRows);
+  cap(".row:not(.quiet):not(.erring)", maxRows);
+  // Spent markers: stacked at the top, keep the last; trailing, drop.
+  while (feed.children.length > 1
+      && feed.firstElementChild.classList.contains("gap")
+      && feed.children[1].classList.contains("gap")) {
+    feed.removeChild(feed.firstElementChild);
+  }
+  while (feed.lastElementChild && feed.lastElementChild.classList.contains("gap")
+      && !feed.querySelector(".row")) {
+    feed.removeChild(feed.lastElementChild);
   }
 }
 
@@ -258,7 +271,11 @@ function addRow(line) {
   const empty = $("empty");
   if (empty) empty.remove();
   const row = document.createElement("div");
-  row.className = "row lvl-" + line.level + (line.quiet ? " quiet" : "");
+  // An error RESPONSE — the server's error ring — is a request entry with a
+  // 4xx/5xx level, never captured output: the same rule the server routes by,
+  // so this page's caps and its rings stay in step.
+  const erring = !line.quiet && line.source !== "server" && line.level !== "info";
+  row.className = "row lvl-" + line.level + (line.quiet ? " quiet" : "") + (erring ? " erring" : "");
   row.dataset.source = line.source;
   row.dataset.quiet = line.quiet ? "1" : "0";
   row.dataset.text = String(line.text).toLowerCase();
@@ -452,7 +469,7 @@ const bar = (() => {
       // And "error" — in red — when the GPU backend failed and nothing has
       // loaded cleanly since: the phase v0.3.1 reported as "ready".
       label.textContent = st.phase === "error"
-        ? `error — the GPU backend failed; ${recoveryText(st.error)}`
+        ? `error — ${st.error && st.error.device ? st.error.device : "the GPU backend"} failed; ${recoveryText(st.error)}`
         : st.phase === "ready"
           ? (st.model ? `ready — ${st.model}` : "ready")
           : "idle";
@@ -519,11 +536,11 @@ let inflight = false;
 // How many times one poll may immediately continue itself.
 //
 // The server bounds ONE response's size (see MAX_PAGE_BYTES) and its length
-// (`limit` is clamped to the main ring, and a full read of both rings is up to
-// one quiet ring longer), so a bootstrap can come back in chunks. Following
-// them here keeps the reader's experience what it was — the page fills in one
-// go — instead of a chunk per second. Sixteen covers both rings full even if
-// every server line is at the truncation limit, and it is a ceiling rather
+// (`limit` is clamped to the main ring, and a full read of all three rings is
+// up to two side rings longer), so a bootstrap can come back in chunks.
+// Following them here keeps the reader's experience what it was — the page
+// fills in one go — instead of a chunk per second. Sixteen covers all three
+// rings full even if every server line is at the truncation limit, and it is a ceiling rather
 // than a condition, so a server that answered "more" forever could not spin
 // this.
 const MAX_CATCHUP = 16;
@@ -552,6 +569,7 @@ async function poll() {
   // defaults then rather than cap at `undefined`.
   if (page.capacity > 0) maxRows = page.capacity;
   if (page.quiet_capacity > 0) maxQuietRows = page.quiet_capacity;
+  if (page.error_capacity > 0) maxErrorRows = page.error_capacity;
   // Drawn before the lines: on a cold load the bar is what the reader is
   // watching, and it must not wait behind up to 2000 rows being built.
   bar.render(page.status);
@@ -560,9 +578,10 @@ async function poll() {
   // is the new process's startup, the thing you restarted it to watch.
   if (page.cursor < cursor) addNote("⋯ server restarted — the log resumes from the start of the new process ⋯");
   // A gap is what the server SAYS was lost — `dropped` — and never a jump in
-  // seq. Quiet lines age out of their own smaller ring, so consecutive lines
-  // in a merged read routinely skip seqs that nobody was missing; and quiet
-  // evictions are not in `dropped` at all, so a marker here is always a
+  // seq. Quiet and error lines age out of their own smaller rings, so
+  // consecutive lines in a merged read routinely skip seqs that nobody was
+  // missing; and side-ring evictions are not in `dropped` at all, so a
+  // marker here is always a
   // marker for lines this page would have shown.
   if (page.dropped > 0) {
     const n = page.dropped;
@@ -578,7 +597,8 @@ async function poll() {
   updateCounts();
   if (stick) toBottom();
   $("cursorinfo").textContent = `seq ${page.newest} / ring ${page.capacity}`
-    + (page.quiet_capacity ? ` + ${page.quiet_capacity} quiet` : "");
+    + (page.quiet_capacity ? ` + ${page.quiet_capacity} quiet` : "")
+    + (page.error_capacity ? ` + ${page.error_capacity} errors` : "");
   // The server stopped this page early (on `limit` or on its byte budget) and
   // is holding more. Told, rather than re-derived from the cursor.
   return page.more === true;

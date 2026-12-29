@@ -745,38 +745,55 @@ pub async fn embed(ask: EmbedAsk, cancel: Arc<AtomicBool>) -> Result<Embedded, F
                 e.dims()
             )));
         }
-        let mut vectors = Vec::with_capacity(ask.inputs.len());
+        // Batched through the trunk (one padded forward a group of
+        // inputs), a chunk at a time so a cancelled request stops
+        // between chunks. Order is the request's, whatever the grouping.
+        let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(ask.inputs.len());
         let mut tokens = 0;
-        for input in &ask.inputs {
+        for chunk in ask.inputs.chunks(64) {
             if cancel.load(SeqCst) {
                 return Err(Failure::server("cancelled"));
             }
-            let (mut vector, n, truncated) = match input {
-                Input::Text(t) => {
-                    let text = match ask.kind {
+            let texts: Vec<String> = chunk
+                .iter()
+                .map(|input| match input {
+                    Input::Text(t) => match ask.kind {
                         Some(k) => e.prompted(t, k, ask.instruction.as_deref()),
                         None => t.clone(),
-                    };
-                    let out = block_on(e.embed_prompted(&text, device)).map_err(Failure::server)?;
-                    (out.vector, out.tokens, out.truncated)
+                    },
+                    Input::Ids(_) => String::new(),
+                })
+                .collect();
+            let text_refs: Vec<&str> = chunk.iter().zip(&texts).filter(|(input, _)| matches!(input, Input::Text(_))).map(|(_, t)| t.as_str()).collect();
+            let id_refs: Vec<&[u32]> = chunk
+                .iter()
+                .filter_map(|input| match input {
+                    Input::Ids(ids) => Some(ids.as_slice()),
+                    Input::Text(_) => None,
+                })
+                .collect();
+            let mut embedded = block_on(e.embed_many(&text_refs, device)).map_err(Failure::server)?.into_iter();
+            let mut by_ids = block_on(e.embed_ids_many(&id_refs, device)).map_err(Failure::server)?.into_iter();
+            for input in chunk {
+                let (mut vector, n, truncated) = match input {
+                    Input::Text(_) => {
+                        let out = embedded.next().expect("one embedding a text");
+                        (out.vector, out.tokens, out.truncated)
+                    }
+                    Input::Ids(ids) => (by_ids.next().expect("one embedding an id list"), ids.len().min(e.max_tokens()), ids.len() > e.max_tokens()),
+                };
+                if truncated && !ask.truncate {
+                    return Err(Failure::bad(format!(
+                        "input length exceeds the context length ({} tokens)",
+                        e.max_tokens()
+                    )));
                 }
-                Input::Ids(ids) => {
-                    let n = ids.len().min(e.max_tokens());
-                    let v = block_on(e.embed_ids(ids, device)).map_err(Failure::server)?;
-                    (v, n, ids.len() > e.max_tokens())
+                if let Some(d) = ask.dimensions {
+                    shorten(&mut vector, d);
                 }
-            };
-            if truncated && !ask.truncate {
-                return Err(Failure::bad(format!(
-                    "input length exceeds the context length ({} tokens)",
-                    e.max_tokens()
-                )));
+                tokens += n;
+                vectors.push(vector);
             }
-            if let Some(d) = ask.dimensions {
-                shorten(&mut vector, d);
-            }
-            tokens += n;
-            vectors.push(vector);
         }
         Ok((vectors, tokens))
     })

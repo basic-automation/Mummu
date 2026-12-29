@@ -1171,10 +1171,14 @@ fn replayed_calls<'de, D: serde::Deserializer<'de>>(
 /// Before this existed, `format` was parsed by nobody: serde dropped the
 /// unknown field and the request generated ordinary prose. A client asking
 /// for JSON got prose, its parse failed, and nothing anywhere said why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum OutputFormat {
     /// A single JSON object or array, enforced token by token.
     Json,
+    /// A JSON document satisfying this schema, enforced token by token.
+    /// Compiled at request translation, where an unsupported keyword can
+    /// still be refused by name in the surface's own error shape.
+    JsonSchema(std::sync::Arc<mummu::constrain::Schema>),
 }
 
 #[derive(Deserialize, Default)]
@@ -2042,6 +2046,72 @@ mod tests {
         server.abort();
     }
 
+    /// An open WebSocket chat counts as in flight until its final frame, so
+    /// an exiting process waits for the error frame it owes the socket —
+    /// the hold native SSE and both shim paths have, pinned here for the
+    /// transport the UI actually uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_websocket_chat_counts_as_in_flight_until_its_final_frame() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        static RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        let stalls: fn(&ChatRequest) -> Result<ChatStream, Rejection> = |_| {
+            Ok(spawn_chat("m".into(), false, |_sink| async move {
+                RELEASE.notified().await;
+                Ok(engine::ChatResult {
+                    text: String::new(),
+                    tokens: 0,
+                    device: "test",
+                    elapsed_ms: 0,
+                    timings: trace::Timings::default(),
+                    tool_calls: Vec::new(),
+                    finish: mummu::decode::Finish::Eos,
+                })
+            }))
+        };
+        let _serial = progress_serial().await;
+        assert_eq!(recovery::in_flight(), 0);
+        let app = Router::new().route(
+            "/ws",
+            get(move |up: axum::extract::ws::WebSocketUpgrade| async move {
+                up.on_upgrade(move |socket| async move {
+                    let _ = drive_chat_ws(socket, stalls).await;
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("connect");
+        ws.send(Message::Text(
+            r#"{"model": "m", "messages": [{"role": "user", "content": "hi"}]}"#.into(),
+        ))
+        .await
+        .expect("send");
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            recovery::in_flight(),
+            1,
+            "an open WebSocket chat is not counted — an exit would not wait for it"
+        );
+        RELEASE.notify_one();
+        // Read to the close: the final frame, then the socket ends.
+        while let Some(Ok(message)) = ws.next().await {
+            if let Message::Text(text) = message {
+                let frame: serde_json::Value =
+                    serde_json::from_str(text.as_str()).expect("JSON frame");
+                assert_eq!(frame["type"], json!("done"), "{frame}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(recovery::in_flight(), 0, "and it is released at the end");
+        server.abort();
+    }
+
     /// The UI's transport. A GPU failure arrives as an error frame on the
     /// socket before it closes — never as a socket that simply closes, which
     /// is what the chat page drew as an empty bubble.
@@ -2138,6 +2208,35 @@ mod tests {
             .find(|l| l.starts_with("default ="))
             .expect("a default feature list");
         assert!(!default.contains("fault-injection"), "{default}");
+    }
+
+    /// The two production call sites the self-restart hangs on, pinned in
+    /// the shipped source: deleting either left the whole suite green
+    /// while production lost the restart. The binary must declare itself
+    /// supervised, and `serve_on` must install the panic hook before
+    /// anything can touch a device.
+    #[test]
+    fn production_wires_the_supervisor_and_the_panic_hook() {
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("mummu_serve::recovery::supervised(&root)"),
+            "main.rs no longer declares the process supervised — no self-restart in production"
+        );
+        let lib = include_str!("lib.rs");
+        let serve_on = lib
+            .split("pub async fn serve_on")
+            .nth(1)
+            .expect("serve_on exists");
+        let hook = serve_on
+            .find("recovery::install_panic_hook()")
+            .expect("serve_on installs the panic hook");
+        let device_work = serve_on
+            .find("engine::spawn_host_pressure_watch()")
+            .expect("serve_on starts the watchers");
+        assert!(
+            hook < device_work,
+            "serve_on touches the engine before the panic hook is installed"
+        );
     }
 
     /// POST to a router served on a real socket; the status line's code.
@@ -2255,8 +2354,10 @@ mod tests {
         }
         for (name, html) in [("ui.html", UI_HTML), ("logs.html", LOGS_HTML)] {
             assert!(
-                html.contains("`error — the GPU backend failed; ${recoveryText(st.error)}`"),
-                "{name}'s error label ignores error.recovery"
+                html.contains(
+                    "`error — ${st.error && st.error.device ? st.error.device : \"the GPU backend\"} failed; ${recoveryText(st.error)}`"
+                ),
+                "{name}'s error label ignores error.recovery or names the GPU for a host failure"
             );
             for fixed in [
                 "failed; the next request loads the model again\"",
@@ -2284,6 +2385,35 @@ mod tests {
         assert!(
             !UI_HTML.contains("body.innerHTML += `<div class=\"err\">"),
             "a server message reached innerHTML"
+        );
+    }
+
+    /// Documents attach accepts PDF and DOCX, not just text: the picker
+    /// offers them, extraction runs on the page (the files never leave it),
+    /// and a file with no extractable text is refused by name with the
+    /// reason, never attached as binary noise.
+    #[test]
+    fn documents_attach_extracts_pdf_and_docx_on_the_page() {
+        assert!(
+            UI_HTML.contains("accept=\".pdf,.docx,.txt,"),
+            "the document picker does not offer PDF/DOCX"
+        );
+        for needle in [
+            "async function documentText(f) {",
+            "async function docxText(buf) {",
+            "async function pdfText(buf) {",
+            "new DecompressionStream(format)",
+            "word/document.xml",
+            "beginbfchar",
+            "no extractable text (scanned or image PDF?)",
+            "refused.push(`${f.name} (${err.message})`)",
+        ] {
+            assert!(UI_HTML.contains(needle), "ui.html is missing {needle}");
+        }
+        // Extraction is client-side: no upload endpoint is called for it.
+        assert!(
+            !UI_HTML.contains("/api/extract"),
+            "document extraction left the page"
         );
     }
 }

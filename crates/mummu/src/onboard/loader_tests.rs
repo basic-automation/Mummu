@@ -1559,7 +1559,11 @@ fn stored_limits(path: &std::path::Path) -> (f64, f64) {
 #[ignore = "needs a converted model and its reference"]
 fn a_converted_model_is_what_its_converter_says() {
     use super::rehome;
-    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_SPLIT_GGUF").expect("MUMMU_SPLIT_GGUF"));
+    let Some(path) = std::env::var_os("MUMMU_SPLIT_GGUF").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_SPLIT_GGUF to a converted model file");
+        return;
+    };
+    assert!(path.is_file(), "MUMMU_SPLIT_GGUF is not a file: {}", path.display());
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path.with_extension("reference.json")).unwrap()).unwrap();
     let ids: Vec<u32> = json["ids"].as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect();
     let top: Vec<Vec<(usize, f64)>> = json["top8_next"]
@@ -2284,7 +2288,8 @@ fn letters(text: &str) -> Vec<u32> {
 /// expert on or two of four, gated or not, at widths of their own; what the
 /// header says of prompts, norm, pooling and length is done, and what it does
 /// not say is as it always was. Texts of other lengths beside it change
-/// nothing: each runs alone, so nothing is padded.
+/// nothing: batched together, padding masked, each vector is the one it
+/// gets alone.
 #[test]
 fn an_embedders_file_is_what_its_numbers_and_its_header_say() {
     use crate::embed::{Embedder, TextKind};
@@ -2324,6 +2329,15 @@ fn an_embedders_file_is_what_its_numbers_and_its_header_say() {
             for kind in [TextKind::Query, TextKind::Document] {
                 near(what, &e, text, kind, &unit(&want));
             }
+        }
+        // The batch is the singles: every text at once, lengths apart.
+        let batched = pollster::block_on(e.embed_many(&texts, &host())).unwrap();
+        for (text, got) in texts.iter().zip(&batched) {
+            let rows = rows(&t, &letters(text));
+            let want = if t.x.causal { rows.last().unwrap().clone() } else { mean(&rows) };
+            let by = off(&got.vector, &unit(&want));
+            assert!(by < 2e-4, "{what}, batched {text}: apart by {by}");
+            assert_eq!(got.tokens, text.len(), "{what}, batched {text}");
         }
         // All of it said, each the other way.
         let header = spoken(t.header())
@@ -2469,7 +2483,11 @@ fn an_embedder_without_its_untied_head_loads() {
 #[test]
 #[ignore = "needs MUMMU_SEARCH_MODELS, a folder of the search models' directories"]
 fn real_search_tokenizers_are_the_same_from_a_gguf() {
-    let root = std::path::PathBuf::from(std::env::var_os("MUMMU_SEARCH_MODELS").expect("MUMMU_SEARCH_MODELS"));
+    let Some(root) = std::env::var_os("MUMMU_SEARCH_MODELS").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_SEARCH_MODELS to a folder of the search models' directories");
+        return;
+    };
+    assert!(root.is_dir(), "MUMMU_SEARCH_MODELS is not a directory: {}", root.display());
     let texts = ["Hello, world!", "  two  spaces\n\nand lines\t1234", "naïve café 東京 😀 don't", "<think>\n\n</think>\n\n", "a<|im_end|> b", "Instruct: Find it\nQuery: What is X?", &crate::rerank::prompt("Find it", "What is X?", "X is Y. ")];
     for name in ["all-MiniLM-L6-v2", "harrier-oss-v1-0.6b", "Qwen3-Reranker-0.6B", "Qwen3-Reranker-4B"] {
         let path = root.join(name).join("tokenizer.json");

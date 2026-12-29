@@ -12,10 +12,11 @@ use mummu::spec::Mode;
 #[test]
 #[ignore = "needs a local OLMoE GGUF (MUMMU_OLMOE_GGUF)"]
 fn real_speculative_decode_is_exact_and_reports_speedup() {
-    let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(PathBuf::from).filter(|p| p.exists()) else {
-        eprintln!("MUMMU_OLMOE_GGUF not set; skipping");
+    let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
         return;
     };
+    assert!(path.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", path.display());
     let device = mummu::backend::cpu_device();
     let m = mummu::onboard::open(&path, &device).expect("load");
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf");

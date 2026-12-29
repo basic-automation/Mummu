@@ -9,6 +9,64 @@ use mummu_num::f32_from_usize;
 
 use super::MAX_CONTEXT_TOKENS;
 
+/// Scaling that depends on how long the sequence has grown, so its divisors
+/// are settled per table rather than at load: dynamic NTK and `LongRoPE`, in
+/// transformers' semantics. Like transformers, a table built for a longer
+/// sequence rotates every position by the longer sequence's factors — keys
+/// already cached under a shorter length's factors are not re-rotated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stretch {
+    /// Dynamic NTK: plain up to the trained length; past it the base grows
+    /// to `theta * ((factor * seq / trained) - (factor - 1))^(dim / (dim - 2))`.
+    Dynamic {
+        factor: f64,
+        /// The context length the checkpoint was trained at.
+        trained: usize,
+    },
+    /// `LongRoPE`: one divisor a pair within the trained length, another
+    /// past it, and a gain on the cosines and sines.
+    Long {
+        short: Arc<[f32]>,
+        long: Arc<[f32]>,
+        /// The context length the checkpoint was trained at.
+        trained: usize,
+        /// Said outright, or `None` for
+        /// `sqrt(1 + ln(max(seq / trained, 1)) / ln(trained))`.
+        attention_factor: Option<f64>,
+    },
+}
+
+impl Stretch {
+    /// The divisors and gain at sequence length `seq` for `dim` rotated
+    /// components. Divisors of all ones come back as `None`.
+    #[must_use]
+    pub fn at(&self, dim: usize, seq: usize) -> (Option<Vec<f32>>, f32) {
+        #[allow(clippy::cast_precision_loss)]
+        let (seq, d) = (seq as f64, dim as f64);
+        #[allow(clippy::cast_possible_truncation)]
+        match self {
+            Self::Dynamic { factor, trained } => {
+                #[allow(clippy::cast_precision_loss)]
+                let trained = *trained as f64;
+                if seq <= trained || dim <= 2 {
+                    return (None, 1.0);
+                }
+                // freq_k = base'^(-2k/dim) with base' = theta * g^(dim/(dim-2)),
+                // so pair k is divided by g^(2k/(dim-2)).
+                let g = factor * seq / trained - (factor - 1.0);
+                (Some((0..dim / 2).map(|k| g.powf(2.0 * k as f64 / (d - 2.0)) as f32).collect()), 1.0)
+            }
+            Self::Long { short, long, trained, attention_factor } => {
+                #[allow(clippy::cast_precision_loss)]
+                let trained_f = *trained as f64;
+                let divide = if seq > trained_f { long } else { short };
+                let gain = attention_factor.unwrap_or_else(|| (1.0 + (seq / trained_f).max(1.0).ln() / trained_f.ln()).sqrt());
+                (Some(divide.to_vec()), gain as f32)
+            }
+        }
+    }
+}
+
 /// The rotation of one attention: how fast each pair of components turns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
@@ -20,25 +78,28 @@ pub struct Rope {
     pub divide: Option<Arc<[f32]>>,
     /// Factor on every cosine and sine: attention scores grow by its square.
     pub gain: f32,
+    /// Length-dependent scaling, settled per table; never set together with
+    /// `divide`.
+    pub stretch: Option<Arc<Stretch>>,
 }
 
 impl Rope {
     /// Every pair at its own frequency, nothing scaled.
     #[must_use]
     pub const fn plain(dim: usize, theta: f32) -> Self {
-        Self { dim, theta, divide: None, gain: 1.0 }
+        Self { dim, theta, divide: None, gain: 1.0, stretch: None }
     }
 
     /// Whether this is [`Self::plain`].
     #[must_use]
     pub fn is_plain(&self) -> bool {
-        self.divide.is_none() && self.gain.to_bits() == 1f32.to_bits()
+        self.divide.is_none() && self.stretch.is_none() && self.gain.to_bits() == 1f32.to_bits()
     }
 
-    /// The frequency of pair `k`.
-    fn frequency(&self, k: usize) -> f32 {
+    /// The frequency of pair `k`, divided by `divide[k]` when there is one.
+    fn frequency(&self, k: usize, divide: Option<&[f32]>) -> f32 {
         let inv = 1.0f32 / self.theta.powf(2.0 * f32_from_usize(k) / f32_from_usize(self.dim));
-        self.divide.as_ref().map_or(inv, |d| inv / d[k])
+        divide.map_or(inv, |d| inv / d[k])
     }
 
     /// Cos/sin tables `[1, 1, t, dim]` for absolute positions
@@ -86,16 +147,26 @@ fn tables(rope: &Rope, t: usize, past: usize, device: &Device) -> (Tensor<4>, Te
     );
     debug_assert!(rope.theta > 0.0, "rope_tables: theta must be positive");
     assert!(rope.divide.as_ref().is_none_or(|d| d.len() == head_dim / 2), "rope_tables: one factor a pair");
+    assert!(rope.divide.is_none() || rope.stretch.is_none(), "rope_tables: fixed divisors and a stretch both set");
+
+    // A stretch is settled by the length the table reaches, as transformers
+    // settles it by the sequence it is handed.
+    let stretched = rope.stretch.as_ref().map(|s| s.at(head_dim, past + t));
+    let (divide, gain) = match &stretched {
+        Some((divide, gain)) => (divide.as_deref(), rope.gain * gain),
+        None => (rope.divide.as_deref(), rope.gain),
+    };
+    assert!(divide.is_none_or(|d| d.len() == head_dim / 2), "rope_tables: one factor a pair");
 
     let half = head_dim / 2;
     let mut cos = vec![0f32; t * head_dim];
     let mut sin = vec![0f32; t * head_dim];
-    let freq: Vec<f32> = (0..half).map(|k| rope.frequency(k)).collect();
+    let freq: Vec<f32> = (0..half).map(|k| rope.frequency(k, divide)).collect();
     for i in 0..t {
         let pos = f32_from_usize(past + i);
         for k in 0..half {
             let (s, c) = (pos * freq[k]).sin_cos();
-            let (s, c) = (s * rope.gain, c * rope.gain);
+            let (s, c) = (s * gain, c * gain);
             cos[i * head_dim + k] = c;
             cos[i * head_dim + k + half] = c;
             sin[i * head_dim + k] = s;
@@ -188,6 +259,38 @@ mod tests {
         let (cd, sd) = (to_vec(cos_dec), to_vec(sin_dec));
         assert_eq!(&c[2 * 16..3 * 16], &cd[..]);
         assert_eq!(&s[2 * 16..3 * 16], &sd[..]);
+    }
+
+    /// Dynamic NTK by hand: dim 4, factor 2, trained 100. At seq 200 the
+    /// growth is g = 2*200/100 - 1 = 3, pair k divided by g^(2k/(dim-2)) =
+    /// 3^k. At or under the trained length it is plain.
+    #[test]
+    fn dynamic_stretch_divides_by_the_grown_base() {
+        let s = Stretch::Dynamic { factor: 2.0, trained: 100 };
+        assert_eq!(s.at(4, 100), (None, 1.0));
+        assert_eq!(s.at(4, 50), (None, 1.0));
+        let (divide, gain) = s.at(4, 200);
+        assert_eq!(divide.as_deref(), Some([1.0, 3.0].as_slice()));
+        assert!((gain - 1.0).abs() < 1e-9);
+        // seq 300: g = 2*3 - 1 = 5, divisors 5^k.
+        assert_eq!(s.at(4, 300).0.as_deref(), Some([1.0, 5.0].as_slice()));
+    }
+
+    /// `LongRoPE` by hand: short within the trained length, long past it;
+    /// the unsaid gain at seq = trained^2 is sqrt(1 + ln(trained)/ln(trained))
+    /// = sqrt(2), and 1 at the trained length itself.
+    #[test]
+    fn long_stretch_switches_divisors_and_gains() {
+        let s = Stretch::Long { short: [1.0, 2.0].into(), long: [3.0, 4.0].into(), trained: 100, attention_factor: None };
+        let (divide, gain) = s.at(4, 100);
+        assert_eq!(divide.as_deref(), Some([1.0, 2.0].as_slice()));
+        assert!((gain - 1.0).abs() < 1e-6, "{gain}");
+        let (divide, gain) = s.at(4, 10_000);
+        assert_eq!(divide.as_deref(), Some([3.0, 4.0].as_slice()));
+        assert!((gain - std::f32::consts::SQRT_2).abs() < 1e-6, "{gain}");
+        // Said outright, the gain is that at any length.
+        let s = Stretch::Long { short: [1.0].into(), long: [1.0].into(), trained: 100, attention_factor: Some(1.5) };
+        assert!((s.at(2, 10_000).1 - 1.5).abs() < 1e-9);
     }
 
     #[test]

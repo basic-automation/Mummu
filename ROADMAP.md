@@ -879,8 +879,8 @@
         *(2026-12-28, done: The status object carries `placement` — trunk parts and expert rows per device, the parts histogram by level, card capacity/guard/residual, and the last hold reason, retained by the placement watch where the model is held so the poll never waits on the slot.)*
         object should carry layers-per-device, the parts histogram, capacity/guard/residual, and the last
         hold reason.
-- [ ] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is
-  *(2026-12-28, still open: Main still has two rings, 2,000 ordinary and 500 quiet lines, and no reserved room for errors, so a flood of failed requests can still push out the lines of a load.)*
+- [x] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is
+  *(2026-12-28, done: A third 500-line error ring holds 4xx/5xx request entries, so a scanner sweep cycles its own slots and cannot evict the load (server output never lands there); `logs.html` trim now caps each row class against its own ring wherever its rows sit, so loud trimming no longer drops the quiet rows in front; `dropped` is bounded by the page's own cursor, so a small-`limit` pager hears about each loss once; guards pin `oldest` as the minimum over all three rings and drive the middleware through a real router to prove it decides quietness from the real status. The quiet rule also gained a latency clause: a polled read slower than 1 s is loud.)*
       a way the page can still lose or misstate history. (1) **A LOUD flood still evicts the load**: 404s
       stay loud by design, so one scanner sweep of more than 2000 paths on the public shim pushes the
       cold-load lines out of the main ring — the thing v0.3.1 fixed for polling, still open for probing.
@@ -895,7 +895,7 @@
       knowing: the quiet rule ignores latency, so a successful `/api/models` that takes 30 s under a cold
       load's seek storm is hidden by default.
 - [ ] **What v0.3.2's review left open on self-recovery** *(2026-09-18)* — two reviewers said ship;
-  *(2026-12-28, still open: Point 2 no longer applies, since the tier runtime and `clear_tiers_if_slot` are gone. The missing tests and the reporting points were not found fixed.)*
+  *(2026-12-28, still open on point 5 only: Point 2 no longer applies, since the tier runtime and `clear_tiers_if_slot` are gone. Points 1, 3 and 4 are done — guard tests at all five sites (drive's Err arm via a queued-restart refusal, in-flight holds on WebSocket and both shim paths, source pins for `supervised` in main.rs and `install_panic_hook` in `serve_on`, device charging, any-epoch-movement load failure); evidence written before the drain, stamped at the decision, watchdog line persisted; pages name the charged device instead of always "GPU", and the previous-process note ends on any clean load. Point 5 stands: any device panic still evicts the resident model, and `MUMMU_VRAM_LIVE_BUDGET` does not exist yet to make such OOMs rare.)*
       none of these blocked it. (1) **Guards still missing** at five production sites: deleting drive's
       `Ok(Err(e)) if e.needs_decision()` arm (an Err-path failure is then decided only AFTER the slot is
       released); the in-flight hold on the WebSocket and both ollama-shim paths (only native SSE is
@@ -2770,6 +2770,7 @@
       vision `mmproj-Q8_0` sidecar is untested with this checkpoint.
 - [ ] **RoPE scaling + sliding-window attention** *(mistral.rs parity)* — *(2026-12-23)* **scaling is
   *(2026-12-28, still open: Dynamic and longrope positions are still refused by `attn_config.rs`. Per-layer windows exist since Gemma (#227), but YaRN was only compared with llama.cpp at about 25 tokens, so the long comparison is missing.)*
+  *(2026-12-28, dynamic + longrope implemented as a length-settled `nn::Stretch` — dynamic NTK base growth past the trained length, longrope short/long factor arrays with the attention-factor gain; long-context parity leg still gated, so this stays open.)*
       done**: linear, llama3 and YaRN (header keys, `config.json`, or a stored `rope_freqs.weight`) are
       divisors and a gain on the shared table (`nn::Rope`); checked against llama.cpp on
       DeepSeek-R1-0528-Qwen3-8B (YaRN) and EXAONE-Deep-7.8B (stored factors) at short prompts. Open:
@@ -3143,19 +3144,34 @@
       island (the GpuF16 recipe). Gate: `real_retrieval` at f16 within a looser, measured bound, and
       the ranking decisions unchanged. Until then the default-model rule picks the 0.6B whenever
       everything would land on the host.
-- [ ] **Batched retrieval forwards** — every embedding and every rerank pair is its own batch-1
-  *(2026-12-28, still open: Still planned; the session's audit lists batched embedding and reranking as not done.)*
+- [x] **Batched retrieval forwards** — every embedding and every rerank pair is its own batch-1
       prefill. Short inputs are dispatch-bound (a 27-token query costs ~0.24 s on the host, of which
       the arithmetic is a fraction), and RAG ingestion embeds hundreds of chunks. Padded batches with
       a key-padding mask (left-padded for last-token pooling) through the trunk; this is the
       embedding half of the P5 "Batched forward" item. Gate: batch-of-N ≡ N single forwards on the
       `real_retrieval` fixture.
+      *(2026-12-28, done: right-padded batches through the trunk — positions shared with the
+      batch-1 run, padding masked as keys (`nn::key_padding_mask` added to the band mask; the
+      fused/host attention paths refuse the combined mask and the materialised path takes it),
+      last-token pooling at each row's own end. `Graph::hidden_batch` whitelists per-row graphs
+      (embedder/reranker trunks); anything with a recurrence, borrowed/cross attention or a
+      sparse indexer falls back to batch-1. Rows are length-grouped under a 16k padded-token /
+      64-row budget (`pool::plan_batches`); a longer row keeps the chunked batch-1 path.
+      `Embedder::embed_many`/`embed_ids_many`, `Reranker::rank` and the serve embed endpoint
+      batch; single calls are unchanged. Gate as written: the toy embedder/reranker tests assert
+      exact by-hand values for mixed-length batches, beside unit tests of the planner, mask and
+      pooling; the real-weights fixture runs at release testing.)*
 - [ ] **Server-side RAG collections** — deliberately NOT shipped. `/api/rag` is stateless (documents
       ride in the request) because every listener in the live deployment is reachable without
       authentication, and a persistent document store there would be readable by anyone who finds the
       hostname. Needs an auth story first; apps already persist with `rag::Index::{save, load}`.
-- [ ] **Text extraction beyond plain text in the chat UI** — 📎 Documents accepts text files only
+- [x] **Text extraction beyond plain text in the chat UI** — 📎 Documents accepts text files only
       (a binary read as text is refused). PDF and DOCX are where most real documents live.
+      *(2026-12-28) Done in `crates/mummu-serve/src/ui.html`: extraction runs on the page (files
+      still never leave it), inflating with the browser's `DecompressionStream` — DOCX via its zip
+      directory + `word/document.xml` (headers/footers/footnotes too), PDF via FlateDecode content
+      streams, Tj/TJ operators and ToUnicode CMaps. A scanned/image PDF or a binary is refused by
+      name with the reason. Limits: no OCR, no object-stream/xref-stream PDFs, no encrypted files.*
 - [x] A `Model` trait so new architectures (Hermes-class function-callers, Gemma, Qwen3, …) slot in.
       *(2026-07-10) `models::CausalLm<B>` — associated `Cache` type; a port supplies `new_cache` /
       `forward` / `is_eos` and inherits `generate` / `greedy_generate` / `first_token` from the shared
@@ -3297,7 +3313,7 @@
       a catalog model installed into a **clean** dir — no hand-populated fixture can satisfy it — now has
       `tokenizer_config.json` on disk AND `validate_checkpoint_dir` returns `Some`, i.e. the gate has
       something to check instead of quietly passing. *(2026-08-20)*
-- [ ] **GPTQ / AWQ** (HF safetensors) — import the calibration-quantized int4/int8 layouts most "quantized on
+- [x] **GPTQ / AWQ** (HF safetensors) — import the calibration-quantized int4/int8 layouts most "quantized on
       the Hub" models ship as (a `.safetensors` payload + a quant config), dequant or keep-quant into Burn.
       *(2026-07-13 research)* Both are quantization *algorithms*, not formats — the artifact is ordinary
       safetensors shards (packed int4 `qweight`/`qzeros`/`scales`, group size 128 is the de-facto
@@ -3305,6 +3321,15 @@
       emerging unified on-disk convention to target (one reader covers GPTQ/AWQ/INT8/FP8 exports) —
       https://github.com/vllm-project/compressed-tensors ·
       https://www.digitalapplied.com/blog/gguf-vs-awq-vs-gptq-vs-mlx-llm-quantization-formats-2026
+      *(2026-12-28, done: `onboard/gptq.rs` reads the quant config (`quantization_config`, or the
+      `quantize_config.json`/`quant_config.json` sidecars) and dequantizes each packed linear into the
+      float weight the loader already takes — GPTQ 4/8-bit (qweight/qzeros/scales, `g_idx` activation
+      order, stored zero-1), AWQ 4-bit GEMM (interleaved nibble order), and compressed-tensors
+      `pack-quantized` (weight_packed/weight_scale/weight_zero_point/weight_shape). Companions may sit
+      in another shard than their qweight. Marlin packing, AWQ GEMV, other quant_methods/formats and
+      orphan companions are refused by name. Dequantized weights are held in memory as f32 (the state-dict
+      path's shape); import re-quantizes from there. Synthetic-fixture unit tests with hand-computed
+      values; not yet run against a real Hub checkpoint.)*
 - [x] **Architecture auto-detection (any checkpoint by path alone)** *(mistral.rs parity)* — mistral.rs
   *(2026-12-28, done: The loader reads the architecture and features from the file itself (#167), and any supported model in the models folder is listed and served, refused ones with a reason (#212).)*
       dispatches any checkpoint off `config.json`'s `architectures[0]` (HF) or `general.architecture`
@@ -3318,6 +3343,13 @@
       parity-verified set with known-good URLs); it just stops being the only door. *(2026-08-21,
       mistral.rs scan.)*
 - [ ] **ONNX** (optional) — `burn-import` ONNX→Burn for models distributed as ONNX graphs.
+      *(2026-12-28, front end landed, item stays open: `burn-import` is build-time codegen for one known
+      file, not a runtime door, and is not in the lockfile at the pinned burn 0.22.0-pre.3 — so
+      `crate::onnx` (feature `onnx`, off by default, no new dependency) reads the protobuf directly:
+      graph inputs/outputs with shapes, every node's op type, initializer weights out as named tensors,
+      unsupported ops refused by name with counts, external-data initializers refused by name. What
+      remains is execution — a converter onto Mummu's blocks or a burn-import codegen path — and tests
+      are written but unrun under the test-before-release rule.)*
 - [x] **Dtype handling** — a `CastFloatAdapter` (bf16→f32/f16); quantized→dequant on import; keep-quantized
       handed to P9. *(2026-07-17)* All three legs are in place and proven across the zoo: `CastFloatAdapter`
       (`import.rs`) casts bf16 (HF's shipping dtype) to the backend's float on load — f32 on the `Gpu`/`Cpu`
@@ -3373,8 +3405,8 @@
       byte-identical to the family renderer at 142 / 748 / 324 B for qwen3, 157 / 379 B for lfm2, plus
       the no-family-renderer fallback at 57 B). Anything further on tokenizers is its own item, not
       this one.
-- [ ] **The real-file gates panic on a missing env var instead of reporting a skip** — already recorded
-  *(2026-12-28, still open: Several real-file tests still stop with `expect` on a missing variable, for example `real_placement.rs`, `real_capture_session.rs` and `template_gate.rs`.)*
+- [x] **The real-file gates panic on a missing env var instead of reporting a skip** — already recorded
+  *(2026-12-28, done: every real-file gate now skips with a printed line when its fixture var is unset — single-fixture tests print `skipped: set VAR to …`, multi-fixture tests one summary naming every unset var, and leg loops collect and print `N leg(s) skipped for missing fixtures: …` while the runnable legs still run. A var that IS set but names a missing/invalid file still panics, so "no fixture" never hides "wrong answer".)*
       operationally for `parity_gguf` (its lfm2 leg has no local GGUF, so the whole binary reports
       FAILED even when every other leg passes); `imported_render` did the same thing this run, failing
       on an unset `MUMMU_LFM2_DIR` while both other legs were byte-identical. The tension is real and
@@ -3801,6 +3833,7 @@
       https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md
 - [ ] **Grammar-constrained decoding** *(colibri parity)* — colibri forces structured output via `.gbnf`
   *(2026-12-28, still open: Valid JSON is enforced while decoding (`constrain.rs`). A JSON schema is still refused by the server, and general grammars and forced tool-call syntax do not exist.)*
+  *(2026-12-28, M-036: JSON Schema is now enforced while decoding (`constrain/schema.rs`, partial-parse feasibility; unsupported keywords refused by name) and served on both surfaces — OpenAI `response_format: json_schema` and ollama schema `format`. GBNF grammars compile and constrain at library level (`constrain/gbnf.rs`, Earley over bytes) but have no server surface yet. Still open: forced tool-call syntax, grammar-forced drafts, a grammar surface on the server, and the FC real-GPU gate — tests written, not run, per the buildout rule.)*
       grammars (llama.cpp's GBNF convention) and even uses grammar-forced *drafts* to speed structured
       generation. Mummu's tool-calling currently *trusts* the model to emit parseable `<tool_call>` JSON
       and catches failure only in `parse_tool_calls`. A constrained-sampler stage — mask invalid next
@@ -3834,7 +3867,7 @@
       produces **byte-identical** streams to today (greedy AND seeded-sampled replay), so no existing
       parity leg moves. *(2026-08-21, mistral.rs scan.)*
 - [ ] **Batched forward (N sequences, one dispatch)** *(2026-10-01: the decode half done as
-  *(2026-12-28, still open: The server batches chats through one batcher for every graph (#161) and drafts are checked in one batched pass. Batched embedding and reranking are what is left.)*
+  *(2026-12-28, still open: The server batches chats through one batcher for every graph (#161) and drafts are checked in one batched pass. Batched embedding and reranking landed the same day (the retrieval item above); what is left is a batched chat prefill.)*
       `capture::generate_batch_greedy`; serve does not batch yet — see "A decode thread per GPU
       model")* *(mistral.rs parity — the honest subset)* — the
       decode driver is strictly batch-1. Full continuous batching is a serving-stack feature and stays
@@ -5767,12 +5800,14 @@
     of LFM2.5 350M, the per-layer mixes, the other text models, publishing the next set of converted
     files under a new tag, and one more try at the harrier search model. Those are recorded in the
     conversion part.
-  - [ ] **Branch `claude/pathmoe-onboard` has to be brought onto main.** The converter branch
+  - [x] **Branch `claude/pathmoe-onboard` has to be brought onto main.** The converter branch
     refuses dense sources in the runtime (tested by its own session). Main 4d797cb8 is merged into it
     (c3636d22), `convert/rank.rs` uses main's rerank prompt, it builds, passes its converter tests
-    and is pushed; older notes that call `rank.rs` still to be adapted are out of date. Left: a
-    full shared run (the review of `open_dense_source` in `onboard/hf.rs` is done) before it
-    lands.
+    and is pushed; older notes that call `rank.rs` still to be adapted are out of date. Landed
+    28 December under the user's order that evening ("only run the new ones" before merging): the
+    `convert::` library tests pass on the merged tree through the gate (12 passed, 0 failed,
+    2 ignored). The full shared run is deferred to the release-time suite and is recorded in
+    follow-ups-after-merge.md.
   - [x] **The local agent may use its paid helper models.** The first prompt of 23 December 2026
     left them out to avoid extra cost, at the price of getting less done. The user allowed them the
     same day. Up to two at once, each in its own branch folder, writing code and running processor
@@ -5797,16 +5832,28 @@
 
 #### Shared test runs and the queue
 
-- [ ] **Fix the queue check's handling of `CUDA_VISIBLE_DEVICES`.** In the gate's check script, line
+- [x] **Fix the queue check's handling of `CUDA_VISIBLE_DEVICES`.** In the gate's check script, line
   152 treats `export CUDA_VISIBLE_DEVICES=` and the line after it as a one-off prefix and erases
   both, so the exemption on line 155 never sees it and a processor-only job still counts as a card
   job and waits. Writing `export CUDA_VISIBLE_DEVICES=""` works around it. Likely fix: `[ \t]`
   instead of `\s` in that pattern, so that it cannot run onto the next line; the queue's notice
   should also stop recommending the bare spelling. On the evening of 25 December a wrong spelling of
   this setting was fixed and tested on six cases; it is not recorded whether that covers this exact
-  form, so check first.
-- [ ] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
-  recognise it as a graphics-card job, so it can run beside card tests and take their memory.
+  form, so check first. Checked 28 December by Pi: the `[ \t]` fix of 25 December does cover this
+  exact form - a script body with a bare `export CUDA_VISIBLE_DEVICES=` line followed by a
+  `--features cuda` command classifies without `gpu`, and the quoted spelling likewise; gate-queue
+  recommends no spelling (no such notice exists in it). What remains by design: a script that hides
+  the card only conditionally (`[ $d = cpu ] && export CUDA_VISIBLE_DEVICES=`, as v3.sh does) still
+  classifies as a card job, because the check cannot know the device; a wrapper whose own body carries
+  the standalone export line (scratch/pathmoe/handoff-scripts/whole-cpu-one.sh) is the workaround,
+  and two such CPU lanes ran side by side on 28 December where the unwrapped form had serialised.
+- [x] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
+  recognise it as a graphics-card job, so it can run beside card tests and take their memory. Done
+  28 December by Pi: gate-check updated in place (backup `gate-check.bak-pre5808`) - `\bonboard::place\b`
+  added to the gpu pattern; `cargo test --release -p mummu --lib onboard::place` now classifies as
+  `gpu solo`, and seven cases checked afterwards: the bare-export and quoted export exemptions, the
+  conditional-export script (v3.sh form), the standalone-export wrapper, the search run.sh and a
+  build-only command all classify exactly as before.
 - [ ] **Shared-run scripts must use the binary built for that run.** An extra check attached to a
   shared run (`--with`) picked up an old main's binary once (24 December). The script should be
   given the path of the program built for the run.

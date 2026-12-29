@@ -34,7 +34,7 @@ mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, Sight, band_mask, causal_mask, in_reach, kv_append, kv_append_as, soft_cap,
+    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, Sight, band_mask, causal_mask, in_reach, key_padding_mask, kv_append, kv_append_as, soft_cap,
     repeat_kv,
 };
 pub use conv::{
@@ -81,7 +81,7 @@ pub use moe::{
 pub use packed_gemv::{
     Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
 };
-pub use rope::{Rope, apply_rope, rope_tables, rotate_half};
+pub use rope::{Rope, Stretch, apply_rope, rope_tables, rotate_half};
 
 /// An `RMSNorm` over `dim` at epsilon `eps` — the one constructor every
 /// model's norms come from.

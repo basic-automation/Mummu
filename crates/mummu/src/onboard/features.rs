@@ -21,7 +21,7 @@ use super::ir::Rot;
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::hadamard::{Fold, HadamardRuntime, HadamardSpec, LayerFolds};
 use crate::nn::ple::{PLE_TABLE_TENSOR, PleHash};
-use crate::nn::{Activation, GatedDeltaNetConfig, GdnL2, HeadShape, Rope, Score};
+use crate::nn::{Activation, GatedDeltaNetConfig, GdnL2, HeadShape, Rope, Score, Stretch};
 
 /// Where an attention's q/k norms sit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,13 +233,15 @@ pub struct Rotary {
     /// Factor on every cosine and sine: `yarn`'s, and the root of what a
     /// header scales attention scores by.
     pub gain: f32,
+    /// Length-dependent scaling (`dynamic`, `longrope`), settled per table.
+    pub stretch: Option<Arc<Stretch>>,
 }
 
 impl Rotary {
     /// The rotation as the header has it.
     #[must_use]
     pub fn rope(&self) -> Rope {
-        Rope { dim: self.dim, theta: self.theta, divide: self.divide.clone(), gain: self.gain }
+        Rope { dim: self.dim, theta: self.theta, divide: self.divide.clone(), gain: self.gain, stretch: self.stretch.clone() }
     }
 }
 
@@ -835,6 +837,7 @@ impl Features {
             divide: None,
             stored: names.index.contains_key("rope_freqs.weight"),
             gain: 1.0,
+            stretch: None,
         };
         if rope.dim < 2 || rope.dim > head_dim || !rope.dim.is_multiple_of(2) || !(rope.theta.is_finite() && rope.theta > 0.0) {
             return Err(format!("{} rotated dimensions at base {} in heads of {head_dim}", rope.dim, rope.theta));
@@ -842,11 +845,11 @@ impl Features {
         let whose = format!("{arch} header");
         let left_out = facts.stretch.filter(|(_, sizes)| m.get("rope.freq_base").is_none() && sizes.contains(&blocks));
         let scaling = crate::attn_config::RopeScaling::from_gguf(f, arch).or_else(|| left_out.map(|(by, _)| crate::attn_config::RopeScaling::linear(by))).unwrap_or_default();
-        if let Some((divide, gain)) = scaling.factors(rope.dim, rope.theta, &whose)? {
+        if let Some((divide, gain, stretch)) = scaling.factors(rope.dim, rope.theta, &whose)? {
             if rope.stored {
                 return Err("the header scales the rotary frequencies and 'rope_freqs.weight' does too".into());
             }
-            (rope.divide, rope.gain) = (Some(divide.into()), gain);
+            (rope.divide, rope.gain, rope.stretch) = (divide.map(Into::into), gain, stretch.map(Into::into));
         }
         let windows = m.windows(&facts)?;
         // Heads of the layers with a window may have a width of their own.
@@ -863,7 +866,7 @@ impl Features {
                 return Err(format!("the header's rope.freq_base_swa is {theta}"));
             }
             let dim = m.size("rope.dimension_count_swa").unwrap_or_else(|| if near_dim == head_dim { rope.dim } else { near_dim });
-            Ok(Rotary { theta, dim, divide: None, stored: false, gain: 1.0, ..rope.clone() })
+            Ok(Rotary { theta, dim, divide: None, stored: false, gain: 1.0, stretch: None, ..rope.clone() })
         }).transpose()?;
         let mut max_positions = m.size("context_length").or(positions.map(|p| p.rows));
         // Past the trained context such a model also scales its queries by

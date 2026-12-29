@@ -536,6 +536,7 @@ fn materialize(
     action: ImportAction,
     dims_rev: &[usize],
     values: Vec<f32>,
+    widths: Option<&[usize]>,
 ) -> Result<Vec<PackItem>, String> {
     let mut items: Vec<PackItem> = Vec::new();
     match action {
@@ -583,8 +584,19 @@ fn materialize(
                 ));
             };
             let stride = out * inp;
+            // Experts of different widths (`{arch}.expert_feed_forward_lengths`):
+            // a bank is padded to its widest expert with all-zero neurons; each
+            // member keeps only its own. The neurons are the bank's rows for
+            // gate and up (`[out = width, in]`) and its columns for down.
+            let down = proj.contains("down");
             for expert in 0..e {
                 let member = &values[expert * stride..(expert + 1) * stride];
+                let real = widths.map_or(if down { inp } else { out }, |w| w[expert]);
+                let (member, o, i): (Vec<f32>, usize, usize) = if down {
+                    (member.chunks_exact(inp).flat_map(|r| r[..real].iter().copied()).collect(), out, real)
+                } else {
+                    (member[..real * inp].to_vec(), real, inp)
+                };
                 items.push((
                     format!("{}/e{expert}", info.name),
                     Role::Expert {
@@ -592,8 +604,8 @@ fn materialize(
                         index: expert,
                         proj: proj.clone(),
                     },
-                    vec![inp, out],
-                    transpose(member, out, inp),
+                    vec![i, o],
+                    transpose(&member, o, i),
                 ));
             }
         }
@@ -715,6 +727,10 @@ pub fn import_gguf(
         .min()
         .expect("float_levels always holds at least f32");
 
+    let ragged: Option<Vec<usize>> = f
+        .get(&format!("{}.expert_feed_forward_lengths", f.architecture().unwrap_or("")))
+        .and_then(crate::gguf::GgufValue::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect());
     let mut entries: Vec<TensorEntry> = Vec::new();
     let total = f.tensors.len();
     for (i, info) in f.tensors.iter().enumerate() {
@@ -733,7 +749,11 @@ pub fn import_gguf(
             })
             .collect::<Result<Vec<usize>, String>>()?;
         let values = f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
-        let items = materialize(info, action, &dims_rev, values)?;
+        let widths = match &action {
+            ImportAction::ExpertBank { layer, .. } => ragged.as_ref().map(|w| &w[layer * dims_rev[0]..(layer + 1) * dims_rev[0]]),
+            _ => None,
+        };
+        let items = materialize(info, action, &dims_rev, values, widths)?;
 
         // A ternary-family source (Bonsai's PQ2_0/PTQ1_0/Q2_0/Q1_0, every
         // value a scale times −1/0/+1) carries two bits per value, so the

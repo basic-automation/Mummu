@@ -26,15 +26,20 @@
 //! load-progress line it triggered sit next to each other in the order they
 //! actually happened, which is the whole point.
 //!
-//! That one sequence is stored in **two bounded rings**: [`MAX_LINES`] for
-//! captured output and every request that did something, and a much smaller
+//! That one sequence is stored in **three bounded rings**: [`MAX_LINES`] for
+//! captured output and every request that did something, a much smaller
 //! [`QUIET_LINES`] for the [quiet](LogLine::quiet) ones — the health probes
 //! and monitor polls that arrive on a timer whether or not anything is
-//! happening. v0.3.0 kept them in one ring and merely flagged the polls, and
-//! the flag hid them without stopping them from taking slots: six hours after
-//! that deploy the live ring held four hours, 97% of it polling, and the cold
-//! load the page exists to show had been evicted. A read merges the two rings
-//! back into seq order, so a client sees one stream exactly as before.
+//! happening — and [`ERROR_LINES`] for error responses, the 404s and 500s a
+//! scanner sweep produces by the thousand. v0.3.0 kept them in one ring and
+//! merely flagged the polls, and the flag hid them without stopping them from
+//! taking slots: six hours after that deploy the live ring held four hours,
+//! 97% of it polling, and the cold load the page exists to show had been
+//! evicted. The quiet ring closed that for polling; the error ring closes
+//! the same hole for probing, which stays loud by design and so used to be
+//! able to push the load out with a sweep of more than [`MAX_LINES`] paths.
+//! A read merges the three rings back into seq order, so a client sees one
+//! stream exactly as before.
 //!
 //! What this is *not*: a logging framework. Captured output carries no level,
 //! because the call sites are free-text `eprintln!`s that predate this module
@@ -71,7 +76,11 @@ use crate::json_response;
 /// polls (720 health probes, ~240 each of three monitors) — the cold load
 /// had already been evicted by traffic the page was hiding. Quiet requests
 /// now live in their own [`QUIET_LINES`] ring, so nothing that arrives on a
-/// timer can take a slot from this one, however often it arrives.
+/// timer can take a slot from this one, however often it arrives. Error
+/// responses live in [`ERROR_LINES`] for the same reason: they are loud on
+/// purpose — the owner should see a scanner without ticking a box — but a
+/// sweep is exactly the traffic that arrives by the thousand, and loud must
+/// not mean "able to evict the load".
 pub const MAX_LINES: usize = 2000;
 
 /// Lines the QUIET ring holds: the successful page and listing reads that
@@ -91,14 +100,31 @@ pub const MAX_LINES: usize = 2000;
 /// the main ring at all.
 pub const QUIET_LINES: usize = 500;
 
+/// Lines the ERROR ring holds: request entries whose status was 4xx or 5xx —
+/// scanner 404s, a listing answering 500, a chat refused with 409.
+///
+/// Error responses are loud by design (see `quiet_request`): the owner
+/// should see probing on the page without ticking a box. But loud used to
+/// mean the main ring, so one scanner sweep of more than [`MAX_LINES`] paths
+/// on the public shim pushed the cold-load lines out — the eviction v0.3.1
+/// fixed for polling, still open for probing. Their own ring closes it: a
+/// sweep cycles these 500 slots in seconds and cannot touch the load, while
+/// the recent errors — the ones that answer "is something failing now, and
+/// since when?" — are all still there. Server output never lands here,
+/// whatever [`classify`] makes of it: a load failure printed to stderr is
+/// main-ring history, not request noise, and a panic must not be evictable
+/// by the traffic it may have caused.
+pub const ERROR_LINES: usize = 500;
+
 /// How many main-ring evictions the ring remembers the seq of, so that
 /// [`Page::dropped`] counts main-ring losses and nothing else.
 ///
-/// With two rings evicting independently the seq column is no longer
+/// With three rings evicting independently the seq column is no longer
 /// contiguous, so "the gap since your cursor" stopped being `oldest - 1 -
-/// since`: that span now also holds quiet lines that aged out of their own
-/// smaller ring, and counting them would have the page draw a gap marker in
-/// front of lines nobody could have seen (quiet lines are hidden by default).
+/// since`: that span now also holds quiet and error lines that aged out of
+/// their own smaller rings, and counting them would have the page draw a gap
+/// marker in front of lines nobody could have seen (quiet lines are hidden
+/// by default, and error lines age out by design).
 /// Which seqs in the span were main-ring lines is information that left with
 /// the lines themselves, so the ring keeps just their seqs — 8 bytes each.
 ///
@@ -125,9 +151,9 @@ const TRUNCATED: &str = " …[truncated]";
 /// Largest page `GET /api/logs` will return, whatever `limit` asks for.
 ///
 /// Equal to the MAIN ring, so one request can always hand a fresh client
-/// every line that ring holds. A full read of both rings can be up to
-/// [`QUIET_LINES`] longer than that and then takes one more request, which
-/// [`Page::more`] announces and `/logs` follows immediately — the same stop
+/// every line that ring holds. A full read of all three rings can be up to
+/// [`QUIET_LINES`] + [`ERROR_LINES`] longer than that and then takes one
+/// more request, which [`Page::more`] announces and `/logs` follows immediately — the same stop
 /// the byte budget already produces, and unchanged for a client that ignores
 /// `more` and simply polls again on its timer.
 pub const MAX_LIMIT: usize = MAX_LINES;
@@ -303,7 +329,7 @@ impl LogLine {
 // The ring
 // ---------------------------------------------------------------------------
 
-/// Both rings and the one sequence they share, behind one lock.
+/// All three rings and the one sequence they share, behind one lock.
 ///
 /// Each ring is ordered by seq on its own (a line takes the next seq and is
 /// pushed in the same critical section), and every seq ever assigned lives
@@ -314,12 +340,16 @@ struct Ring {
     lines: VecDeque<LogLine>,
     /// The QUIET ring: routine polling, [`QUIET_LINES`].
     quiet: VecDeque<LogLine>,
+    /// The ERROR ring: 4xx/5xx request entries, [`ERROR_LINES`].
+    errors: VecDeque<LogLine>,
     /// The seq the next recorded line will take. Never reused, never reset.
     next_seq: u64,
     /// Main-ring evictions over the life of the process.
     dropped_total: u64,
     /// Quiet-ring evictions over the life of the process.
     dropped_quiet_total: u64,
+    /// Error-ring evictions over the life of the process.
+    dropped_error_total: u64,
     /// The seqs of the most recent main-ring evictions, oldest first, at most
     /// [`EVICTION_MEMORY`] of them — see there for why they are worth 8 bytes
     /// each.
@@ -331,9 +361,11 @@ impl Ring {
         Self {
             lines: VecDeque::new(),
             quiet: VecDeque::new(),
+            errors: VecDeque::new(),
             next_seq: 1,
             dropped_total: 0,
             dropped_quiet_total: 0,
+            dropped_error_total: 0,
             evicted: VecDeque::new(),
         }
     }
@@ -342,11 +374,11 @@ impl Ring {
         line.seq = self.next_seq;
         self.next_seq += 1;
         if line.quiet {
-            self.quiet.push_back(line);
-            while self.quiet.len() > QUIET_LINES {
-                self.quiet.pop_front();
-                self.dropped_quiet_total += 1;
-            }
+            Self::push_capped(&mut self.quiet, line, QUIET_LINES, &mut self.dropped_quiet_total);
+            return;
+        }
+        if error_response(&line) {
+            Self::push_capped(&mut self.errors, line, ERROR_LINES, &mut self.dropped_error_total);
             return;
         }
         self.lines.push_back(line);
@@ -362,37 +394,71 @@ impl Ring {
         }
     }
 
-    /// The oldest seq either ring still holds, or `next_seq` when both are
-    /// empty — so `oldest - 1` is still "just before everything I have".
-    fn oldest(&self) -> u64 {
-        let main = self.lines.front().map(|l| l.seq);
-        let quiet = self.quiet.front().map(|l| l.seq);
-        main.into_iter().chain(quiet).min().unwrap_or(self.next_seq)
+    /// Push onto a side ring (quiet or error), evicting its oldest past the
+    /// cap and counting the eviction on that ring's own total. Side-ring
+    /// evictions are never remembered by seq: [`Page::dropped`] is about the
+    /// main ring only.
+    fn push_capped(ring: &mut VecDeque<LogLine>, line: LogLine, cap: usize, dropped: &mut u64) {
+        ring.push_back(line);
+        while ring.len() > cap {
+            ring.pop_front();
+            *dropped += 1;
+        }
     }
 
-    /// Every held line with `seq > since`, from both rings, in seq order.
+    /// The oldest seq any ring still holds, or `next_seq` when all three are
+    /// empty — so `oldest - 1` is still "just before everything I have".
     ///
-    /// A merge of two already-sorted runs, each entered by binary search: no
-    /// sort, no allocation, and nothing cloned — the caller clones the lines
-    /// it actually keeps.
+    /// The minimum over ALL of them, not the main ring's front: the restart
+    /// re-sync lands a stale cursor at `oldest - 1`, and a quiet or error
+    /// line older than everything in the main ring is still history the
+    /// re-synced page is owed.
+    fn oldest(&self) -> u64 {
+        let fronts = [
+            self.lines.front().map(|l| l.seq),
+            self.quiet.front().map(|l| l.seq),
+            self.errors.front().map(|l| l.seq),
+        ];
+        fronts.into_iter().flatten().min().unwrap_or(self.next_seq)
+    }
+
+    /// Every held line with `seq > since`, from all three rings, in seq
+    /// order.
+    ///
+    /// A merge of three already-sorted runs, each entered by binary search:
+    /// no sort, no allocation, and nothing cloned — the caller clones the
+    /// lines it actually keeps.
     fn after(&self, since: u64) -> impl Iterator<Item = &LogLine> {
-        let main_start = self.lines.partition_point(|l| l.seq <= since);
-        let quiet_start = self.quiet.partition_point(|l| l.seq <= since);
-        let mut main = self.lines.range(main_start..).peekable();
-        let mut quiet = self.quiet.range(quiet_start..).peekable();
-        std::iter::from_fn(move || match (main.peek(), quiet.peek()) {
-            (Some(m), Some(q)) if q.seq < m.seq => quiet.next(),
-            (Some(_), _) => main.next(),
-            (None, _) => quiet.next(),
+        let mut runs = [
+            self.lines.range(self.lines.partition_point(|l| l.seq <= since)..).peekable(),
+            self.quiet.range(self.quiet.partition_point(|l| l.seq <= since)..).peekable(),
+            self.errors.range(self.errors.partition_point(|l| l.seq <= since)..).peekable(),
+        ];
+        std::iter::from_fn(move || {
+            let next = runs
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, run)| run.peek().map(|l| (l.seq, i)))
+                .min()
+                .map(|(_, i)| i)?;
+            runs[next].next()
         })
     }
 
-    /// How many MAIN-ring lines with `seq > since` have been evicted, and
-    /// whether that number is exact.
+    /// How many MAIN-ring lines with `since < seq <= upto` have been evicted,
+    /// and whether that number is exact.
     ///
-    /// Quiet lines are not counted, whatever became of them: they age out of
-    /// their own ring by design, they are hidden unless asked for, and a gap
-    /// marker for them would be a marker for nothing the reader was shown.
+    /// Bounded by `upto` — the cursor the page hands back — and not just by
+    /// `since`: a client paging with a small `limit` is told about the loss
+    /// it has now paged past, and the loss still ahead of its cursor is
+    /// reported by the page that reaches it, not by every page before it.
+    /// Counting everything after `since` told that client about the same
+    /// loss twice (the embedded pages page with the full limit and never
+    /// saw it).
+    ///
+    /// Quiet and error lines are not counted, whatever became of them: they
+    /// age out of their own rings by design, and a gap marker for them would
+    /// be a marker for nothing the reader was shown.
     ///
     /// Exact whenever [`EVICTION_MEMORY`] reaches back to `since`, or the
     /// ring has never forgotten an eviction, or `since` is so early that the
@@ -400,28 +466,48 @@ impl Ring {
     /// Otherwise the forgotten evictions are bounded rather than counted, and
     /// the floor is what comes back — never more than was really lost, and
     /// never zero when anything was.
-    fn dropped_after(&self, since: u64) -> (u64, bool) {
+    fn dropped_between(&self, since: u64, upto: u64) -> (u64, bool) {
         let (Some(&first), Some(&last)) = (self.evicted.front(), self.evicted.back()) else {
             return (0, true); // nothing has ever left the main ring
         };
-        if since >= last {
-            return (0, true); // everything that left, left before the cursor
+        if upto <= since || since >= last {
+            return (0, true); // the span is empty, or everything left before it
         }
         let remembered = self.evicted.len() as u64;
-        let after = remembered - self.evicted.partition_point(|&s| s <= since) as u64;
+        let in_span = (self.evicted.partition_point(|&s| s <= upto)
+            - self.evicted.partition_point(|&s| s <= since)) as u64;
         let forgotten = self.dropped_total - remembered;
-        if after < remembered || forgotten == 0 {
+        if first <= since || forgotten == 0 {
             // The memory reaches back past `since` (so every eviction after it
             // is in there), or it holds every eviction there has ever been.
-            return (after, true);
+            return (in_span, true);
         }
         // All `remembered` are after `since`; of the `forgotten` ones — all
         // older than `first` — at most `since` can sit at or before it (one
-        // line per seq), and at most `first - 1 - since` after it.
-        let floor = forgotten.saturating_sub(since);
-        let ceiling = forgotten.min(first - 1 - since);
-        (remembered + floor, floor == ceiling)
+        // line per seq), so at least `forgotten - since` lie in
+        // `(since, first)`. Those forced into the span's reach can still hide
+        // past `upto` when `upto < first`, in the `first - 1 - upto` seqs
+        // between; and at most `min(upto, first - 1) - since` forgotten
+        // evictions can sit in the span at all.
+        let forced = forgotten.saturating_sub(since);
+        let hideable = (first - 1).saturating_sub(upto);
+        let floor = forced.saturating_sub(hideable);
+        let ceiling = forgotten.min(upto.min(first - 1).saturating_sub(since));
+        (in_span + floor, floor == ceiling)
     }
+}
+
+/// Does this line belong in the ERROR ring — a request entry whose status
+/// was 4xx or 5xx?
+///
+/// Read off the level the status stated ([`level_for_status`]: Warn from
+/// 400, Error from 500), never off the text, and never for captured output:
+/// a server line that merely mentions "error" is main-ring history. The
+/// arrival line of a request that does work is Info, so it stays in the main
+/// ring even when the completion lands here — "a generation started" is the
+/// load story, "it was refused" is the error story.
+fn error_response(line: &LogLine) -> bool {
+    line.source != Source::Server && line.level != Level::Info
 }
 
 static RING: Mutex<Ring> = Mutex::new(Ring::new());
@@ -429,9 +515,13 @@ static RING: Mutex<Ring> = Mutex::new(Ring::new());
 /// A poisoned ring is still a perfectly good ring: the only thing a panicking
 /// holder could have left behind is a half-pushed `VecDeque`, and losing the
 /// log is exactly the wrong response to the panic we are here to show.
-fn ring() -> std::sync::MutexGuard<'static, Ring> {
-    RING.lock()
+fn lock(ring: &Mutex<Ring>) -> std::sync::MutexGuard<'_, Ring> {
+    ring.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ring() -> std::sync::MutexGuard<'static, Ring> {
+    lock(&RING)
 }
 
 fn now_ms() -> u64 {
@@ -471,8 +561,15 @@ fn line(source: Source, level: Option<Level>, quiet: bool, text: String) -> LogL
 }
 
 fn record(source: Source, level: Option<Level>, quiet: bool, text: String) {
+    record_into(&RING, source, level, quiet, text);
+}
+
+/// [`record`] into a ring passed in — so the middleware's decisions (which
+/// ring a completion lands in, with the real status in hand) are testable
+/// against a ring the test owns, not the process-wide one other tests read.
+fn record_into(sink: &Mutex<Ring>, source: Source, level: Option<Level>, quiet: bool, text: String) {
     let entry = line(source, level, quiet, text);
-    ring().record(entry);
+    lock(sink).record(entry);
 }
 
 /// Record a line that an EARLIER process printed, keeping its own time and
@@ -494,7 +591,8 @@ pub fn push_replayed(source: Source, unix_ms: u64, level: Level, text: impl Into
 ///
 /// What a process about to exit leaves for the next one (see `recovery`): the
 /// lines that explain the exit are by definition the last ones printed, and
-/// the quiet ring holds nothing but health probes, so it is not consulted.
+/// the side rings hold health probes and error responses, so they are not
+/// consulted.
 #[must_use]
 pub fn tail(n: usize) -> Vec<LogLine> {
     let ring = ring();
@@ -537,7 +635,7 @@ pub struct Query {
 /// The contract against v0.3.0, which had one ring, field by field:
 ///
 /// - `lines`, `cursor`, `newest`, `more` — unchanged. The lines come from
-///   both rings merged into seq order, the cursor is still a seq in the one
+///   all three rings merged into seq order, the cursor is still a seq in the one
 ///   seq space, and a client polling `since=<cursor>` sees every line once.
 /// - `dropped`, `dropped_total`, `capacity` — describe the MAIN ring, which
 ///   is what v0.3.0 called "the ring" minus the polling that no longer lives
@@ -545,16 +643,20 @@ pub struct Query {
 ///   did, and no longer draws one for a poll ageing out of its own ring.
 /// - `oldest` — still the oldest seq held anywhere, so `oldest - 1` still
 ///   means "everything"; it is no longer `dropped + 1` for a fresh client.
-/// - ADDED: `dropped_exact`, `dropped_quiet_total`, `quiet_capacity`.
+/// - ADDED: `dropped_exact`, `dropped_quiet_total`, `quiet_capacity`, and
+///   with the error ring `dropped_error_total`, `error_capacity`. `dropped`
+///   itself is now bounded by the page's own cursor (see [`Page::dropped`]),
+///   which only a small-`limit` pager can observe — as the same loss no
+///   longer being reported twice.
 ///
 /// What a v0.3.0 client must not do is infer a gap from a seq jump: a merged
 /// read is no longer contiguous. Nothing shipped ever did — both embedded
 /// pages trust `dropped`, and `ui.html` reads only the `status` object.
 pub struct Page {
-    /// Held lines with `seq` after the query's `since`, from BOTH rings,
-    /// merged into seq order — quiet ones carry `quiet: true`, as before.
-    /// Consecutive lines need not have consecutive seqs: a quiet line that
-    /// aged out of its ring leaves a hole that is not a gap.
+    /// Held lines with `seq` after the query's `since`, from all three
+    /// rings, merged into seq order — quiet ones carry `quiet: true`, as
+    /// before. Consecutive lines need not have consecutive seqs: a quiet or
+    /// error line that aged out of its ring leaves a hole that is not a gap.
     pub lines: Vec<LogLine>,
     /// What the client should send as `since` next time.
     ///
@@ -565,13 +667,16 @@ pub struct Page {
     /// that kept its cursor), and the client has been re-synced — see [`read`]
     /// for where to.
     pub cursor: u64,
-    /// MAIN-ring lines after the client's `since` that had already been
-    /// evicted — the size of the gap this page starts with. A client shows a
-    /// marker instead of silently missing them.
+    /// MAIN-ring lines in `(since, cursor]` that had already been evicted —
+    /// the size of the gap this page has paged past. A client shows a marker
+    /// instead of silently missing them. Bounded by the cursor this page
+    /// hands back, so a client paging with a small `limit` hears about each
+    /// loss once, on the page that reaches it, and not on every page before.
     ///
-    /// Quiet lines that aged out of their own ring are never counted here
-    /// (see [`Page::dropped_quiet_total`]): they are hidden by default, so a
-    /// marker for them would sit in front of nothing the reader was missing.
+    /// Quiet and error lines that aged out of their own rings are never
+    /// counted here (see [`Page::dropped_quiet_total`] and
+    /// [`Page::dropped_error_total`]): they age out by design, so a marker
+    /// for them would sit in front of nothing the reader was missing.
     pub dropped: u64,
     /// Whether `dropped` is a count or a floor. It is a count for every
     /// realistic reader; it becomes a floor only for a cursor that has fallen
@@ -583,15 +688,20 @@ pub struct Page {
     /// Quiet-ring lines aged out over the whole life of the process — the
     /// polling that was recorded and has since been let go, by design.
     pub dropped_quiet_total: u64,
-    /// The oldest seq held in EITHER ring (the next seq to be assigned when
-    /// both are empty), so `since = oldest - 1` still means "everything you
-    /// have". Unlike v0.3.0 it is no longer `dropped + 1` for a fresh client:
-    /// the seqs below it include quiet lines, which `dropped` does not count.
+    /// Error-ring lines aged out over the whole life of the process — the
+    /// probing and failing that was recorded and has since been let go, by
+    /// design, without ever touching the main ring.
+    pub dropped_error_total: u64,
+    /// The oldest seq held in ANY ring (the next seq to be assigned when
+    /// all three are empty), so `since = oldest - 1` still means "everything
+    /// you have". Unlike v0.3.0 it is no longer `dropped + 1` for a fresh
+    /// client: the seqs below it include quiet and error lines, which
+    /// `dropped` does not count.
     pub oldest: u64,
-    /// The highest seq ever assigned, in either ring (0 before the first
+    /// The highest seq ever assigned, in any ring (0 before the first
     /// line). This is the one-seq-space high-water mark a cursor is compared
-    /// against, so it has to cover both: a cursor that rests on a quiet line
-    /// must not look like a cursor from the future.
+    /// against, so it has to cover all three: a cursor that rests on a quiet
+    /// or error line must not look like a cursor from the future.
     pub newest: u64,
     /// The rings hold lines past this page's `cursor` — the page stopped on
     /// `limit` or on [`MAX_PAGE_BYTES`], not because it ran out.
@@ -614,11 +724,13 @@ impl Page {
             "dropped_exact": self.dropped_exact,
             "dropped_total": self.dropped_total,
             "dropped_quiet_total": self.dropped_quiet_total,
+            "dropped_error_total": self.dropped_error_total,
             "oldest": self.oldest,
             "newest": self.newest,
             // The MAIN ring's, as in v0.3.0 — the ring `dropped` is about.
             "capacity": MAX_LINES,
             "quiet_capacity": QUIET_LINES,
+            "error_capacity": ERROR_LINES,
             "more": self.more,
         })
     }
@@ -627,7 +739,7 @@ impl Page {
 /// Read a page out of the rings.
 ///
 /// Deliberately cheap enough to poll once a second forever: one mutex
-/// acquisition, a binary search into each of the two seq-ordered rings, and
+/// acquisition, a binary search into each of the three seq-ordered rings, and
 /// one merge walk over them that clones at most `limit` lines — and never
 /// more than [`MAX_PAGE_BYTES`] of them, which is what bounds the cost of one
 /// anonymous request on a public endpoint. Nothing here touches the disk,
@@ -662,18 +774,6 @@ fn read(ring: &Ring, q: &Query) -> Page {
     } else {
         q.since
     };
-    // In the re-synced case the client's own cursor came from a different
-    // sequence space, so "the gap since your cursor" is not a question with an
-    // answer. The gap that IS real is measured from the start of this process:
-    // the lines it printed and evicted before this client ever asked, which it
-    // will never see. Reporting them lets the page draw a break instead of
-    // splicing a restart onto an overrun. Main-ring lines only, as everywhere.
-    let (dropped, dropped_exact) = if resynced {
-        (ring.dropped_total, true)
-    } else {
-        ring.dropped_after(since)
-    };
-
     let mut lines = Vec::new();
     let mut cursor = since;
     let mut stopped_early = false;
@@ -703,6 +803,16 @@ fn read(ring: &Ring, q: &Query) -> Page {
     if !stopped_early {
         cursor = cursor.max(newest);
     }
+    // The gap this page has paged past, bounded by the cursor it hands back
+    // (see `Ring::dropped_between`) — counted here, once the cursor is known,
+    // so a small-`limit` pager hears about each loss once. In the re-synced
+    // case the client's own cursor came from a different sequence space, so
+    // "the gap since your cursor" is not a question with an answer; the gap
+    // that IS real is measured from the start of this process: the lines it
+    // printed and evicted before this client ever asked, which it will never
+    // see. Reporting them lets the page draw a break instead of splicing a
+    // restart onto an overrun. Main-ring lines only, as everywhere.
+    let (dropped, dropped_exact) = ring.dropped_between(if resynced { 0 } else { since }, cursor);
     Page {
         lines,
         cursor,
@@ -710,6 +820,7 @@ fn read(ring: &Ring, q: &Query) -> Page {
         dropped_exact,
         dropped_total: ring.dropped_total,
         dropped_quiet_total: ring.dropped_quiet_total,
+        dropped_error_total: ring.dropped_error_total,
         oldest,
         newest,
         more: cursor < newest,
@@ -837,20 +948,24 @@ fn ignored(source: Source, path: &str) -> bool {
 
 /// Is this request *someone else's* heartbeat — [quiet](LogLine::quiet)?
 ///
-/// **The rule: a SUCCESSFUL, idempotent read of a page or a listing is
-/// quiet. Everything else is loud.** Concretely, all three must hold:
+/// **The rule: a SUCCESSFUL, prompt, idempotent read of a page or a listing
+/// is quiet. Everything else is loud.** Concretely, all four must hold:
 ///
 /// - the method is `GET` or `HEAD` — any `POST` does work, and is loud;
 /// - the path is one of the pages and listings things poll on a timer
 ///   ([`polled_path`]) — which leaves out the WebSocket upgrade, the one GET
 ///   here that starts a generation;
-/// - the status is 2xx or 3xx.
+/// - the status is 2xx or 3xx;
+/// - it answered within [`QUIET_MAX_MS`].
 ///
 /// The status clause is what keeps the public listeners legible. Scanners
 /// probe the shim for `/.env`, `/v1/.env`, `/.git/config` and friends and
 /// get a 404, and the owner should see that on the page without ticking a
 /// box; so should a monitor whose listing starts answering 500. A poll is
-/// only routine while it keeps succeeding.
+/// only routine while it keeps succeeding — and while it keeps answering
+/// promptly: a successful `/api/models` that takes 30 s under a cold load's
+/// seek storm is not a heartbeat, it is the symptom, and hiding it by
+/// default hid exactly the line that explained the wait.
 ///
 /// Why the path list is what it is: measured on the live server, the traffic
 /// that filled v0.3.0's ring was Docker's 30 s health probe and an ollama
@@ -858,11 +973,21 @@ fn ignored(source: Source, path: &str) -> bool {
 /// dashboard monitor on `GET /` and a Kestra flow on `GET /api/models`, once
 /// a minute each — reads of the same page and listing a person opens, which
 /// is why the whole set is quiet rather than just those two.
-fn quiet_request(source: Source, method: &Method, path: &str, status: u16) -> bool {
+fn quiet_request(source: Source, method: &Method, path: &str, status: u16, ms: u128) -> bool {
     let read = method == Method::GET || method == Method::HEAD;
     let succeeded = (200..400).contains(&status);
-    read && succeeded && polled_path(source, path)
+    read && succeeded && ms <= QUIET_MAX_MS && polled_path(source, path)
 }
+
+/// Slowest answer still called [quiet](LogLine::quiet), in milliseconds.
+///
+/// The polled reads are answered from memory — a listing, a page, a health
+/// flag — and in production they take single-digit milliseconds. A second
+/// is two orders of magnitude past that, so nothing routine crosses it, and
+/// anything that does (a listing queued behind a load's seek storm) is a
+/// line the operator needs in the main feed, not folded away with the
+/// probes it happened to share a path with.
+const QUIET_MAX_MS: u128 = 1000;
 
 /// The pages and listings — the only paths [`quiet_request`] can call quiet.
 ///
@@ -994,6 +1119,11 @@ fn response_bytes(response: &Response) -> Option<u64> {
 }
 
 async fn observe(source: Source, req: Request, next: Next) -> Response {
+    observe_into(&RING, source, req, next).await
+}
+
+/// [`observe`] recording into a ring passed in — see [`record_into`] for why.
+async fn observe_into(sink: &Mutex<Ring>, source: Source, req: Request, next: Next) -> Response {
     let raw_path = req.uri().path().to_owned();
     if ignored(source, &raw_path) {
         return next.run(req).await;
@@ -1022,7 +1152,8 @@ async fn observe(source: Source, req: Request, next: Next) -> Response {
         // Never quiet: a request that announces itself is one that does work
         // (a POST, the WebSocket upgrade), and no such request is a poll —
         // `quiet_request` could not say otherwise even with the status in hand.
-        record(
+        record_into(
+            sink,
             source,
             Some(Level::Info),
             false,
@@ -1040,13 +1171,14 @@ async fn observe(source: Source, req: Request, next: Next) -> Response {
     // Decided here, with the status in hand, not on arrival: the same poll is
     // routine while it succeeds and exactly what the owner needs to see the
     // moment it does not.
-    let quiet = quiet_request(source, &method, &raw_path, status);
+    let quiet = quiet_request(source, &method, &raw_path, status, ms);
     let streaming = is_streaming(&response);
     let bytes = response_bytes(&response).map_or_else(String::new, |n| format!(" {n} B"));
     // For a streamed response this is time-to-first-byte, not the whole
     // generation: axum hands back the response head as soon as the stream
     // exists. The generation's own progress arrives on the `server` source.
-    record(
+    record_into(
+        sink,
         source,
         Some(level_for_status(status)),
         quiet,
@@ -1162,11 +1294,11 @@ pub fn install() {
         // nothing works.
         let text = if capture::install() {
             format!(
-                "[mummu-serve] logs: capturing stdout/stderr into a {MAX_LINES}-line ring (+{QUIET_LINES} for health/poll traffic) — GET /logs"
+                "[mummu-serve] logs: capturing stdout/stderr into a {MAX_LINES}-line ring (+{QUIET_LINES} for health/poll traffic, +{ERROR_LINES} for error responses) — GET /logs"
             )
         } else {
             format!(
-                "[mummu-serve] logs: request entries only — this platform has no stdout/stderr capture, so the `server` source stays empty and the process's own prints go to the console; {MAX_LINES}-line ring (+{QUIET_LINES} for health/poll traffic) — GET /logs"
+                "[mummu-serve] logs: request entries only — this platform has no stdout/stderr capture, so the `server` source stays empty and the process's own prints go to the console; {MAX_LINES}-line ring (+{QUIET_LINES} for health/poll traffic, +{ERROR_LINES} for error responses) — GET /logs"
             )
         };
         push(Source::Server, text);
@@ -1396,6 +1528,12 @@ mod tests {
     /// A quiet-ring line: a poll, exactly as the middleware records one.
     fn poll(ring: &mut Ring, text: &str) {
         ring.record(line(Source::Api, Some(Level::Info), true, text.to_owned()));
+    }
+
+    /// An error-ring line: a failed request, exactly as the middleware
+    /// records one — level from the status, never quiet.
+    fn failed(ring: &mut Ring, source: Source, status: u16, text: &str) {
+        ring.record(line(source, Some(level_for_status(status)), false, text.to_owned()));
     }
 
     /// A deterministic, irregular traffic mix (xorshift64), so the merge and
@@ -1732,7 +1870,7 @@ mod tests {
         );
     }
 
-    // -- the two rings -------------------------------------------------------
+    // -- the three rings -----------------------------------------------------
     //
     // The first two tests are the regression guards for the defect v0.3.1
     // exists for, and they read only what v0.3.0's `Page` already had
@@ -1770,6 +1908,86 @@ mod tests {
         // And the reader who asks for the server's own output gets the load.
         let server = page(&ring, 0, MAX_LIMIT, Some(Source::Server));
         assert_eq!(texts(&server), [load]);
+    }
+
+    /// The scanner sweep: error responses are loud by design, and loud used
+    /// to mean the main ring, so a sweep of more than `MAX_LINES` paths
+    /// evicted the cold load. They have a ring of their own now — the load
+    /// survives any amount of probing, and the recent errors are still held.
+    #[test]
+    fn server_lines_survive_any_amount_of_error_traffic() {
+        let mut ring = Ring::new();
+        let load = "[mummu] load: 851/851 tensors — 14.46 GiB off the pack in 121s (122 MB/s)";
+        let chat = "POST /api/chat 200 121034 ms streaming model=qwen3.6-27b";
+        loud(&mut ring, Source::Server, load);
+        loud(&mut ring, Source::Api, chat);
+        // A server line that merely mentions an error is main-ring history,
+        // never error-ring traffic a sweep can cycle away.
+        loud(&mut ring, Source::Server, "[mummu] load error: retrying tensor 12");
+        let sweep = ERROR_LINES * 40;
+        for i in 0..sweep {
+            failed(&mut ring, Source::Shim, 404, &format!("GET /probe-{i} 404 1 ms"));
+        }
+        failed(&mut ring, Source::Api, 500, "GET /api/models 500 2 ms");
+
+        assert_eq!(ring.errors.len(), ERROR_LINES, "bounded");
+        let all = page(&ring, 0, MAX_LIMIT, None);
+        let kept: Vec<&str> = all
+            .lines
+            .iter()
+            .filter(|l| !error_response(l))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            [load, chat, "[mummu] load error: retrying tensor 12"],
+            "every main-ring line is still held"
+        );
+        assert_eq!(all.dropped, 0, "nothing the reader could see was lost");
+        assert_eq!(all.dropped_total, 0, "the main ring lost nothing");
+        assert_eq!(
+            all.dropped_error_total,
+            (sweep + 1 - ERROR_LINES) as u64,
+            "the sweep aged out of its own ring, counted on its own total"
+        );
+        // The newest error is the one kept — "is something failing now?"
+        let errors: Vec<_> = all.lines.iter().filter(|l| error_response(l)).collect();
+        assert_eq!(errors.len(), ERROR_LINES);
+        assert_eq!(errors.last().expect("errors held").text, "GET /api/models 500 2 ms");
+    }
+
+    /// `oldest` is the minimum over ALL THREE rings. The restart re-sync
+    /// lands a stale cursor at `oldest - 1`, so whichever ring holds the
+    /// oldest line, that line is where the replay starts — a main-ring-only
+    /// `oldest` would splice the restart in after it.
+    #[test]
+    fn oldest_is_the_minimum_over_all_three_rings() {
+        // Quiet oldest.
+        let mut ring = Ring::new();
+        poll(&mut ring, "GET /api/health 200 1 ms");
+        loud(&mut ring, Source::Server, "startup");
+        failed(&mut ring, Source::Shim, 404, "GET /.env 404 1 ms");
+        assert_eq!(ring.oldest(), 1);
+        let replay = page(&ring, u64::MAX, MAX_LIMIT, None);
+        assert_eq!(replay.lines[0].seq, replay.oldest);
+        assert_eq!(replay.lines[0].text, "GET /api/health 200 1 ms");
+
+        // Error oldest, after the main ring has overrun past it.
+        let mut ring = Ring::new();
+        failed(&mut ring, Source::Shim, 404, "GET /.env 404 1 ms");
+        for i in 0..MAX_LINES + 5 {
+            loud(&mut ring, Source::Server, &format!("later {i}"));
+        }
+        assert_eq!(ring.oldest(), 1, "the error line is the oldest held");
+        let replay = page(&ring, u64::MAX, MAX_LIMIT, None);
+        assert_eq!(replay.lines[0].seq, 1);
+        assert_eq!(replay.lines[0].text, "GET /.env 404 1 ms");
+        assert_eq!(replay.dropped, 5, "the main lines evicted before the replay's cursor");
+
+        // Main oldest, and the empty ring.
+        let ring = ring_of(&[(Source::Server, "one")]);
+        assert_eq!(ring.oldest(), 1);
+        assert_eq!(Ring::new().oldest(), 1, "next_seq when nothing is held");
     }
 
     /// `dropped` counts MAIN-ring losses and nothing else. The page draws a
@@ -1854,27 +2072,33 @@ mod tests {
     }
 
     /// Paged through in small pieces, the merged read is every held line of
-    /// both rings, each exactly once, in strictly increasing seq — on an
-    /// irregular mix where both rings have evicted at their own rates. And it
+    /// all three rings, each exactly once, in strictly increasing seq — on an
+    /// irregular mix where all three have evicted at their own rates. And it
     /// is NOT contiguous, which is exactly why nothing may treat a seq jump
     /// as a gap.
     #[test]
-    fn the_merged_read_is_in_seq_order_across_both_rings() {
+    fn the_merged_read_is_in_seq_order_across_all_three_rings() {
         let mut ring = Ring::new();
         let mut mix = Mix(0x5eed_1234_abcd_0001);
         for i in 0..(MAX_LINES + QUIET_LINES) * 4 {
             if mix.next().is_multiple_of(3) {
                 loud(&mut ring, Source::Server, &format!("server {i}"));
+            } else if mix.next().is_multiple_of(5) {
+                failed(&mut ring, Source::Shim, 404, &format!("GET /probe-{i} 404 1 ms"));
             } else {
                 poll(&mut ring, &format!("GET /api/health 200 {i} ms"));
             }
         }
-        assert!(ring.dropped_total > 0 && ring.dropped_quiet_total > 0);
+        assert!(
+            ring.dropped_total > 0 && ring.dropped_quiet_total > 0 && ring.dropped_error_total > 0,
+            "all three rings evicted at their own rates"
+        );
 
         let mut held: Vec<u64> = ring
             .lines
             .iter()
             .chain(&ring.quiet)
+            .chain(&ring.errors)
             .map(|l| l.seq)
             .collect();
         held.sort_unstable();
@@ -1893,10 +2117,10 @@ mod tests {
             seen.windows(2).all(|w| w[0] < w[1]),
             "strictly increasing seq"
         );
-        assert_eq!(seen, held, "every held line of both rings, once");
+        assert_eq!(seen, held, "every held line of all three rings, once");
         assert!(
             seen.windows(2).any(|w| w[1] > w[0] + 1),
-            "a merged read has holes where quiet lines aged out — holes, not gaps"
+            "a merged read has holes where side-ring lines aged out — holes, not gaps"
         );
 
         // A source filter over the merge keeps the order, and keeps the quiet
@@ -2003,10 +2227,41 @@ mod tests {
         );
     }
 
+    /// A client paging with a small `limit` hears about each loss once.
+    /// `dropped` used to count every main-ring eviction after `since`,
+    /// including those past the page's own cursor, so the same loss was
+    /// reported again on the next page; bounded by the cursor, the pages'
+    /// counts sum to the loss exactly.
+    #[test]
+    fn dropped_is_not_double_counted_by_a_small_limit_pager() {
+        let mut ring = Ring::new();
+        loud(&mut ring, Source::Server, "seen");
+        let cursor = page(&ring, 0, MAX_LIMIT, None).cursor;
+        for i in 0..MAX_LINES + 25 {
+            loud(&mut ring, Source::Server, &format!("missed {i}"));
+            poll(&mut ring, "GET /api/health 200 1 ms");
+            failed(&mut ring, Source::Shim, 404, "GET /.env 404 1 ms");
+        }
+        let (mut cursor, mut total, mut guard) = (cursor, 0, 0);
+        loop {
+            guard += 1;
+            assert!(guard < 1000, "paging must terminate");
+            let next = page(&ring, cursor, 10, None);
+            assert!(next.dropped_exact);
+            total += next.dropped;
+            cursor = next.cursor;
+            if !next.more {
+                break;
+            }
+        }
+        assert_eq!(total, 25, "each of the 25 lost lines reported exactly once");
+    }
+
     /// `dropped` against a brute-force count, from every cursor position, on
     /// an irregular mix long enough to overrun the eviction memory — so both
     /// the exact path and the floor path run. Exact means equal; a floor
-    /// must never exceed the truth and never hide a real gap.
+    /// must never exceed the truth and never hide a real gap. The truth is
+    /// bounded by each page's own cursor, as `dropped` is.
     #[test]
     fn dropped_matches_a_brute_force_count_or_says_it_is_a_floor() {
         let mut ring = Ring::new();
@@ -2016,6 +2271,8 @@ mod tests {
             if mix.next().is_multiple_of(3) {
                 loud(&mut ring, Source::Server, &format!("server {i}"));
                 main_seqs.push(ring.next_seq - 1);
+            } else if mix.next().is_multiple_of(5) {
+                failed(&mut ring, Source::Shim, 404, "GET /.env 404 1 ms");
             } else {
                 poll(&mut ring, "GET /api/health 200 1 ms");
             }
@@ -2033,11 +2290,11 @@ mod tests {
             if since >= ring.next_seq {
                 continue; // a re-sync, covered by its own test
             }
+            let p = page(&ring, since, 1 + (since % 50) as usize, None);
             let truth = main_seqs
                 .iter()
-                .filter(|&&s| s > since && s < front)
+                .filter(|&&s| s > since && s <= p.cursor && s < front)
                 .count() as u64;
-            let p = page(&ring, since, 1, None);
             if p.dropped_exact {
                 assert_eq!(p.dropped, truth, "since={since}");
                 exact += 1;
@@ -2047,7 +2304,7 @@ mod tests {
                     "a floor above the truth at since={since}"
                 );
                 assert!(
-                    p.dropped > 0,
+                    truth == 0 || p.dropped > 0,
                     "a real gap reported as none at since={since}"
                 );
                 floors += 1;
@@ -2089,6 +2346,8 @@ mod tests {
         // Added, never substituted.
         assert_eq!(body["quiet_capacity"], json!(QUIET_LINES));
         assert_eq!(body["dropped_quiet_total"], json!(0));
+        assert_eq!(body["error_capacity"], json!(ERROR_LINES));
+        assert_eq!(body["dropped_error_total"], json!(0));
         assert_eq!(body["dropped_exact"], json!(true));
     }
 
@@ -2369,7 +2628,7 @@ mod tests {
         ];
         for (source, method, path, status, want, why) in table {
             assert_eq!(
-                quiet_request(*source, method, path, *status),
+                quiet_request(*source, method, path, *status, 3),
                 *want,
                 "{} {method} {path} {status} ({why})",
                 source.as_str()
@@ -2378,10 +2637,82 @@ mod tests {
             // right while no request that announces itself can ever be quiet.
             if announces_start(method, path) {
                 assert!(
-                    !quiet_request(*source, method, path, 200),
+                    !quiet_request(*source, method, path, 200, 3),
                     "{method} {path} announces itself, so it must be loud"
                 );
             }
+        }
+        // Latency is part of the rule: a poll is only routine while it
+        // answers promptly. A successful listing that takes 30 s under a
+        // cold load's seek storm is the symptom, not a heartbeat.
+        assert!(quiet_request(Api, &get, "/api/models", 200, QUIET_MAX_MS));
+        assert!(!quiet_request(Api, &get, "/api/models", 200, QUIET_MAX_MS + 1));
+        assert!(!quiet_request(Api, &get, "/api/models", 200, 30_000));
+        assert!(!quiet_request(Api, &get, "/api/health", 200, 30_000));
+    }
+
+    /// The middleware hands `quiet_request` — and the ring routing — the
+    /// REAL response status. Driven through a real router, because the
+    /// table above cannot catch a middleware that decided quietness from
+    /// the path alone, or from a status it assumed: a health probe
+    /// answering 503 must land loud in the error ring, and the same probe
+    /// answering 200 quiet in the quiet ring.
+    #[tokio::test]
+    async fn the_middleware_decides_quietness_from_the_real_status() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+
+        async fn serve_status(sink: Arc<Mutex<Ring>>, status: u16) {
+            let app = axum::Router::new()
+                .route(
+                    "/api/health",
+                    axum::routing::get(move || async move {
+                        axum::http::StatusCode::from_u16(status).expect("a status")
+                    }),
+                )
+                .layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+                    let sink = Arc::clone(&sink);
+                    async move { observe_into(&sink, Source::Api, req, next).await }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
+            let addr = listener.local_addr().expect("an address");
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            // A blocking client on its own thread: the server task needs the
+            // runtime, and this test needs the response fully recorded
+            // before it looks — the middleware records before the head goes
+            // out, so a complete response means the line is in the ring.
+            tokio::task::spawn_blocking(move || {
+                let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+                stream
+                    .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .expect("write the request");
+                let mut answer = String::new();
+                stream.read_to_string(&mut answer).expect("read the answer");
+                assert!(answer.contains(&status.to_string()), "the answer: {answer}");
+            })
+            .await
+            .expect("the client thread");
+            server.abort();
+        }
+
+        let sink = Arc::new(Mutex::new(Ring::new()));
+        serve_status(Arc::clone(&sink), 503).await;
+        {
+            let ring = lock(&sink);
+            assert_eq!(ring.quiet.len(), 0, "a failing probe is not quiet");
+            assert_eq!(ring.lines.len(), 0, "nor main-ring history");
+            assert_eq!(ring.errors.len(), 1, "it lands in the error ring");
+            let line = &ring.errors[0];
+            assert!(!line.quiet);
+            assert_eq!(line.level, Level::Error);
+            assert!(line.text.starts_with("GET /api/health 503 "), "{}", line.text);
+        }
+        serve_status(Arc::clone(&sink), 200).await;
+        {
+            let ring = lock(&sink);
+            assert_eq!(ring.quiet.len(), 1, "the same probe succeeding is quiet");
+            assert!(ring.quiet[0].quiet);
+            assert!(ring.quiet[0].text.starts_with("GET /api/health 200 "));
         }
     }
 

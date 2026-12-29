@@ -32,14 +32,20 @@ fn greedy(g: &Graph, prompt: &[u32], n: usize, dev: &burn::tensor::Device) -> Ve
 #[test]
 #[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card"]
 fn a_reused_session_decodes_what_a_fresh_one_does_for_every_state_kind() {
-    let mut bad = Vec::new();
+    let (mut bad, mut skipped) = (Vec::new(), Vec::new());
     for (kind, var) in [("attention", "MUMMU_OLMOE_GGUF")] {
-        let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+        let Ok(path) = std::env::var(var) else {
+            skipped.push(format!("{kind} ({var})"));
+            continue;
+        };
         let ok = std::panic::catch_unwind(|| reuse_equals_fresh(&path)).is_ok();
         eprintln!("state kind {kind}: {}", if ok { "ok" } else { "WRONG" });
         if !ok {
             bad.push(kind);
         }
+    }
+    if !skipped.is_empty() {
+        eprintln!("{} leg(s) skipped for missing fixtures: {}", skipped.len(), skipped.join(", "));
     }
     assert!(bad.is_empty(), "a reused session answered from the previous request's state: {bad:?}");
 }
@@ -49,7 +55,11 @@ fn a_reused_session_decodes_what_a_fresh_one_does_for_every_state_kind() {
 #[test]
 #[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
 fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
-    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let Ok(path) = std::env::var("MUMMU_OLMOE_GGUF") else {
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+        return;
+    };
+    assert!(std::path::Path::new(&path).is_file(), "MUMMU_OLMOE_GGUF is not a file: {path}");
     let dev = mummu::backend::cuda_device();
     let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
     let pool = mummu::onboard::moe::pool(&g).expect("OLMoE routes");
@@ -151,7 +161,11 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
 #[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
 fn a_routed_step_in_parts_outlives_moves_between_requests() {
     use mummu::onboard::place;
-    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let Ok(path) = std::env::var("MUMMU_OLMOE_GGUF") else {
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+        return;
+    };
+    assert!(std::path::Path::new(&path).is_file(), "MUMMU_OLMOE_GGUF is not a file: {path}");
     let dev = mummu::backend::cuda_device();
     let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
     let homes = |g: &Graph, mode: u8| {

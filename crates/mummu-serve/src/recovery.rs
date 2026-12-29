@@ -681,7 +681,7 @@ impl State {
     }
 
     /// A clean load on `devices` resolves their failures (and the previous
-    /// process's, when it named one of them or none). The lines to log.
+    /// process's note, on any device — see below). The lines to log.
     fn clear_on_clean_load(&mut self, model: &str, devices: &[DeviceKey]) -> Vec<String> {
         let mut lines = Vec::new();
         let proves = |k: DeviceKey| devices.contains(&k) || k == DeviceKey::Unattributed;
@@ -697,11 +697,12 @@ impl State {
                 ));
             }
         }
-        let clears_previous = self
-            .previous
-            .as_ref()
-            .is_some_and(|p| p.device.is_empty() || labels.contains(&p.device));
-        if clears_previous {
+        // The previous process's note goes on ANY clean load, not only one
+        // on the device it named: its message says nothing is loaded yet,
+        // which a load on another device makes false, and the note then
+        // outlived the state it described. The failed device's own poison
+        // is separate (above) and still clears only on its own load.
+        if self.previous.is_some() {
             self.previous = None;
             lines.push(format!(
                 "{model} loaded cleanly on {} — the previous process's failure is behind us",
@@ -1486,13 +1487,17 @@ fn begin_exit(reason: &str, device: &str) {
     // process is gone by the deadline, so `restarting` cannot become a
     // permanent state that needs a person to clear.
     arm_watchdog(supervisor.hard_exit, supervisor.timing.deadline);
+    // The exit's time is when it was DECIDED, not when the evidence is
+    // rendered after the drain: a hung exit stamped at render time looked
+    // ~20 s earlier than it was, and clean.
+    let decided_ms = now_ms();
     let spawned = std::thread::Builder::new()
         .name("mummu-restart".to_owned())
         .spawn({
             let supervisor = supervisor.clone();
             let reason = reason.to_owned();
             let device = device.to_owned();
-            move || run_exit(&supervisor, &reason, &device, supervisor.timing)
+            move || run_exit(&supervisor, &reason, &device, supervisor.timing, decided_ms)
         });
     if spawned.is_err() {
         // No thread to wait on: skip the drain rather than never exit.
@@ -1501,12 +1506,20 @@ fn begin_exit(reason: &str, device: &str) {
             grace: Duration::ZERO,
             ..supervisor.timing
         };
-        run_exit(&supervisor, reason, device, rushed);
+        run_exit(&supervisor, reason, device, rushed, decided_ms);
     }
 }
 
 /// Terminate at `deadline`, whatever the exit is doing by then.
 fn arm_watchdog(hard_exit: fn(i32), deadline: Duration) {
+    // Said when armed, not only when it fires: the firing line is printed
+    // by a process about to `_exit`, so nothing persists it — the evidence
+    // file is written before the drain (see `run_exit`) and carries this
+    // line, so a watchdog-ended exit does not look clean on `/logs`.
+    eprintln!(
+        "[mummu-serve] recovery: exit watchdog armed — if the exit has not finished within \
+         {deadline:?}, the process is terminated with code {EXIT_RESTART}"
+    );
     let armed = std::thread::Builder::new()
         .name("mummu-exit-watchdog".to_owned())
         .spawn(move || {
@@ -1550,12 +1563,63 @@ fn terminate_now(code: i32) {
 /// The exit itself: say why, let open responses finish, leave the evidence —
 /// the fast local copy first, the models-root copy with a bounded wait — and
 /// go. Blocking, on a thread of its own, under the watchdog.
-fn run_exit(supervisor: &Supervisor, reason: &str, device: &str, timing: ExitTiming) {
+fn run_exit(
+    supervisor: &Supervisor,
+    reason: &str,
+    device: &str,
+    timing: ExitTiming,
+    decided_ms: u64,
+) {
     eprintln!(
         "[mummu-serve] recovery: {reason} — exiting with code {EXIT_RESTART} so the supervisor \
          starts a clean process (Docker: restart: unless-stopped); the next request loads the \
          model again"
     );
+    // The evidence goes down BEFORE the drain, local copy only, and is
+    // rewritten after it with the final tail. If the drain or the exit
+    // hangs and the watchdog ends the process, this early copy — header
+    // stamped at the decision, watchdog line in the tail — is what the
+    // next process replays, instead of nothing. The models root is not
+    // touched here: a stalled array must not hold the drain (below).
+    let restarts_ms = {
+        let mut st = state();
+        st.restarts_ms.push(decided_ms);
+        st.restarts_ms.clone()
+    };
+    let header = evidence::Header {
+        reason: reason.to_owned(),
+        exit_code: EXIT_RESTART,
+        exited_at_ms: decided_ms,
+        version: crate::status::VERSION.to_owned(),
+        build: crate::status::BUILD.to_owned(),
+        restarts_ms,
+        device: Some(device.to_owned()),
+    };
+    let mut early_lines = logs::tail(EVIDENCE_LINES);
+    // The watchdog's line, in the file by construction rather than by
+    // whether the log tee had captured the print yet: if this copy is the
+    // one replayed, the exit hung and the watchdog ended it.
+    early_lines.push(logs::LogLine {
+        seq: 0,
+        unix_ms: decided_ms,
+        level: logs::Level::Error,
+        source: logs::Source::Server,
+        quiet: false,
+        text: format!(
+            "[mummu-serve] recovery: exit watchdog armed — if the exit has not finished \
+             within {:?}, the process is terminated with code {EXIT_RESTART}; if this is \
+             the last line, that is what happened",
+            timing.deadline
+        ),
+    });
+    let early = evidence::render(&header, &early_lines);
+    if let Err(e) = evidence::write_private(&supervisor.local, &early) {
+        eprintln!(
+            "[mummu-serve] recovery: could not write the early evidence copy in {} ({e}); \
+             the final copy below is the only one",
+            supervisor.local.display()
+        );
+    }
     let deadline = Instant::now() + timing.drain;
     while IN_FLIGHT.load(SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -1569,20 +1633,6 @@ fn run_exit(supervisor: &Supervisor, reason: &str, device: &str, timing: ExitTim
         );
     }
     std::thread::sleep(timing.grace);
-    let restarts_ms = {
-        let mut st = state();
-        st.restarts_ms.push(now_ms());
-        st.restarts_ms.clone()
-    };
-    let header = evidence::Header {
-        reason: reason.to_owned(),
-        exit_code: EXIT_RESTART,
-        exited_at_ms: now_ms(),
-        version: crate::status::VERSION.to_owned(),
-        build: crate::status::BUILD.to_owned(),
-        restarts_ms,
-        device: Some(device.to_owned()),
-    };
     let rendered = evidence::render(&header, &logs::tail(EVIDENCE_LINES));
     // The copy the next process can count on, first.
     let local_written = match evidence::write_private(&supervisor.local, &rendered) {
@@ -2476,6 +2526,18 @@ mod tests {
         .expect("a failed sync is a failed load");
         assert!(fault.cause.contains("invalid state"), "{fault:?}");
         assert_eq!(fault.devices, vec![CUDA0]);
+
+        // ANY epoch movement fails the load — even one no device thread
+        // claimed (cubecl's text on a request thread) while a load that
+        // touched only the host ran. Nothing can tell a load that raced
+        // that failure from one that caused it.
+        let mark = super::mark();
+        let fault = load_fault(&mark, &[DeviceKey::Host], || {
+            device_thread_panic("tokio-rt-worker", INVALID_READ);
+            Ok(())
+        })
+        .expect("an unattributed epoch movement during a load fails the load");
+        assert_eq!(fault.devices, vec![DeviceKey::Host]);
         reset_for_tests();
     }
 
@@ -2765,6 +2827,43 @@ mod tests {
         load_succeeded("qwen3.8-27b-ud-q4ks", &[CUDA0, DeviceKey::Host]);
         assert!(!poisoned());
         assert_eq!(current(), None);
+        reset_for_tests();
+    }
+
+    /// The previous process's note says nothing is loaded yet, so a clean
+    /// load on ANY device ends it — it used to outlive a load on a device
+    /// other than the one it named, describing a state that no longer
+    /// held. (The named device's own poison is separate and still clears
+    /// only on its own load, above.)
+    #[test]
+    fn a_clean_load_on_another_device_ends_the_previous_process_note() {
+        let _serial = crate::progress_serial_blocking();
+        reset_for_tests();
+        let root = Scratch::new("prev-note");
+        let local = Scratch::new("prev-note-local");
+        let now = now_ms();
+        evidence::write_private(
+            local.path(),
+            &evidence::render(&header(now - 5_000), &[]),
+        )
+        .expect("write");
+        supervise_for_tests(
+            root.path(),
+            local.path(),
+            fake_exit,
+            never_called,
+            NO_WATCHDOG,
+        );
+        let e = current().expect("the previous failure is shown");
+        assert!(e.previous_process, "{e:?}");
+        assert_eq!(e.device, "GPU (cuda)");
+
+        load_succeeded("qwen2.5-0.5b-instruct", &[DeviceKey::Host]);
+        assert_eq!(
+            current(),
+            None,
+            "the previous process's note outlived a clean load on another device"
+        );
         reset_for_tests();
     }
 
@@ -3166,6 +3265,74 @@ mod tests {
             !root.path().join(EVIDENCE_DIR).exists(),
             "the exit wrote to the models root although the local copy was already on disk"
         );
+        reset_for_tests();
+    }
+
+    /// The evidence is on disk BEFORE the drain, stamped when the exit was
+    /// decided, with the watchdog's line in it: an exit that hangs and is
+    /// ended by the watchdog used to leave nothing (or a header stamped at
+    /// render time, ~20 s early and clean-looking on `/logs`).
+    #[test]
+    fn the_evidence_is_written_before_the_drain_with_the_watchdog_line() {
+        let _serial = crate::progress_serial_blocking();
+        reset_for_tests();
+        install_panic_hook();
+        let root = Scratch::new("early-evidence");
+        let local = Scratch::new("early-evidence-local");
+        supervise_for_tests(
+            root.path(),
+            local.path(),
+            stalled_exit,
+            never_called,
+            NO_WATCHDOG,
+        );
+        let before = STALLED_EXITS.load(SeqCst);
+        // A response still open holds the drain (3 s in tests).
+        let open = InFlight::enter();
+        let decided_after = now_ms();
+        let _ = record_failure("m", &[CUDA0], "out of device memory");
+        let _ = record_failure("m", &[CUDA0], "out of device memory");
+        assert!(restarting());
+
+        // While the drain is still waiting, the early copy is already there.
+        let path = local.path().join(EVIDENCE_FILE);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            path.exists(),
+            "no evidence on disk while the exit was still draining"
+        );
+        assert_eq!(
+            STALLED_EXITS.load(SeqCst),
+            before,
+            "the exit was taken before the drain finished"
+        );
+        let text = std::fs::read_to_string(&path).expect("read early evidence");
+        assert!(
+            text.contains("exit watchdog armed"),
+            "the watchdog's line is not persisted: {text}"
+        );
+        let head: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("header line")).expect("header JSON");
+        let exited_at = head["exited_at_ms"].as_u64().expect("exited_at_ms");
+        assert!(
+            exited_at >= decided_after && exited_at <= now_ms(),
+            "exited_at_ms {exited_at} is not the decision time"
+        );
+        assert_eq!(
+            head["restarts_ms"].as_array().map(|a| a.len()),
+            Some(1),
+            "the restart budget is in the early copy: {head}"
+        );
+
+        drop(open);
+        assert!(
+            wait_for(&STALLED_EXITS, before + 1, Duration::from_secs(5)),
+            "the exit was not taken once the response closed"
+        );
+        wait_for_exit_threads();
         reset_for_tests();
     }
 

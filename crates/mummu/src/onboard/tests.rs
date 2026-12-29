@@ -169,7 +169,11 @@ fn a_decoder_over_a_memory_steps_statically_as_it_does_dynamically() {
 #[test]
 #[ignore = "needs MUMMU_OLMOE_GGUF (a mixture)"]
 fn real_graph_matches_the_plain_forward() {
-    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+    let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(std::path::PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+        return;
+    };
+    assert!(path.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", path.display());
     let device = crate::backend::cpu_device();
     let g = super::open(&path, &device).unwrap();
     let r = Reference(&g);
