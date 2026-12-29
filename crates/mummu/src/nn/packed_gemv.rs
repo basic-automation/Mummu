@@ -79,18 +79,6 @@ pub fn kblock_scheme() -> QuantScheme {
         .per_block([128, 1], ScaleDtype::F32)
 }
 
-/// Whether the packed path is enabled (`MUMMU_PACKED_GEMV`, default on —
-/// `0`/`off`/`false` falls back to burn's dequantize-first matmul
-/// everywhere, matching the repo's other default-on switches).
-pub fn packed_gemv_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_PACKED_GEMV").map_or(true, |v| {
-            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
-    })
-}
-
 /// Route one decode-shape matmul through the packed GEMV when everything
 /// lines up (m=1, Q4S block-32, path enabled); `None` means the caller
 /// should use its existing matmul.
@@ -103,13 +91,8 @@ pub fn try_q4s_gemv(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
         return None;
     }
     let m = x.dims()[0];
-    // Ahead of the `MUMMU_PACKED_GEMV` switch on purpose: for this layout
-    // the "fallback" it selects computes garbage (see `kblock_matmul`).
     if is_kblock(&scheme) {
         return Some(kblock_matmul(x, w, m));
-    }
-    if !packed_gemv_enabled() {
-        return None;
     }
     if m == 1 {
         let y = <burn::backend::Dispatch as Q4GemvOps>::q4s_gemv(
@@ -315,7 +298,6 @@ pub fn host_twin(w: &Tensor<2>) -> Option<std::sync::Arc<crate::flex::kernels::P
     if !scheme_supported(&scheme)
         || is_kblock(&scheme)
         || !matches!(scheme.value, QuantValue::Q4S)
-        || !packed_gemv_enabled()
         || !crate::flex::registry::enabled()
         || !crate::backend::is_flex(&w.device())
         || !w.dims()[0].is_multiple_of(32)
@@ -349,7 +331,7 @@ pub trait Q4HeadOps: Backend {
 /// `None` means: use the dense head.
 #[must_use]
 pub fn try_q4s_head(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
-    if !crate::flex::head::enabled() || !packed_gemv_enabled() {
+    if !crate::flex::head::enabled() {
         return None;
     }
     if x.dims()[0] != 1 || !crate::backend::is_flex(&x.device()) {
@@ -819,16 +801,10 @@ mod cube_impl {
         let props = client.properties();
         // Usable L2 for a streaming weight; 3/4 is the common working
         // fraction once the activation and output tiles are accounted for.
-        let l2 = (props.hardware.max_shared_memory_size as u64)
-            .checked_mul(0)
-            .and(None::<u64>)
-            .or_else(|| {
-                std::env::var("MUMMU_L2_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map(|m| m << 20)
-            })
-            .map(|b| b / 4 * 3);
+        // No L2 figure is derived yet (the roadmap's automatic-L2 item);
+        // until it is, the prior runs blind rather than from a variable.
+        let _ = props;
+        let l2: Option<u64> = None;
         let weight_bytes =
             (n_words as u64 * k_len as u64 * 4) + (w_scales.meta.num_elements() as u64 * 4);
         let candidates = candidates.unwrap_or_else(|| {
@@ -990,19 +966,10 @@ mod cube_impl {
     }
 
     /// Rows of x one workgroup carries through the K-axis kernel: 1 for the
-    /// decode GEMV, `MUMMU_KROWS` (default 4) for a batch.
+    /// decode GEMV, 4 for a batch (deriving it from the shape is the
+    /// roadmap's rows-per-launch item).
     fn kblock_rows(m: usize) -> usize {
-        static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        if m == 1 {
-            return 1;
-        }
-        *ROWS.get_or_init(|| {
-            std::env::var("MUMMU_KROWS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&v| matches!(v, 1 | 2 | 4 | 8))
-                .unwrap_or(4)
-        })
+        if m == 1 { 1 } else { 4 }
     }
 
     pub(super) fn q4s_gemv_cube<R: CubeRuntime>(
@@ -1055,11 +1022,7 @@ mod cube_impl {
         // A batch of rows has the parallelism the single-row GEMV had to
         // split K for: one fixed shape, no tuning pass.
         if layout == Layout::KBlocks && x.meta.shape()[0] > 1 {
-            let split = std::env::var("MUMMU_KSPLIT")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&v| matches!(v, 1 | 2 | 4 | 8))
-                .unwrap_or(4);
+            let split = 4;
             return launch(kblock_config(
                 if k_len.is_multiple_of(split) {
                     split

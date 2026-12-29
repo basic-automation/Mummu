@@ -30,17 +30,14 @@
 //! | `MUMMU_APP_ADDR`        | `127.0.0.1:8095` | native API + UI bind address     |
 //! | `MUMMU_APP_OLLAMA_ADDR` | `127.0.0.1:11435`| ollama shim bind (`off` disables)|
 //! | `MUMMU_MODELS_DIR`      | `./models`       | model store                      |
-//! | `MUMMU_BACKEND`         | auto             | `cuda` \| `wgpu`/`gpu` \| `cpu`  |
-//! | `MUMMU_FORCE_CPU`       | unset            | `1` pins the CPU backend         |
 //!
 //! `MUMMU_ADDR` / `MUMMU_OLLAMA_ADDR` are honored as fallbacks so a host that
 //! already exports the server's variables keeps working, but the `APP_`
 //! spellings win: the defaults deliberately differ (loopback here, `0.0.0.0`
 //! for the headless binary), and a desktop app that silently published a
 //! model runner to the LAN because some unrelated shell had `MUMMU_ADDR` set
-//! would be a nasty surprise. Backend selection is *not* re-implemented here
-//! — `MUMMU_BACKEND` stays authoritative inside the engine, which is the
-//! only thing that knows which adapters exist.
+//! would be a nasty surprise. Backend selection is *not* configurable:
+//! the engine probes the adapters and races what it finds.
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};

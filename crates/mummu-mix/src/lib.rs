@@ -63,29 +63,6 @@ pub enum QuantPolicy {
 }
 
 impl QuantPolicy {
-    /// Parse the `MUMMU_QUANT` convention: `q8` / `int8` → [`Self::Q8`],
-    /// `off`/empty/unset → [`Self::Off`]. Unknown values are a loud error.
-    ///
-    /// # Errors
-    /// If `MUMMU_QUANT` is set to anything other than `f16`/`fp16`,
-    /// `q8`/`int8`, `q4`/`int4`, `q2`/`int2`, `off` or the empty string
-    /// (case-insensitive); the message names the offending value.
-    pub fn from_env() -> Result<Self, String> {
-        match std::env::var("MUMMU_QUANT") {
-            Err(_) => Ok(Self::Off),
-            Ok(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => Ok(Self::Off),
-            Ok(v) if v.eq_ignore_ascii_case("q8") || v.eq_ignore_ascii_case("int8") => Ok(Self::Q8),
-            Ok(v) if v.eq_ignore_ascii_case("q4") || v.eq_ignore_ascii_case("int4") => Ok(Self::Q4),
-            Ok(v) if v.eq_ignore_ascii_case("q2") || v.eq_ignore_ascii_case("int2") => Ok(Self::Q2),
-            Ok(v) if v.eq_ignore_ascii_case("f16") || v.eq_ignore_ascii_case("fp16") => {
-                Ok(Self::F16)
-            }
-            Ok(other) => Err(format!(
-                "unknown MUMMU_QUANT {other:?} (expected f16, q8, q4, q2, or off)"
-            )),
-        }
-    }
-
     /// Bits per stored weight — what the placement planner budgets with.
     /// `Off` is f32.
     #[must_use]
