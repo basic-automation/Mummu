@@ -8257,6 +8257,7 @@
     splitting a multiply runs blind unless `MUMMU_L2_MIB` is set. Plan of 11 Dec 2026: use the
     adapter's L2 if cubecl exposes it, otherwise a small table by adapter name; on the processor
     read the cache sizes from the system. Low priority since expert files use other kernels.
+  - [x] **Rows per launch and split of the packed graphics kernel by shape.** Proposed on 11 Dec
     Done 2026-12-29: CubeCL exposes no cache size (checked 0.11.0-pre.3's `HardwareProperties`),
     so `backend::l2_cache_bytes` asks the CUDA driver (`CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`,
     hand-bound like NVML, matched by adapter name — covers NVIDIA under every runtime) and
@@ -8270,7 +8271,14 @@
     through the same per-shape race as single rows, or split 1 when the work fills the device (rows
     times columns at least 4 x the number of units x the workgroup size) and 4 otherwise. Batches
     still take a fixed default of 4. Left to the speed work; `MUMMU_KSPLIT` was also re-read from
-    the environment at every launch, a small cost that a one-time read fixes.
+    the environment at every launch, a small cost that a one-time read fixes. Done 2026-12-29 by
+    the race route (the occupancy formula is the arithmetic this file already records the card
+    refusing): `kblock_rows` derives rows from the batch, a batch races through `gemv_split_for`
+    with the batch (power-of-two bucketed) in the shape key and the small splits among its
+    candidates, defaulting to the old fixed split 4 until the race settles; `MUMMU_KROWS` and
+    `MUMMU_KSPLIT` are gone rather than read once, since derivation and the race replace them.
+    Not yet measured on a card — release testing owns whether the raced batch shapes beat the
+    fixed 4 they replace.
   - [ ] **Chunk sizes of the gated delta network.** `nn/gdn.rs` picks chunked or one-at-a-time per
     backend (`chunk_plan`), from a measurement on one machine: on a busy PC chunks were about 3x
     faster at 3 to 6 tokens and 2x at 64, with noisy reversals at 8 and 16, so the processor's
