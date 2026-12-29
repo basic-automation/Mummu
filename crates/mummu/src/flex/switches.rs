@@ -27,6 +27,11 @@
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]) where the best token is all
 //!   that is read ([`crate::models::BestOnly`]).
+//! - `host-head-bounded`: the packed host output layer dense, or by the
+//!   norm-bounded exact top-k walk ([`super::head`]) whose unevaluated
+//!   coordinates are sentinels. Exact for the candidates a request reads,
+//!   so it is timed like the two-pass head and never judged by: the judge
+//!   reads every logit, and a sentinel is not one.
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -68,6 +73,7 @@ pub struct Profile {
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
+    bounded_head: AtomicBool,
     kv_half_from: AtomicUsize,
     kv_e4m3_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
@@ -87,6 +93,7 @@ impl Default for Profile {
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
+            bounded_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
             kv_e4m3_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
@@ -158,6 +165,12 @@ impl Profile {
     #[must_use]
     pub fn two_pass_head(&self) -> bool {
         self.two_pass_head.load(Ordering::Relaxed)
+    }
+    /// May the packed host output layer run the bounded top-k walk
+    /// ([`super::head`]) instead of the dense product?
+    #[must_use]
+    pub fn bounded_head(&self) -> bool {
+        self.bounded_head.load(Ordering::Relaxed)
     }
     /// Rows from which the host's key/value cache is kept in f16
     /// (`usize::MAX`: never, 0: always).
@@ -304,6 +317,13 @@ pub fn half_prefill_forced() -> bool {
     judging() && half_prefill_on()
 }
 
+/// May the running model's packed host output layer run the bounded
+/// top-k walk (auto's timed pick; untuned: no, the dense head)?
+#[must_use]
+pub fn bounded_head_on() -> bool {
+    read(Profile::bounded_head, false)
+}
+
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {
@@ -381,6 +401,17 @@ pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
 pub fn two_pass_head_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
     (Knob { name: "host-head-two-pass".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.two_pass_head.store(s == 1, Ordering::Relaxed)))
+}
+
+/// `host-head-bounded` on `p`: 0 the dense packed head, 1 the
+/// norm-bounded exact top-k walk. The walk's sentinels are exact only
+/// for the candidates a request reads, so like the two-pass head it is
+/// timed as a best-token request runs it and judged on the dense logits
+/// ([`judging`] keeps it out of the judge's sample).
+#[must_use]
+pub fn bounded_head_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-head-bounded".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.bounded_head.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
@@ -525,5 +556,21 @@ mod tests {
         // A worker thread sees only what is installed on it.
         let got = std::thread::scope(|sc| sc.spawn(|| scoped(Some(Arc::clone(&a)), micro_batch)).join().unwrap());
         assert_eq!(got, 128);
+    }
+
+    /// The bounded head is one model's pick, not the process's: untuned
+    /// and uninstalled both read dense, and turning it on for one model
+    /// leaves another's head dense.
+    #[test]
+    fn the_bounded_head_is_each_models_own_pick() {
+        assert!(!bounded_head_on(), "no model installed: dense");
+        let a = Arc::new(Profile::default());
+        let b = Arc::new(Profile::default());
+        assert!(!a.bounded_head() && !b.bounded_head(), "untuned: dense");
+        (bounded_head_knob(&a).1)(1);
+        assert!(scoped(Some(Arc::clone(&a)), bounded_head_on));
+        assert!(!scoped(Some(Arc::clone(&b)), bounded_head_on));
+        (bounded_head_knob(&a).1)(0);
+        assert!(!scoped(Some(a), bounded_head_on), "the race can take it back");
     }
 }

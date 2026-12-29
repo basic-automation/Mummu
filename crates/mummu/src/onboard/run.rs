@@ -1867,6 +1867,14 @@ impl Graph {
         self.head().and_then(|h| self.head_param(h)).is_some_and(|p| crate::nn::kquant::coarse::fits(&p))
     }
 
+    /// Can the output layer run the bounded top-k walk
+    /// ([`crate::flex::head`])? A plain packed-Q4 linear head on flex;
+    /// a tied head's table is not that weight, and a biased head's
+    /// logits are not its rows' products alone.
+    pub(crate) fn bounded_head_fits(&self) -> bool {
+        matches!(self.head(), Some(Head::Linear(l)) if l.bias.is_none() && crate::nn::bounded_head_fits(&l.weight.val()))
+    }
+
     /// Free the output layer's 3-bit copy unless auto kept the two passes
     /// that read it ([`crate::nn::kquant::coarse::release`]).
     pub(crate) fn settle_head(&self) {
@@ -1896,8 +1904,8 @@ impl Graph {
             return y;
         }
         match head {
-            // The bounded-exact host head (SPEC P4.3/P4.4) when
-            // serve opted in and the weight is packed on flex.
+            // The bounded-exact host head (SPEC P4.3/P4.4) when this
+            // model's race picked it and the weight is packed on flex.
             Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
             // Run where the table lives; move only the logits.
             Head::Tied => {

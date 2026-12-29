@@ -79,7 +79,7 @@ pub use moe::{
     coverage_route,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, bounded_head_fits, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{QueryTemp, Rope, Stretch, apply_rope, rope_tables, rotate_half};
 

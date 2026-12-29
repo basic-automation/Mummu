@@ -865,7 +865,7 @@ mod tests {
                 let found = |g: &crate::onboard::Graph| {
                     let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
                     let h = &g.host;
-                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.two_pass_head())
+                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.two_pass_head(), h.bounded_head())
                 };
                 let was = found(&idle.graph);
                 ASKED.store(after, std::sync::atomic::Ordering::SeqCst);

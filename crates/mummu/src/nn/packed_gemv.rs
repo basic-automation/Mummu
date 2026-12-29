@@ -322,27 +322,37 @@ pub trait Q4HeadOps: Backend {
     fn q4s_head_topk(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self>;
 }
 
+/// Can `w` run the bounded-exact top-k head at all: packed Q4 on flex,
+/// with the twin path that builds its bound metadata? Whether it
+/// *should* is the model's raced pick
+/// (`flex::switches::bounded_head_knob`); auto offers the knob only
+/// where this holds.
+#[must_use]
+pub fn bounded_head_fits(w: &Tensor<2>) -> bool {
+    if !packed_gemv_enabled() || !crate::backend::is_flex(&w.device()) {
+        return false;
+    }
+    let DType::QFloat(scheme) = w.dtype() else {
+        return false;
+    };
+    scheme_supported(&scheme) && matches!(scheme.value, burn::tensor::quantization::QuantValue::Q4S)
+}
+
 /// Route the `lm_head` through the bounded-exact top-k path when everything
 /// lines up.
 ///
-/// That is: the path is enabled (serve opts in; the parity harness's
-/// full-softmax logprob legs must keep the dense head), the tensor lives
-/// on flex, it is a decode-shape call, and the weight is packed Q4.
-/// `None` means: use the dense head.
+/// That is: this model's auto race picked it
+/// (`flex::switches::bounded_head_on` — untuned, the dense head runs),
+/// auto is not judging (the judge reads every logit and the walk's
+/// unevaluated coordinates are sentinels), the tensor lives on flex, it
+/// is a decode-shape call, and the weight is packed Q4. `None` means:
+/// use the dense head.
 #[must_use]
 pub fn try_q4s_head(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
-    if !crate::flex::head::enabled() {
+    if !crate::flex::switches::bounded_head_on() || crate::flex::switches::judging() {
         return None;
     }
-    if x.dims()[0] != 1 || !crate::backend::is_flex(&x.device()) {
-        return None;
-    }
-    let DType::QFloat(scheme) = w.dtype() else {
-        return None;
-    };
-    if !scheme_supported(&scheme)
-        || !matches!(scheme.value, burn::tensor::quantization::QuantValue::Q4S)
-    {
+    if x.dims()[0] != 1 || !crate::backend::is_flex(&x.device()) || !bounded_head_fits(w) {
         return None;
     }
     let y = <burn::backend::Dispatch as Q4HeadOps>::q4s_head_topk(
@@ -2157,8 +2167,10 @@ mod tests {
     /// The bounded head end to end through `try_q4s_head`: with k covering
     /// the whole vocab every row is evaluated, so the sentinel-dense output
     /// must equal the dense GEMV bitwise — the plumbing proof (pruning
-    /// exactness is pinned at the kernel level in `flex::head`). Disabled
-    /// by default: the gate must decline until serve opts in.
+    /// exactness is pinned at the kernel level in `flex::head`). The gate
+    /// is the running model's own pick: it declines untuned, declines
+    /// while auto judges (sentinels are not logits), and engages only
+    /// under a profile whose race took it.
     #[test]
     fn bounded_head_scatter_matches_dense() {
         let _twin = enabled_here();
@@ -2168,13 +2180,20 @@ mod tests {
         let w = Tensor::<2>::random([k, vocab], Distribution::Uniform(-1.0, 1.0), &device);
         let wq = crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w);
 
+        assert!(bounded_head_fits(&wq), "packed Q4 on flex can run it");
         assert!(
             try_q4s_head(&x, &wq).is_none(),
-            "the bounded head must be opt-in"
+            "untuned, the dense head runs"
         );
-        crate::flex::head::set_enabled(true);
-        let got = try_q4s_head(&x, &wq).expect("enabled head must engage");
-        crate::flex::head::set_enabled(false);
+        let profile = std::sync::Arc::new(crate::flex::switches::Profile::default());
+        (crate::flex::switches::bounded_head_knob(&profile).1)(1);
+        let got = crate::flex::switches::scoped(Some(profile), || {
+            assert!(
+                crate::flex::switches::judged(|| try_q4s_head(&x, &wq)).is_none(),
+                "the judge reads every logit: no sentinels"
+            );
+            try_q4s_head(&x, &wq).expect("the model's pick must engage")
+        });
 
         let dense = try_q4s_gemv(&x, &wq).expect("dense twin path");
         // head_k (default 1024) >= vocab: everything is evaluated, so the
