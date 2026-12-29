@@ -853,6 +853,21 @@ impl Acts {
     }
 }
 
+/// ggml's `quantize_row_q8_0_ref` as file bytes: `x` (whole blocks of 32)
+/// to Q8_0 blocks, each an f16 scale `amax/127` and 32 signed bytes.
+pub(crate) fn q8_0_bytes(x: &[f32]) -> Vec<u8> {
+    assert!(x.len().is_multiple_of(32), "Q8_0 rows are whole blocks of 32");
+    let n = x.len() / 32;
+    let (mut qs, mut d) = (vec![0i8; x.len()], vec![0f32; n]);
+    quantize_acts(Kind::Q80, x, &mut qs, &mut d, &mut []);
+    let mut out = Vec::with_capacity(n * 34);
+    for (b, q) in qs.chunks_exact(32).enumerate() {
+        out.extend_from_slice(&half::f16::from_f32(d[b]).to_le_bytes());
+        out.extend(q.iter().map(|&v| v.to_le_bytes()[0]));
+    }
+    out
+}
+
 crate::flex::elementwise::simd! {
     /// ggml's activation quantization (`quantize_row_q8_0_ref` /
     /// `quantize_row_q8_K_ref`), block by block.

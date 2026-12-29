@@ -5768,12 +5768,14 @@
     of LFM2.5 350M, the per-layer mixes, the other text models, publishing the next set of converted
     files under a new tag, and one more try at the harrier search model. Those are recorded in the
     conversion part.
-  - [ ] **Branch `claude/pathmoe-onboard` has to be brought onto main.** The converter branch
+  - [x] **Branch `claude/pathmoe-onboard` has to be brought onto main.** The converter branch
     refuses dense sources in the runtime (tested by its own session). Main 4d797cb8 is merged into it
     (c3636d22), `convert/rank.rs` uses main's rerank prompt, it builds, passes its converter tests
-    and is pushed; older notes that call `rank.rs` still to be adapted are out of date. Left: a
-    full shared run (the review of `open_dense_source` in `onboard/hf.rs` is done) before it
-    lands.
+    and is pushed; older notes that call `rank.rs` still to be adapted are out of date. Landed
+    28 December under the user's order that evening ("only run the new ones" before merging): the
+    `convert::` library tests pass on the merged tree through the gate (12 passed, 0 failed,
+    2 ignored). The full shared run is deferred to the release-time suite and is recorded in
+    follow-ups-after-merge.md.
   - [x] **The local agent may use its paid helper models.** The first prompt of 23 December 2026
     left them out to avoid extra cost, at the price of getting less done. The user allowed them the
     same day. Up to two at once, each in its own branch folder, writing code and running processor

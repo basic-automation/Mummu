@@ -260,6 +260,21 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
 /// beside it that contradicts it; a setting no block here does; a tensor
 /// without a GGUF name, or of a type a GGUF cannot hold.
 pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
+    read_dir(dir, generates, false)
+}
+
+/// A dense checkpoint's header and tensors for the dense-to-MoE converter
+/// only: [`open`] without its refusal of dense models (the runtime keeps it;
+/// the converter reads the dense weights it regroups, and never runs them here).
+///
+/// # Errors
+/// As [`open`], less the refusal of a dense model.
+#[cfg(feature = "convert")]
+pub fn open_dense_source(dir: &Path) -> Result<GgufFile, ImportError> {
+    read_dir(dir, false, true)
+}
+
+fn read_dir(dir: &Path, generates: bool, dense_source: bool) -> Result<GgufFile, ImportError> {
     let path = required_file(dir, "config.json")?;
     let parse = |file: &Path, reason: String| ImportError::Parse { file: file.to_path_buf(), reason };
     let bytes = std::fs::read(&path).map_err(|e| parse(&path, e.to_string()))?;
@@ -282,7 +297,7 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
     }
     // A dense model is refused as one, whatever else no block takes of it;
     // but experts may be in the tensors that have no name here.
-    if read.is_ok() || f.get(&format!("{arch}.expert_count")).is_none() {
+    if !dense_source && (read.is_ok() || f.get(&format!("{arch}.expert_count")).is_none()) {
         super::mixture::check_routers(&f).map_err(|e| parse(dir, e))?;
     }
     read?;

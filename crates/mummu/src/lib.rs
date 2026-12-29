@@ -68,6 +68,8 @@ pub mod ledger;
 pub mod discover;
 pub mod manage;
 pub mod onboard;
+#[cfg(feature = "convert")]
+pub mod convert;
 /// Synchronous-dataflow model of the decode step: priced DAG, the maximum
 /// cycle ratio, and the T* period floor (SPEC 2).
 ///
