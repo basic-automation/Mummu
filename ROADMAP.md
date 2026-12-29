@@ -9003,7 +9003,16 @@
   precision drop when a model's exact weights do not fit, the fast step the server switched on for
   split models without a check, and the gap between Mummu's exact mode and llama.cpp. The first two
   may have been covered by the ledger's `levels` and `captured-step` entries since; read the code
-  and write a test for each.
+  and write a test for each. Read 29 Dec 2026: the second was still live — the server forced the
+  static step on for split models and cancelled its race, so no loss was measured or entered. Now
+  the race still runs in idle time; batching wins the speed leg by construction, but the quality
+  leg decides and debits `captured-step`, and a step that does not fit goes off
+  (`a_split_models_step_is_counted_even_though_it_batches_anyway`, written not run). The first is
+  still not counted: the `levels` race's baseline is the best level the machine can hold, so the
+  forced drop from exact to that level is entered as nothing; counting it wants a judge run of the
+  exact weights somewhere they fit, e.g. a host copy. The third is still an assumption, measured
+  per model by `examples/xkl`, not a ledger entry. Both remaining legs are now stated in
+  `ledger.rs` where the entries are defined.
 - [ ] **Accepted lossy options forced on together.** Perplexity was never judged for any model with
   every accepted lossy option forced on at once inside the judge outside the final combined check
   (open since 22 Dec 2026). Same need on the converted files, with questions.
