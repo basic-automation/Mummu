@@ -4832,8 +4832,8 @@
       For Mummu: our KV cache is f16 on `GpuF16` — an e4m3-quantized cache would halve it again; gate on the
       parity harness + budgets like every numeric change. — https://vllm.ai/blog/2026-04-22-fp8-kvcache
       *(2026-07-24 research)*
-- [ ] **KV-cache persistence (warm session reopen)** *(colibri parity)* — colibri persists compressed KV
-  *(2026-12-28, still open: Chats are kept in memory between requests (#143, #198); nothing is written to disk, so a restart loses them.)*
+- [x] **KV-cache persistence (warm session reopen)** *(colibri parity)* — colibri persists compressed KV
+  *(2026-12-28, done: the reuse store writes each kept entry to disk under its weights key — tokens, points, and per-point state bytes (`SpecCache::persist`, raw tensor bytes for every node kind incl. conv/DeltaNet/PLE/QSA state) — and a later process loads the longest-prefix entry back through the same auto judging. Header hash + checksum + state-shape verification; background-thread writes; pruned to 8 entries / 8 GiB; `MUMMU_KV_PERSIST=off` opts out. Byte-identical resume is pinned by a toy-graph round-trip test, to run at release testing; the FP8-cache compounding waits on that item.)*
       state to disk (`.coli_kv`) so reopening a conversation skips the whole prefill; its 57× compression
       comes from MLA, which is architecture-specific (DeepSeek-family latent attention — not our GQA
       models), but the *persistence* transfers as-is and compounds with the FP8 item above (an e4m3
