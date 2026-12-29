@@ -3379,8 +3379,10 @@ mod tests {
         for bt in [1usize, 5, 33] {
             let x = input(bt, 7.0, &host);
             let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([bt, HIDDEN]));
-            for set in [&[][..], &[0], &[3, 1], &[0, 1, 2, 3]] {
-                let set: Vec<u16> = set.iter().copied().filter(|&e| usize::from(e) < EXPERTS).collect();
+            // Every set of experts there is: an all-host row and a mixed
+            // row agree within 1e-3 whichever experts moved.
+            for mask in 0..1u16 << EXPERTS {
+                let set: Vec<u16> = (0..EXPERTS as u16).filter(|e| mask >> e & 1 == 1).collect();
                 pool.set_resident(0, &set, &device).unwrap();
                 assert_eq!(pool.bank(0).map_or(0, |b| b.len()), set.len());
                 let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([bt, HIDDEN]));
@@ -3390,7 +3392,7 @@ mod tests {
             }
         }
         let (runs, tokens) = pool.take_uses();
-        assert_eq!(tokens, vec![4 * (1 + 5 + 33)]);
+        assert_eq!(tokens, vec![(1 << EXPERTS) * (1 + 5 + 33)]);
         assert_eq!(runs[0].iter().sum::<u64>(), tokens[0] * TOP_K as u64, "every run is counted, wherever it was");
         pool.set_resident(0, &[], &device).unwrap();
         assert_eq!(pool.resident_bytes(), 0);

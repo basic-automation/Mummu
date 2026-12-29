@@ -3093,6 +3093,35 @@ mod tests {
         assert_eq!(only_kv.static_bytes(1, 4096, &host), 2 * only_kv.static_bytes(1, 2048, &host));
     }
 
+    /// A longer context leaves fewer experts on the card before the prompt
+    /// starts: its reserve is larger, so the room the weights may take —
+    /// the card less that reserve, as [`State::room`] prices it — is
+    /// smaller, and what [`before_request`] gives back to fit it is experts.
+    /// Composed from the reserve and the shed, the two halves of that path;
+    /// on a real card the same shed is `give_back`'s.
+    #[test]
+    fn a_longer_context_leaves_fewer_experts_before_the_prompt_starts() {
+        let host = crate::backend::cpu_device();
+        let g = hybrid();
+        let short = reserve(&g, IDLE_CTX, PIECE, &host, 0);
+        let long = reserve(&g, 1 << 16, PIECE, &host, 0);
+        assert!(long > short, "a longer context reserves more: {short} -> {long}");
+        // Four rows of a GiB held, on a card that holds them beside the
+        // short reserve exactly.
+        let mut st = state([1.0, 1.0]);
+        st.held = (0..4).map(|_| Some((0, vec![0]))).collect();
+        assert_eq!(st.held_bytes(), 4 << 30);
+        let rows = st.items();
+        let left = |kept_free: u64| {
+            let room = ((4 << 30) + short).saturating_sub(kept_free);
+            let need = st.held_bytes().saturating_sub(room);
+            4 - st.problem(&rows, &[room]).shed(&st.costs(), &st.held, 0, need).len()
+        };
+        assert_eq!(left(short), 4, "the idle reserve leaves every expert");
+        assert!(left(long) < 4, "the long context's reserve sends experts home first");
+        assert!(left(long + (3 << 30)) <= 1, "and more reserve leaves fewer still");
+    }
+
     /// A narrower piece shrinks a long prompt's transients, and past the
     /// piece a prompt takes no more of them than its attention's scores.
     #[test]
