@@ -2284,7 +2284,8 @@ fn letters(text: &str) -> Vec<u32> {
 /// expert on or two of four, gated or not, at widths of their own; what the
 /// header says of prompts, norm, pooling and length is done, and what it does
 /// not say is as it always was. Texts of other lengths beside it change
-/// nothing: each runs alone, so nothing is padded.
+/// nothing: batched together, padding masked, each vector is the one it
+/// gets alone.
 #[test]
 fn an_embedders_file_is_what_its_numbers_and_its_header_say() {
     use crate::embed::{Embedder, TextKind};
@@ -2324,6 +2325,15 @@ fn an_embedders_file_is_what_its_numbers_and_its_header_say() {
             for kind in [TextKind::Query, TextKind::Document] {
                 near(what, &e, text, kind, &unit(&want));
             }
+        }
+        // The batch is the singles: every text at once, lengths apart.
+        let batched = pollster::block_on(e.embed_many(&texts, &host())).unwrap();
+        for (text, got) in texts.iter().zip(&batched) {
+            let rows = rows(&t, &letters(text));
+            let want = if t.x.causal { rows.last().unwrap().clone() } else { mean(&rows) };
+            let by = off(&got.vector, &unit(&want));
+            assert!(by < 2e-4, "{what}, batched {text}: apart by {by}");
+            assert_eq!(got.tokens, text.len(), "{what}, batched {text}");
         }
         // All of it said, each the other way.
         let header = spoken(t.header())

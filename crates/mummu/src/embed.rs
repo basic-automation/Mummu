@@ -518,6 +518,61 @@ impl Embedder {
             .try_to_vec::<f32>()
             .map_err(|e| format!("embedding readback: {e:?}"))
     }
+
+    /// Embed every already-prompted text of `prompted`, in order, in
+    /// padded batches through the trunk ([`crate::onboard::pool::embed_batch`])
+    /// where the graph batches and each alone where it does not. Each
+    /// vector is the one [`Self::embed_prompted`] returns for that text.
+    ///
+    /// # Errors
+    ///
+    /// A tokenizer error, or a failed device readback.
+    pub async fn embed_many(&self, prompted: &[&str], device: &Device) -> Result<Vec<Embedding>, String> {
+        let mut rows = Vec::with_capacity(prompted.len());
+        let mut meta = Vec::with_capacity(prompted.len());
+        for text in prompted {
+            let (ids, truncated) = self.tokenize(text)?;
+            meta.push((ids.len(), truncated));
+            rows.push(ids);
+        }
+        let vectors = self.embed_rows(&rows, device).await?;
+        Ok(vectors.into_iter().zip(meta).map(|(vector, (tokens, truncated))| Embedding { vector, tokens, truncated }).collect())
+    }
+
+    /// [`Self::embed_ids`] for a list, in order, batched as
+    /// [`Self::embed_many`] is.
+    ///
+    /// # Errors
+    ///
+    /// An empty input in the list, or a failed device readback.
+    pub async fn embed_ids_many(&self, inputs: &[&[u32]], device: &Device) -> Result<Vec<Vec<f32>>, String> {
+        let rows: Vec<Vec<u32>> = inputs
+            .iter()
+            .map(|ids| {
+                if ids.is_empty() {
+                    return Err("empty token input".to_owned());
+                }
+                Ok(ids[..ids.len().min(self.max_tokens)].to_vec())
+            })
+            .collect::<Result<_, _>>()?;
+        self.embed_rows(&rows, device).await
+    }
+
+    async fn embed_rows(&self, rows: &[Vec<u32>], device: &Device) -> Result<Vec<Vec<f32>>, String> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<&[u32]> = rows.iter().map(Vec::as_slice).collect();
+        let out = crate::onboard::pool::embed_batch(&self.encoder, &refs, self.pooling, self.normalize, device);
+        let flat = out
+            .into_data_async()
+            .await
+            .map_err(|e| format!("embedding readback: {e:?}"))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("embedding readback: {e:?}"))?;
+        Ok(flat.chunks_exact(self.dims()).map(<[f32]>::to_vec).collect())
+    }
 }
 
 /// Cosine similarity of two vectors (their dot product when both are

@@ -3144,13 +3144,23 @@
       island (the GpuF16 recipe). Gate: `real_retrieval` at f16 within a looser, measured bound, and
       the ranking decisions unchanged. Until then the default-model rule picks the 0.6B whenever
       everything would land on the host.
-- [ ] **Batched retrieval forwards** — every embedding and every rerank pair is its own batch-1
-  *(2026-12-28, still open: Still planned; the session's audit lists batched embedding and reranking as not done.)*
+- [x] **Batched retrieval forwards** — every embedding and every rerank pair is its own batch-1
       prefill. Short inputs are dispatch-bound (a 27-token query costs ~0.24 s on the host, of which
       the arithmetic is a fraction), and RAG ingestion embeds hundreds of chunks. Padded batches with
       a key-padding mask (left-padded for last-token pooling) through the trunk; this is the
       embedding half of the P5 "Batched forward" item. Gate: batch-of-N ≡ N single forwards on the
       `real_retrieval` fixture.
+      *(2026-12-28, done: right-padded batches through the trunk — positions shared with the
+      batch-1 run, padding masked as keys (`nn::key_padding_mask` added to the band mask; the
+      fused/host attention paths refuse the combined mask and the materialised path takes it),
+      last-token pooling at each row's own end. `Graph::hidden_batch` whitelists per-row graphs
+      (embedder/reranker trunks); anything with a recurrence, borrowed/cross attention or a
+      sparse indexer falls back to batch-1. Rows are length-grouped under a 16k padded-token /
+      64-row budget (`pool::plan_batches`); a longer row keeps the chunked batch-1 path.
+      `Embedder::embed_many`/`embed_ids_many`, `Reranker::rank` and the serve embed endpoint
+      batch; single calls are unchanged. Gate as written: the toy embedder/reranker tests assert
+      exact by-hand values for mixed-length batches, beside unit tests of the planner, mask and
+      pooling; the real-weights fixture runs at release testing.)*
 - [ ] **Server-side RAG collections** — deliberately NOT shipped. `/api/rag` is stateless (documents
       ride in the request) because every listener in the live deployment is reachable without
       authentication, and a persistent document store there would be readable by anyone who finds the
@@ -3835,7 +3845,7 @@
       produces **byte-identical** streams to today (greedy AND seeded-sampled replay), so no existing
       parity leg moves. *(2026-08-21, mistral.rs scan.)*
 - [ ] **Batched forward (N sequences, one dispatch)** *(2026-10-01: the decode half done as
-  *(2026-12-28, still open: The server batches chats through one batcher for every graph (#161) and drafts are checked in one batched pass. Batched embedding and reranking are what is left.)*
+  *(2026-12-28, still open: The server batches chats through one batcher for every graph (#161) and drafts are checked in one batched pass. Batched embedding and reranking landed the same day (the retrieval item above); what is left is a batched chat prefill.)*
       `capture::generate_batch_greedy`; serve does not batch yet — see "A decode thread per GPU
       model")* *(mistral.rs parity — the honest subset)* — the
       decode driver is strictly batch-1. Full continuous batching is a serving-stack feature and stays
