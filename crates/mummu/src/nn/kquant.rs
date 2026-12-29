@@ -2844,7 +2844,7 @@ impl Site {
                 let _ = burn::tensor::Device::sync(&s.device);
             })?;
             if crate::auto::trace_on() {
-                let arm = ["", "integer", "dequantized", "", "half", "tiled half", "tiled half, half sums", "tiled integer"][best.0[0] as usize];
+                let arm = ["", "integer", "dequantized", "", "half", "tiled half", "tiled half, half sums"][best.0[0] as usize];
                 eprintln!("[mummu] k-quant prefill [{} x {}] m={}: {arm} {:.3} ms", s.w.inp, s.w.out, x.dims()[0], best.1);
             }
             Some(best)
@@ -2971,7 +2971,7 @@ impl Site {
     /// The half arm unpacked inside the multiply: the same rounding, and no
     /// weight-sized transient. Rounded further where `cores` do.
     fn tiles(&self, x: Tensor<2>, cores: super::tile_gpu::Cores) -> Tensor<2> {
-        let _s = crate::prof::scope(if cores == super::tile_gpu::Cores::Int { "kq.tiles.int" } else { "kq.tiles" });
+        let _s = crate::prof::scope("kq.tiles");
         match &self.gpu {
             Some(g) => super::tile_gpu::matmul(x, g, cores),
             None => self.dequantized(x),

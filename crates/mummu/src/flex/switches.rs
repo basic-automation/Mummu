@@ -22,8 +22,10 @@
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
 //!   through the judge. Setting 2 sums 128 terms at a time in f16. The
 //!   integer tensor cores (activations as i8 with a scale per 256) were
-//!   setting 3 and are not offered: they moved the answers of a model with
-//!   outliers in its activations by 1.7 nats, and its perplexity got better.
+//!   setting 3 and are deleted, kernel and all: they moved the answers of
+//!   a model with outliers in its activations by 1.7 nats while its
+//!   perplexity got better, and were barely faster than setting 2. A saved
+//!   pick of 3 still reads as 2 ([`still_offered`]).
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]) where the best token is all
 //!   that is read ([`crate::models::BestOnly`]).
