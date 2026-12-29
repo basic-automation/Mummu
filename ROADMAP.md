@@ -8403,8 +8403,13 @@
 - [ ] **Qwen3.5 delta network in chunks on the card.** The converter saw chunks of 32 drift on the
   card (0.37 nats away from llama.cpp) while chunks of 8 did not. Check whether Mummu's own delta
   network has the same drift; it computes the recurrence in one kernel since #217, so it may not.
-- [ ] **`.mummu` packs of models with a token table per layer.** Loading such a pack fails with an
-  index error (found 26 Dec 2026, not touched). Fix or refuse with a clear message.
+- [x] **`.mummu` packs of models with a token table per layer.** Loading such a pack fails with an
+  index error (found 26 Dec 2026, not touched). Fix or refuse with a clear message. Done
+  2026-12-29: same fault as "Packs of models with per-layer token rows fail with an index error"
+  above, fixed there — pack import transposed `per_layer_token_embd.weight` as a linear; indexed
+  tables now enter untransposed and a pack made before the fix refuses with a remake reason. The
+  only two table consumers are `token_embd.weight` and the per-layer table, both covered; the
+  borrowing toy joins the pack-parity test. Tests written, not run.
 - [x] **Rule: one path for every model, all optimisations inside it.** The user, 11 Dec 2026:
   "remove any non-generic path from mummu", "one path all models, so we can focus the optimizations
   going forward", "One code path MoE for all models. Convert models on on-boarding", and "Once we
