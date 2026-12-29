@@ -11660,12 +11660,18 @@
   2e-8, same tokens) but took 118 to 123 ms, against 44 to 45 ms for reading the whole 1,300-token
   prompt again; Gemma 3 1B showed 0.41 against 0.06 s. A first run at a new length may explain part
   of it. Repeat with four runs on a quiet PC for several models; auto must reuse only where it wins.
-- [ ] **Integer prompts once more, if anyone wants them.** Setting 3 of `gpu-prefill-half` (i8
-  tensor cores) loses rows with outlier values in the rounding, just like the processor did: up to
-  1.72 in log-probability on LFM2.5 while perplexity looked better. It is out of auto for good,
-  being barely faster than setting 2. A two-part rounding kernel was in test on
+- [x] **Integer prompts once more, if anyone wants them (29 Dec 2026).** Setting 3 of
+  `gpu-prefill-half` (i8 tensor cores) loses rows with outlier values in the rounding, just like the
+  processor did: up to 1.72 in log-probability on LFM2.5 while perplexity looked better. It is out
+  of auto for good, being barely faster than setting 2. A two-part rounding kernel was in test on
   `claude/card-rounding` but never passed. Reopen only if integer cores gain clearly on a model with
-  many small experts. Until then the arm should be deleted or kept strictly for tests.
+  many small experts. Until then the arm should be deleted or kept strictly for tests. Deleted, not
+  kept: `tile_int_gpu` (569 lines), `Cores::Int`, its branches in the tiled, packed and routed
+  products, its two card tests and its lines in the timing example are gone, so no level names the
+  integer cores (`Cores::of(3)` is `None`, pinned by a test) and a saved pick of 3 still reads as 2.
+  It was already unreachable in production — every level comes from `lossy_prefill`, capped at 2 —
+  so nothing that runs changes; what goes is the dead kernel a reopening would have had to rewrite
+  with two-part rounding anyway. Inspection only, not built or run.
 - [ ] **Check long written answers with the half-precision prompt settings.** Settings 1 and 2 of
   `gpu-prefill-half` miss the 0.005 limit on the mean distance (0.006 to 0.011) and move single
   log-probabilities by up to 0.89 and 1.27 on ordinary text in OLMoE. A question check on 28 Dec

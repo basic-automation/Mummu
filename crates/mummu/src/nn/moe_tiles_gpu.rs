@@ -12,8 +12,8 @@
 //!
 //! The plan is made on the host from a routing that is there, or on the card
 //! from the route itself ([`route_plan`]): then a prompt's layer never waits
-//! for the host. The tiles are those of [`super::tile_gpu`] and
-//! [`super::tile_int_gpu`], under the same judged switch.
+//! for the host. The tiles are those of [`super::tile_gpu`], under the
+//! same judged switch.
 
 use burn::backend::Backend;
 use burn::backend::backend_extension;
@@ -147,7 +147,6 @@ mod cube_impl {
     use super::MoeTilesOps;
     use crate::nn::tile_gpu::Cores;
     use crate::nn::tile_gpu::cube_impl::{Group, product};
-    use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_cubecl::{
@@ -265,18 +264,13 @@ mod cube_impl {
 
         fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], [k, runs, rows]: [usize; 3], cores: Cores) -> FloatTensor<Self> {
             let (x, table, weights) = (into_contiguous(x), into_contiguous(table), into_contiguous(weights));
-            let [tokens, inp] = x.meta.shape().dims::<2>();
+            let [tokens, _] = x.meta.shape().dims::<2>();
             let routed = Group { table: table.clone(), runs, rows, runs_at: 2 * tokens * k, through: true };
             let placed = Group { through: false, ..routed.clone() };
             let (first, last) = ((codes[0], codes[1]), (codes[2], codes[2]));
             let sums = cores == Cores::F16Sums;
-            let ys = if cores == Cores::Int {
-                let act = int_tiles::product(&int_tiles::quantize(&x), inp, &gate, Some(&up), Some(&routed), first, outs[0], DType::F16);
-                int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, Some(&placed), last, outs[1], DType::F16)
-            } else {
-                let act = product(&cast(x, DType::F16), &gate, Some(&up), Some(&routed), first, sums, outs[0], DType::F16);
-                product(&act, &down, None, Some(&placed), last, sums, outs[1], DType::F16)
-            };
+            let act = product(&cast(x, DType::F16), &gate, Some(&up), Some(&routed), first, sums, outs[0], DType::F16);
+            let ys = product(&act, &down, None, Some(&placed), last, sums, outs[1], DType::F16);
             let out = empty_device_dtype(ys.client.clone(), ys.device.clone(), Shape::new([tokens, outs[1]]), DType::F32);
             let count = CubeCount::Static(u32::try_from(tokens).expect("rows fit u32"), 1, 1);
             sum_kernel::launch::<R>(&ys.client.clone(), count, CubeDim::new_1d(UNITS as u32), ys.into_tensor_arg(), weights.into_tensor_arg(), table.into_tensor_arg(), out.clone().into_tensor_arg(), k);
@@ -400,7 +394,7 @@ mod tests {
             for (act, cores) in [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh].into_iter().flat_map(|a| Cores::ALL.into_iter().map(move |c| (a, c))) {
                 // Every shape of both kernels once; the second set of kinds is
                 // about their mix.
-                for launch in 0..if kinds[0] != kinds[1] { 2 } else if cores == Cores::Int { 8 } else { 4 } {
+                for launch in 0..if kinds[0] != kinds[1] { 2 } else { 4 } {
                     *FORCE.lock().unwrap() = Some(launch);
                     let mut want = vec![0f32; tokens * inp];
                     for (e, (rows, ws)) in by_expert.iter().enumerate() {

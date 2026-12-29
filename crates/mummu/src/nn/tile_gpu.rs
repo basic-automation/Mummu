@@ -42,13 +42,10 @@ pub enum Cores {
     F16,
     /// The sums of 128 terms to f16 as well.
     F16Sums,
-    /// Activations to i8 under a scale per 256 terms, weights as their codes
-    /// ([`super::tile_int_gpu`]).
-    Int,
 }
 
 impl Cores {
-    pub const ALL: [Self; 3] = [Self::F16, Self::F16Sums, Self::Int];
+    pub const ALL: [Self; 2] = [Self::F16, Self::F16Sums];
 
     /// The cores of `level`; `None` at 0, where nothing may round.
     #[must_use]
@@ -134,7 +131,6 @@ pub(super) mod cube_impl {
     use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self as pick, Like};
-    use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device_dtype, tensor::CubeTensor};
@@ -695,22 +691,12 @@ pub(super) mod cube_impl {
 
     impl<R: CubeRuntime> TileGpuOps for CubeBackend<R> {
         fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, cores: Cores) -> FloatTensor<Self> {
-            if cores == Cores::Int {
-                let x = into_contiguous(x);
-                let terms = x.meta.shape()[1];
-                return int_tiles::product(&int_tiles::quantize(&x), terms, &w, None, None, (code, code), n_out, DType::F32);
-            }
             let sums = cores == Cores::F16Sums;
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
             product(&x, &w, None, None, (code, code), sums, n_out, DType::F32)
         }
 
         fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], cores: Cores) -> FloatTensor<Self> {
-            if cores == Cores::Int {
-                let x = into_contiguous(x);
-                let act = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), None, (codes[0], codes[1]), outs[0], DType::F16);
-                return int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, None, (codes[2], codes[2]), outs[1], DType::F32);
-            }
             let sums = cores == Cores::F16Sums;
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
             let act = product(&x, &gate, Some(&up), None, (codes[0], codes[1]), sums, outs[0], DType::F16);
@@ -851,62 +837,22 @@ mod tests {
         }
     }
 
-    /// The integer tiles against the exact product: every kind, launch shape
-    /// and ragged size within what i8 activations cost (the bound of the
-    /// host's integer arms, relative RMS 0.02).
-    #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_int_tiles_stay_close_to_exact() {
-        let device = crate::backend::cuda_device();
-        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352), (Kind::Q40, 352), (Kind::Q50, 512)] {
-            let out = 72;
-            let w = random_weight(kind, out, inp, 11);
-            let exact = w.dequantize_out_in();
-            let g = GpuWeight::upload(&w, &device);
-            for m in [2usize, 37, 130] {
-                let xs = activations(m, inp);
-                let want: Vec<f32> = (0..m * out).map(|i| (0..inp).map(|k| xs[i / out * inp + k] * exact[i % out * inp + k]).sum()).collect();
-                let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
-                for launch in 0..12 {
-                    *FORCE.lock().unwrap() = Some(launch);
-                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g, Cores::Int));
-                    *FORCE.lock().unwrap() = None;
-                    let off = want.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
-                    assert!(off <= 0.02 * size, "{kind:?} {inp} m{m} launch {launch}: relative RMS {}", off / size);
-                }
-            }
-        }
-    }
+}
 
-    /// The integer `SwiGLU` layer against the half arm's products.
+#[cfg(test)]
+mod cores_tests {
+    use super::Cores;
+
+    /// The levels are the half settings and nothing past them: level 3 was
+    /// the integer tensor cores, deleted for moving answers on outlier
+    /// rows while barely beating setting 2, so no level names them and a
+    /// race or saved pick that asks for one gets no tiled arm.
     #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_int_tiled_swiglu_stays_close_to_the_half_arm() {
-        let device = crate::backend::cuda_device();
-        let (inp, m) = (512usize, 67usize);
-        // 1408: rows of f16 the allocator pads.
-        for ([g, u, d], wide, kind) in [
-            ([Kind::Q4K, Kind::Q4K, Kind::Q6K], 768usize),
-            ([Kind::Q5K, Kind::Q6K, Kind::Q4K], 768),
-            ([Kind::Q80, Kind::Q80, Kind::Q80], 768),
-            ([Kind::Q4K, Kind::Q4K, Kind::Q80], 1408),
-            ([Kind::Q50, Kind::Q4K, Kind::Q40], 1408),
-        ]
-        .into_iter()
-        .flat_map(|(k, wide)| [(k, wide, Activation::Silu), (k, wide, Activation::GeluTanh)])
-        {
-            let up = |kind, out, inp, seed| GpuWeight::upload(&random_weight(kind, out, inp, seed), &device);
-            let (g, u, d) = (up(g, wide, inp, 1), up(u, wide, inp, 2), up(d, inp, wide, 3));
-            let x = Tensor::<2>::from_data(TensorData::new(activations(m, inp), [m, inp]), &device) * 0.1;
-            let want = host(d.half(kind.gate(g.half(x.clone()), u.half(x.clone()))));
-            let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
-            for launch in 0..12 {
-                *FORCE.lock().unwrap() = Some(launch);
-                let got = host(swiglu(x.clone(), &g, &u, &d, kind, Cores::Int).expect("the shapes chain"));
-                *FORCE.lock().unwrap() = None;
-                let off = want.iter().zip(&got).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
-                assert!(off <= 0.03 * size, "launch {launch}: relative RMS {}", off / size);
-            }
-        }
+    fn no_level_is_the_integer_cores() {
+        assert_eq!(Cores::of(0), None);
+        assert_eq!(Cores::of(1), Some(Cores::F16));
+        assert_eq!(Cores::of(2), Some(Cores::F16Sums));
+        assert_eq!(Cores::of(3), None);
+        assert_eq!(Cores::ALL, [Cores::F16, Cores::F16Sums]);
     }
 }

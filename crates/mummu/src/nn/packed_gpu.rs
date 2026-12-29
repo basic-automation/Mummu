@@ -612,8 +612,6 @@ mod cube_impl {
     use crate::nn::tile_gpu::Cores;
     #[cfg(feature = "cuda")]
     use crate::nn::tile_gpu::cube_impl::product;
-    #[cfg(feature = "cuda")]
-    use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     #[cfg(feature = "cuda")]
@@ -747,11 +745,6 @@ mod cube_impl {
             #[cfg(feature = "cuda")]
             {
             let x = into_contiguous(x);
-            if cores == Cores::Int {
-                let mid = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), None, (codes[0], codes[1]), outs[0], DType::F16);
-                let mid = weigh(mid, route, owner);
-                return int_tiles::product(&int_tiles::quantize(&mid), outs[0], &down, None, None, (codes[2], codes[2]), outs[1], DType::F32);
-            }
             let sums = cores == Cores::F16Sums;
             let mid = product(&cast(x, DType::F16), &gate, Some(&up), None, (codes[0], codes[1]), sums, outs[0], DType::F16);
             product(&weigh(mid, route, owner), &down, None, None, (codes[2], codes[2]), sums, outs[1], DType::F32)
