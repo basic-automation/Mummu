@@ -1,0 +1,47 @@
+# Compile-only leg (roadmap: "The parity and budget gates need a
+# compile-only CI leg"). `cargo test` compiles only what it runs and
+# `cargo build` only default targets; both stayed green while
+# --all-targets was red across 35 targets. This job checks every
+# target — lib, bins, examples, benches, tests — on every push and
+# pull request, so the breakage is caught the day it lands instead
+# of depending on a routine remembering. It deliberately does not
+# run tests: the parity/budget gates need fixtures and a card, and
+# live in the shared test run.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: cargo check --all-targets (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Default features are what consumers get (fusion +
+        # vulkan-spirv + cuda); the no-default leg covers the
+        # opt-out configuration mummu-serve's container builds.
+        # cudarc binds a pinned CUDA API level with fallback
+        # dynamic loading, so checking the cuda feature needs no
+        # CUDA toolkit on the runner — nothing here runs GPU code.
+        features: [default, no-default]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+      - name: cargo check --all-targets --keep-going
+        run: |
+          if [ "${{ matrix.features }}" = "no-default" ]; then
+            cargo check --workspace --all-targets --keep-going --no-default-features
+          else
+            cargo check --workspace --all-targets --keep-going
+          fi
