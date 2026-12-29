@@ -11199,7 +11199,15 @@
   through CubeCL so that Metal on the Mac and Vulkan on the phone gain too. CUDA-only kernels are
   allowed only as an extra option auto can pick (standing direction since 14 Dec 2026). Today the
   framed products, the recorded step and the tensor-core tiles exist for CUDA only. Next step: list
-  the kernels by API and pick the first one worth porting after the phone test below.
+  the kernels by API and pick the first one worth porting after the phone test below. 2026-12-29: the
+  list is `docs/kernel-portability.md` — portable today, held by a 32-lane plane (`heads_gpu`,
+  `gdn_gpu`, `framed_gpu`, `step_gpu`, plain `attn_gpu`, the block products), held by tensor cores
+  (`tile_gpu`, `tile_int_gpu`, the `mma` attention arm, `moe_tiles_gpu`'s products), held by the
+  runtime (`early_read`, and the recorded step on top of all of them) — with a porting order. The
+  first port is done: `full_gpu`'s f32-keeping products were plain CubeCL behind a CUDA-only gate,
+  and now run on wgpu/Vulkan as well (`full_gpu::runs_on`; `wgpu_full_products_keep_f32`, ignored,
+  is its gate). The item stays open for the rest of the list; no Mac or phone run has measured any
+  of it yet.
 - [x] **Rule: every model runs through one code path, and auto chooses by measurement.** There are
   no device or model names in the code. A kernel for one maker's card may exist only as one more
   option that auto can time and pick. Anything a model needs becomes a general option. A structural
