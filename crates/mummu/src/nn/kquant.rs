@@ -141,6 +141,38 @@ impl Blocks {
         }
     }
 
+    /// Ask the kernel to read a mapped window's pages in ahead of use:
+    /// the disk tier's read-ahead (roadmap: third tier). `MADV_WILLNEED`
+    /// starts readahead without faulting the pages in on this thread, so
+    /// a routed expert's blocks can be on their way from NVMe while the
+    /// layer before it computes. Owned bytes are already in RAM and
+    /// advise nothing. Returns the bytes advised, 0 where unsupported.
+    pub fn prefetch(&self) -> u64 {
+        self.prefetch_range(0..self.len())
+    }
+
+    /// [`Self::prefetch`] over bytes `r` of this window.
+    pub fn prefetch_range(&self, r: std::ops::Range<usize>) -> u64 {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Self::Mapped(m, w) = self {
+            let (start, end) = (w.start + r.start.min(w.len()), w.start + r.end.min(w.len()));
+            if end > start {
+                let page = 4096usize;
+                let base = m.as_ptr() as usize;
+                let from = (base + start) / page * page;
+                let to = (base + end).div_ceil(page) * page;
+                // SAFETY: a read-only, file-backed private map; WILLNEED
+                // only schedules readahead of clean file pages.
+                unsafe {
+                    libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_WILLNEED);
+                }
+                return (end - start) as u64;
+            }
+        }
+        let _ = r;
+        0
+    }
+
     /// Drop a mapped window's pages from this process's resident set (the
     /// page cache keeps them; a later read faults them back in). Called
     /// once the blocks live on an accelerator, so the host copy the upload
@@ -262,6 +294,17 @@ impl KQuantWeight {
     /// [`Blocks::release_resident`] on this weight's blocks.
     pub fn release_resident(&self) {
         self.bytes.release_resident();
+    }
+
+    /// Read this weight's blocks in ahead of use ([`Blocks::prefetch`]):
+    /// one advice where the rows lie end to end, else one a row, so a
+    /// column window of a wider weight does not pull its neighbours'
+    /// inputs in with it. Returns the bytes advised.
+    pub fn prefetch(&self) -> u64 {
+        if self.contiguous() {
+            return self.bytes.prefetch();
+        }
+        (0..self.out).map(|o| self.bytes.prefetch_range(o * self.pitch..o * self.pitch + self.row_bytes())).sum()
     }
 
     fn row_bytes(&self) -> usize {
@@ -3157,6 +3200,27 @@ pub fn group_bytes(group: &str) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_advises_mapped_pages_and_nothing_owned() {
+        // Owned bytes are already in RAM: nothing to stage.
+        assert_eq!(Blocks::from(vec![7u8; 8192]).prefetch(), 0);
+        // A mapped window advises its bytes (where the OS has WILLNEED).
+        let path = std::env::temp_dir().join(format!("mummu-prefetch-{}", std::process::id()));
+        std::fs::write(&path, vec![3u8; 16384]).expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        // SAFETY: read-only map of a file this test owns and does not rewrite.
+        let map = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.expect("map"));
+        let blocks = Blocks::Mapped(map, 4096..12288);
+        let advised = blocks.prefetch();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(advised, 8192);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert_eq!(advised, 0);
+        assert_eq!(blocks.prefetch_range(0..0), 0, "an empty range advises nothing");
+        drop(blocks);
+        let _ = std::fs::remove_file(path);
+    }
 
     pub(crate) fn lcg(seed: &mut u64) -> u8 {
         *seed = seed

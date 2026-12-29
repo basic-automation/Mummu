@@ -4321,6 +4321,13 @@
       (concurrent decodes sharing one streamed model corrupt each other). *(2026-09-15.)*
 - [ ] **Third tier: stream weights from NVMe** *(colibri parity)* — the placement plan above stops at
   *(2026-12-28, still open: Weights live in the mapped file, so the system can page them from disk, but there is no planned disk tier, no read-ahead and no unbuffered reading.)*
+  *(2026-12-28, first slice landed: one-layer-ahead read-ahead of the learned hot set — while a
+  layer computes, `ExpertPool::prefetch_ahead` advises `MADV_WILLNEED` on the next layer's
+  hottest experts by counted routing hits (≤8 experts, ≤256 MiB a layer, device-resident
+  skipped, `MUMMU_NO_PREFETCH` off), through `Blocks::prefetch`/`PackedRow::prefetch`.
+  Still open: a planned `Disk` placement class with a bounded residency pool and decaying-hotness
+  eviction, persisted routing history across processes, an async I/O pool, `O_DIRECT`, and the
+  bench proving streamed beats resident.)*
       GPU→CPU-RAM spill; colibri's core result is that **disk is a usable third tier**: VRAM/RAM/NVMe as
       one hierarchy ("a JIT for weights") with a per-layer LRU residency cache, a *learned* pinned hot
       set driven by recorded routing history (`.coli_usage`), one-layer-ahead prefetch off a lookahead
