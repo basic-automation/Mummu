@@ -10442,6 +10442,12 @@
 - [ ] **Reuse the three per-token buffers from that audit.** Two vectors as wide as a layer and a
   short event list per request. The audit says reuse is safe. The effect is guessed at under 0.02%
   of a token, so this is cleanliness; check with alloc-count on current main first.
+  - 29 December: the event list is reused — `Batcher::step_into` reports into a caller-kept list
+    (the server's decode thread and the batched greedy driver keep theirs across steps), the
+    batcher's stopped-slots list is scratch cleared each step, and the decode thread's gone list is
+    kept too. The two layer-wide vectors were not identified in current code by inspection (the
+    step's two input fills move into their tensor data, so reusing them would save nothing), and
+    the alloc-count check still has not run; both remain before this can close.
 - [ ] **Memory with 8 threads: 508 against 441 MiB on LFM2.5 350M.** Quiet comparison of 28
   December. Part is the larger converted file; find the rest.
 - [ ] **qwen2.5 and OLMoE used more memory after the 23 December merges.** 1,740 to 2,071 MiB and

@@ -159,9 +159,6 @@ pub fn fits<M: StaticDecode>(model: &M, prompt_len: usize, max_tokens: usize) ->
     prompt_len.saturating_add(max_tokens) <= context(model)
 }
 
-/// A step's events, and the slots whose sequences stopped.
-type Picked = (Vec<(SeqId, Event)>, Vec<usize>);
-
 /// See the module docs.
 pub struct Batcher<M: StaticDecode> {
     device: Device,
@@ -187,6 +184,9 @@ pub struct Batcher<M: StaticDecode> {
     next_id: u64,
     /// The card had no room for recordings: these sequences step op by op.
     plain: bool,
+    /// Slots whose sequences stopped on the step being picked: scratch,
+    /// cleared and refilled every step rather than allocated afresh.
+    finished: Vec<usize>,
 }
 
 impl<M: StaticDecode + Sync + 'static> Batcher<M> {
@@ -221,6 +221,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             seqs: Vec::new(),
             next_id: 0,
             plain: false,
+            finished: Vec::new(),
         })
     }
 
@@ -256,6 +257,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
     /// memory back to the device.
     pub fn release(&mut self) {
         self.seqs.clear();
+        self.finished.clear();
         self.graphs.clear();
         self.inputs.clear();
         self.state = None;
@@ -428,8 +430,23 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
     /// constraint with no legal token — the batch is then in an unknown
     /// state and should be released.
     pub fn step(&mut self, model: &M) -> Result<Vec<(SeqId, Event)>, String> {
+        let mut events = Vec::new();
+        self.step_into(model, &mut events)?;
+        Ok(events)
+    }
+
+    /// [`Self::step`], reporting into `events` (cleared first) so a caller
+    /// stepping every token reuses the one short list instead of allocating
+    /// it afresh each step. On an error `events` holds whatever was picked
+    /// before it and is not to be read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`].
+    pub fn step_into(&mut self, model: &M, events: &mut Vec<(SeqId, Event)>) -> Result<(), String> {
+        events.clear();
         if self.seqs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let cell = Arc::clone(&self.cell);
         let _attached = Attached::new(&cell, model);
@@ -440,12 +457,14 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             let argmax = b.argmax(&logits)?;
             Ok((logits, argmax))
         })?;
-        let (events, finished) = self.pick_all(model, &logits, argmax.as_deref())?;
+        self.pick_all(model, &logits, argmax.as_deref(), events)?;
         // Highest slot first, so each retirement leaves the lower ones put.
-        for slot in finished.into_iter().rev() {
+        let mut finished = std::mem::take(&mut self.finished);
+        for slot in finished.drain(..).rev() {
             self.retire(slot);
         }
-        Ok(events)
+        self.finished = finished;
+        Ok(())
     }
 
     /// Run `f` and wait for its work. When the card has no memory for it,
@@ -642,11 +661,20 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
     }
 
     /// Each live sequence's pick from its row of `logits`, applied: the
-    /// events, and the slots that stopped.
-    fn pick_all(&mut self, model: &M, logits: &Tensor<2>, argmax: Option<&[i64]>) -> Result<Picked, String> {
+    /// events into `events` (cleared by the caller), the slots that stopped
+    /// into the batcher's scratch.
+    fn pick_all(&mut self, model: &M, logits: &Tensor<2>, argmax: Option<&[i64]>, events: &mut Vec<(SeqId, Event)>) -> Result<(), String> {
         let vocab = logits.dims()[1];
-        let mut events = Vec::with_capacity(self.seqs.len());
-        let mut finished = Vec::new();
+        self.finished.clear();
+        // The scratch is taken out so the picks can borrow the sequences
+        // while it fills; it goes back before any return past this point.
+        let mut finished = std::mem::take(&mut self.finished);
+        let picked = self.pick_rows(model, logits, argmax, vocab, events, &mut finished);
+        self.finished = finished;
+        picked
+    }
+
+    fn pick_rows(&mut self, model: &M, logits: &Tensor<2>, argmax: Option<&[i64]>, vocab: usize, events: &mut Vec<(SeqId, Event)>, finished: &mut Vec<usize>) -> Result<(), String> {
         for (slot, seq) in self.seqs.iter_mut().enumerate() {
             let hint = argmax
                 .and_then(|a| u32::try_from(a[slot]).ok())
@@ -687,7 +715,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 events.push((seq.id, Event::Done(why)));
             }
         }
-        Ok((events, finished))
+        Ok(())
     }
 
     /// Ensure a state with at least `slots` slots and room past position
@@ -1135,5 +1163,51 @@ mod tests {
                 "toy {toy}"
             );
         }
+    }
+
+    /// Stepping into a kept events list reports the same events as
+    /// [`Batcher::step`] and, once the list has grown to a step's width,
+    /// keeps its capacity rather than allocating a new list every token.
+    #[test]
+    fn step_into_reuses_the_events_list() {
+        let device = crate::backend::cpu_device();
+        let model = crate::onboard::toys::served(&device);
+        let opts = SamplerOptions::greedy();
+        let prompts: [&[u32]; 3] = [&[3, 14, 15], &[9, 26, 5, 35], &[1]];
+        let drive = |into: bool| {
+            let mut batch = Batcher::new(&model, &device, 3, StepMode::Static).expect("static path");
+            let mut out: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
+            let mut ids = Vec::new();
+            for prompt in prompts {
+                let adm = Admission { prompt_ids: prompt, max_tokens: 8, opts: &opts, constraint: None, cancel: None, reuse: None };
+                let (id, events) = batch.admit(&model, adm).expect("admits");
+                ids.push(id);
+                for e in events {
+                    if let Event::Token(t) = e {
+                        out[ids.len() - 1].push(t);
+                    }
+                }
+            }
+            // Room for a token and a stop from every sequence: a step never
+            // reports more, so a reused list never regrows.
+            let mut events: Vec<(SeqId, Event)> = Vec::with_capacity(prompts.len() * 2);
+            let capacity = events.capacity();
+            while batch.active() > 0 {
+                if into {
+                    batch.step_into(&model, &mut events).expect("steps");
+                    assert_eq!(events.capacity(), capacity, "the list is reused, not regrown");
+                } else {
+                    events = batch.step(&model).expect("steps");
+                }
+                for &(id, e) in &events {
+                    if let Event::Token(t) = e {
+                        out[ids.iter().position(|&s| s == id).expect("known id")].push(t);
+                    }
+                }
+            }
+            batch.release();
+            out
+        };
+        assert_eq!(drive(true), drive(false));
     }
 }
