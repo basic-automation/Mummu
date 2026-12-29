@@ -37,7 +37,7 @@ fn main() {
         eprintln!("{} is already partitioned", dir.display());
         return;
     }
-    let layers = pack.header().and_then(|h| mummu::onboard::features::Features::of(&h)).map(|x| x.layers.len()).unwrap_or_else(|e| {
+    let layers = pack.header().and_then(|h| mummu::disk::trunk_layers(&h)).unwrap_or_else(|e| {
         eprintln!("header: {e}");
         std::process::exit(1);
     });

@@ -35,7 +35,7 @@ fn main() {
     let ob = mummu::onboard::onboard_gguf(&path, &dev, mummu::onboard::Options::default()).expect("load");
     let tok = ob.tokenizer.expect("tokenizer");
     let g = ob.graph;
-    g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    g.static_on().store(true, std::sync::atomic::Ordering::Relaxed);
     let ids = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
     let int = mummu::backend::int_dtype(&dev);
     let tokens = Tensor::<2, Int>::from_data(TensorData::new(vec![100i32], [1, 1]), (&dev, int));

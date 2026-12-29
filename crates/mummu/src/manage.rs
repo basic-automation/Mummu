@@ -400,7 +400,12 @@ mod manager_tests {
     fn fake_install(root: &Path, name: &str) {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["config.json", "tokenizer.json", "model.safetensors"] {
+        let spec = crate::registry::catalog().into_iter().find(|s| s.name == name).expect("in the catalog");
+        let files = match spec.format {
+            crate::registry::WeightFormat::Gguf { file } => vec![file],
+            crate::registry::WeightFormat::Safetensors => ["config.json", "tokenizer.json", "model.safetensors"].map(String::from).to_vec(),
+        };
+        for f in files {
             std::fs::write(dir.join(f), b"{}").unwrap();
         }
     }
@@ -409,14 +414,14 @@ mod manager_tests {
     fn install_state_and_report_reflect_disk() {
         let root = temp_root("state");
         let mgr = ModelManager::new(root.clone());
-        assert_eq!(mgr.is_installed("all-minilm-l6-v2"), Ok(false));
+        assert_eq!(mgr.is_installed("olmoe-1b-7b-0125-instruct"), Ok(false));
 
-        fake_install(&root, "all-minilm-l6-v2");
-        assert_eq!(mgr.is_installed("all-minilm-l6-v2"), Ok(true));
+        fake_install(&root, "olmoe-1b-7b-0125-instruct");
+        assert_eq!(mgr.is_installed("olmoe-1b-7b-0125-instruct"), Ok(true));
 
         let rep = mgr.disk_report();
         assert_eq!(rep.models.len(), 1);
-        assert_eq!(rep.models[0].name, "all-minilm-l6-v2");
+        assert_eq!(rep.models[0].name, "olmoe-1b-7b-0125-instruct");
         assert!(rep.total_bytes > 0);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -425,12 +430,12 @@ mod manager_tests {
     fn remove_deletes_only_the_named_model() {
         let root = temp_root("remove");
         let mgr = ModelManager::new(root.clone());
-        fake_install(&root, "all-minilm-l6-v2");
-        fake_install(&root, "qwen2.5-0.5b-instruct");
+        fake_install(&root, "olmoe-1b-7b-0125-instruct");
+        fake_install(&root, "olmoe-1b-7b-0125-instruct-q4km");
 
-        mgr.remove("all-minilm-l6-v2").unwrap();
-        assert_eq!(mgr.is_installed("all-minilm-l6-v2"), Ok(false));
-        assert_eq!(mgr.is_installed("qwen2.5-0.5b-instruct"), Ok(true));
+        mgr.remove("olmoe-1b-7b-0125-instruct").unwrap();
+        assert_eq!(mgr.is_installed("olmoe-1b-7b-0125-instruct"), Ok(false));
+        assert_eq!(mgr.is_installed("olmoe-1b-7b-0125-instruct-q4km"), Ok(true));
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -439,7 +444,7 @@ mod manager_tests {
         let root = temp_root("unknown");
         let mgr = ModelManager::new(root.clone());
         let err = mgr.model_dir("nope").unwrap_err();
-        assert!(err.contains("nope") && err.contains("all-minilm-l6-v2"));
+        assert!(err.contains("nope") && err.contains("olmoe-1b-7b-0125-instruct"));
         assert!(mgr.remove("nope").is_err());
         std::fs::remove_dir_all(&root).ok();
     }

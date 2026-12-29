@@ -16,8 +16,8 @@
 //! first, then one checked upload at a time). The real devices are
 //! [`crate::onboard::place`]'s; the tests use fakes.
 //!
-//! The weights that are not experts (attention, norms, converted dense
-//! layers, the head) are placed by the same solve: each part of the trunk
+//! The weights that are not experts (attention, norms, the head)
+//! are placed by the same solve: each part of the trunk
 //! ([`crate::onboard::rehome::Part`]) is a [`Row`] of one unit, and
 //! [`Link`]s say in what order the parts run and which pool row each
 //! routes to. A row's experts can be on the device only where its router is.
@@ -50,8 +50,11 @@ pub const LEVEL_MARGIN: f64 = 0.03;
 /// One pool row as the planner sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    /// Device bytes of one expert (unused with [`Self::levels`]).
+    /// Device bytes of one expert (unused with [`Self::levels`]), one with
+    /// another where they differ.
     pub unit_bytes: u64,
+    /// Those of each expert; empty: all alike.
+    pub sizes: Vec<u64>,
     pub units: usize,
     /// Experts run per token.
     pub k: usize,
@@ -79,8 +82,14 @@ impl Row {
     pub fn held(&self, on: &[u16]) -> u64 {
         match on.first().and_then(|id| self.level(*id)) {
             Some(l) => l.bytes,
-            None => on.len() as u64 * self.unit_bytes,
+            None => on.iter().map(|&e| self.unit(e)).sum(),
         }
+    }
+
+    /// Device bytes of expert `e`.
+    #[must_use]
+    pub fn unit(&self, e: u16) -> u64 {
+        self.sizes.get(usize::from(e)).copied().unwrap_or(self.unit_bytes)
     }
 
     fn level(&self, id: u16) -> Option<&Level> {
@@ -418,6 +427,11 @@ impl Problem<'_> {
             let mut on = every(r);
             on.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
             on.truncate(each);
+            // The hottest may be the largest.
+            let share = each as u64 * r.unit_bytes;
+            while r.held(&on) > share && on.len() > 1 {
+                on.pop();
+            }
             on.sort_unstable();
             rows[i] = Some((0, on));
         }
@@ -801,7 +815,7 @@ mod tests {
     }
 
     fn row(units: usize, k: usize) -> Row {
-        Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None, levels: Vec::new() }
+        Row { unit_bytes: MIB, sizes: Vec::new(), units, k, class: 0, calls: 1.0, uses: None, levels: Vec::new() }
     }
 
     /// Busier experts change places with idle ones, only where it pays, and
@@ -993,7 +1007,7 @@ mod tests {
     /// belongs: whatever they were timed at, the part goes where it is faster.
     #[test]
     fn a_rows_price_at_home_does_not_move_its_part() {
-        let part = Row { unit_bytes: MIB, units: 1, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() };
+        let part = Row { unit_bytes: MIB, sizes: Vec::new(), units: 1, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() };
         let rows = [part, Row { class: 1, ..row(256, 8) }];
         let links = [Link { part: 0, row: Some(1) }];
         for (card, on) in [(0.09e-3, true), (0.4e-3, false)] {
@@ -1014,7 +1028,7 @@ mod tests {
     /// were left at home one by one.
     #[test]
     fn a_part_alone_at_home_pays_its_crossings() {
-        let part = |class| Row { unit_bytes: MIB, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let part = |class| Row { unit_bytes: MIB, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
         let rows = [part(0), part(1), part(0), part(1), part(0)];
         let links: Vec<Link> = (0..rows.len()).map(|part| Link { part, row: None }).collect();
         let on = |full_s, host_s| Rates { full_s, host_s, ..Rates::UNKNOWN };
@@ -1150,7 +1164,7 @@ mod tests {
     /// Four steps of a trunk: parts 0..4 of one unit, the last two routing
     /// to pool rows 4 and 5.
     fn trunk(part_mib: u64) -> (Vec<Row>, Vec<Link>, Vec<Rates>) {
-        let part = Row { unit_bytes: part_mib * MIB, units: 1, k: 1, class: 1, calls: 1.0, uses: None, levels: Vec::new() };
+        let part = Row { unit_bytes: part_mib * MIB, sizes: Vec::new(), units: 1, k: 1, class: 1, calls: 1.0, uses: None, levels: Vec::new() };
         let mut rows = vec![part; 4];
         rows[2].class = 2;
         rows[3].class = 2;
@@ -1226,6 +1240,7 @@ mod tests {
         let rows: Vec<Row> = (0..4)
             .map(|_| Row {
                 unit_bytes: 0,
+                sizes: Vec::new(),
                 units: 1,
                 k: 1,
                 class: 0,

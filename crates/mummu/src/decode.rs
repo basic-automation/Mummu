@@ -12,6 +12,7 @@ use burn::tensor::Tensor;
 use mummu_num::f32_from_u32;
 
 use crate::constrain::Constraint;
+use crate::models::BestOnly;
 
 /// Hard ceiling on the vocab a sampled step will read back to the CPU
 /// (~4 MB of f32 at the bound); anything larger is a wiring bug, not a model.
@@ -573,6 +574,12 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
     assert!(max_tokens >= 1, "generate_loop: max_tokens must be >= 1");
 
     let mut picker = Picker::new(opts);
+    // A constraint may turn the best token down and ask for the next.
+    let best = picker.reads_best_only() && constraint.is_none();
+    let mut step = |ids: &[u32], past: usize, need: bool| {
+        let _best = BestOnly::carry(best);
+        step(ids, past, need)
+    };
     let StepOut { mut logits, mut argmax } = {
         let _s = crate::prof::scope("prefill");
         // Chunked prefill: feeding the prompt in slices bounds the widest
@@ -861,6 +868,7 @@ where
     };
     let is_eos = |id: u32| model.is_eos(id);
     let mut picker = Picker::new(opts);
+    let best = picker.reads_best_only();
     let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
     // An MTP drafter reads the trunk's rows of every position; a resumed
     // prefill would never run the shared ones here, so it does not resume.
@@ -887,6 +895,7 @@ where
             let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
             let ids = &prompt_ids[done..end];
             if end == prompt_ids.len() {
+                let _best = BestOnly::carry(best);
                 last = Some(model.forward(ids, done, &mut cache, device));
             } else {
                 model.forward_advance(ids, done, &mut cache, device);
@@ -913,6 +922,8 @@ where
     // draw" drifts toward the argmax — a loss of the sampler's spread that
     // the regret judge cannot see — so sampling stays exact.
     picker.accept = crate::spec::ACCEPT_STEPS.get(accept).copied().filter(|&r| r < 1.0 && opts.temperature == 0.0);
+    // Lossy acceptance reads how likely the draft and the pick are.
+    let best_of_rows = picker.reads_best_only();
     let vocab32 = u32::try_from(vocab).expect("vocab size fits u32");
     let check = |id: u32, at: usize| {
         if id >= vocab32 {
@@ -1035,6 +1046,7 @@ where
             // prefix a restored snapshot still has to see).
             let logits = {
                 let _s = crate::prof::scope("step");
+                let _best = BestOnly::carry(best);
                 model.forward(&pending, past, &mut cache, device)
             };
             feed(model, &cache, &mut mtp, past, pending.len());
@@ -1068,10 +1080,14 @@ where
             let check_started = std::time::Instant::now();
             let (kept, follow) = {
                 let _s = crate::prof::scope("verify.head");
-                let first = model.head_logits(h.clone().narrow(0, p - 1, 1)).expect("a model with forward_rows_hidden has head_logits");
+                let head = |h| {
+                    let _best = BestOnly::carry(best_of_rows);
+                    model.head_logits(h).expect("a model with forward_rows_hidden has head_logits")
+                };
+                let first = head(h.clone().narrow(0, p - 1, 1));
                 let a0 = argmax_id(first).await?;
                 if a0 == draft[0] {
-                    let rest = model.head_logits(h.narrow(0, p, draft.len())).expect("head_logits");
+                    let rest = head(h.narrow(0, p, draft.len()));
                     let ids = rest
                         .argmax(1)
                         .into_data_async()
@@ -1119,6 +1135,7 @@ where
         }
         let rows = {
             let _s = crate::prof::scope("verify");
+            let _best = BestOnly::carry(best_of_rows);
             model.forward_rows(&ids, past, &mut cache, device)
         };
         if rows.dims()[0] != ids.len() {
@@ -1224,6 +1241,14 @@ impl Picker {
     #[must_use]
     pub fn greedy(&self) -> bool {
         self.opts.temperature == 0.0
+    }
+
+    /// Whether a pick and a check of drafts read of a row only which logit is
+    /// the largest: greedy, every draft kept only where it is the pick. A
+    /// constraint is the caller's to ask about.
+    #[must_use]
+    pub fn reads_best_only(&self) -> bool {
+        self.greedy() && self.accept.is_none()
     }
 
     /// How many of a row's top logits a pick consults: 1 when greedy, else
@@ -1973,14 +1998,90 @@ mod tests {
     fn speculative_seeded_sampling_equals_plain_sampling() {
         let device = crate::backend::cpu_device();
         let mut drafted = 0;
-        // Random toys: a few of them repeat enough for drafts to change
-        // which draw lands where.
-        for seed in 0..64 {
-            let m = crate::onboard::toys::served(&device);
-            let opts = SamplerOptions { temperature: 0.9, top_p: 0.95, top_k: 20, seed };
+        // Warm enough that seeds give different answers, and cool enough
+        // that a few of them repeat, for drafts to change which draw lands
+        // where.
+        let m = crate::onboard::toys::served(&device);
+        for (seed, temperature) in (0..64).zip([5.0, 10.0].into_iter().cycle()) {
+            let opts = SamplerOptions { temperature, top_p: 0.95, top_k: 20, seed };
             drafted += spec_check::identical(&m, &opts, 24).0;
         }
         assert!(drafted > 0, "prompt lookup must have drafted");
+    }
+
+    /// A sampled answer of a routed model stops at once when its reader does,
+    /// and the same seed gives the same tokens again; another seed others.
+    #[tokio::test]
+    async fn a_seeded_answer_cut_short_is_the_start_of_the_same_one() {
+        let device = crate::backend::cpu_device();
+        let m = crate::onboard::toys::served(&device);
+        let run = async |seed: u64, budget: usize, stop: usize| {
+            // The toy is sure of itself: this hot, seeds differ.
+            let opts = SamplerOptions { temperature: 20.0, top_p: 0.95, top_k: 20, seed };
+            let mut streamed = Vec::new();
+            let until = |id| {
+                streamed.push(id);
+                if streamed.len() == stop { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            };
+            let out = crate::capture::generate_auto(&m, &[5, 17, 40], budget, &opts, &device, until, None).await.unwrap();
+            assert_eq!(out.ids, streamed, "every token was streamed");
+            out
+        };
+        let mut others = 0;
+        for seed in 0..8 {
+            let whole = run(seed, 24, usize::MAX).await;
+            assert_eq!((whole.ids.len(), whole.finish), (24, Finish::Length));
+            let cut = run(seed, 24, 8).await;
+            assert_eq!(cut.finish, Finish::Cancelled);
+            assert_eq!(cut.ids, whole.ids[..8]);
+            assert_eq!(run(seed, 8, usize::MAX).await.ids, cut.ids);
+            others += usize::from(run(seed + 100, 24, usize::MAX).await.ids != whole.ids);
+        }
+        assert!(others > 0, "the seed is used");
+    }
+
+    /// Allows only the next of `.0`.
+    struct Dictated(std::collections::VecDeque<u32>);
+
+    impl Constraint for Dictated {
+        fn allows(&self, id: u32) -> bool {
+            self.0.front() == Some(&id)
+        }
+
+        fn accept(&mut self, _: u32) {
+            self.0.pop_front();
+        }
+
+        fn is_complete(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    /// Tool calls in both conventions, decoded by a routed toy whose tokens
+    /// are letters (it is told which: its weights know none), read back from
+    /// the text its tokens spell as they are streamed.
+    #[tokio::test]
+    async fn tool_calls_are_read_from_what_a_routed_model_decodes() {
+        let device = crate::backend::cpu_device();
+        let m = crate::onboard::toys::served(&device);
+        let spelt = |id: u32| if id == 95 { '\n' } else { char::from(u8::try_from(id + 32).unwrap()) };
+        let hermes = "Let me look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+        let pythonic = "<|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|>";
+        for (text, prose) in [(hermes, "Let me look."), (pythonic, "")] {
+            let ids: Vec<u32> = text.chars().map(|c| if c == '\n' { 95 } else { u32::from(c) - 32 }).collect();
+            let mut only = Dictated(ids.iter().copied().collect());
+            let mut said = String::new();
+            let until = |id| {
+                said.push(spelt(id));
+                ControlFlow::Continue(())
+            };
+            let out = crate::capture::generate_auto(&m, &[5, 17, 40], 400, &SamplerOptions::greedy(), &device, until, Some(&mut only)).await.unwrap();
+            assert_eq!((out.finish, &out.ids), (Finish::Complete, &ids));
+            let read = if text == hermes { crate::chat::parse_tool_calls(&said).unwrap() } else { crate::chat::parse_tool_calls_lfm(&said).unwrap() };
+            assert_eq!(read.1, prose);
+            assert_eq!(read.0.len(), 1);
+            assert_eq!((read.0[0].name.as_str(), read.0[0].arguments["city"].as_str()), ("get_weather", Some("Paris")));
+        }
     }
 
     #[tokio::test]

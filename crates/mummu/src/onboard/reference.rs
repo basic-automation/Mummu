@@ -16,16 +16,11 @@ use crate::nn::{ExpertWeights, PositionTables, band_mask, causal_mask};
 pub struct Reference<'a>(pub &'a Graph);
 
 /// `down(act(gate x) · up x)`, each projection on its own.
-fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::LayerHadamard>) -> Tensor<2> {
-    use crate::nn::hadamard::Fold;
-    let folded = |f: Fold, x: Tensor<2>| match had.filter(|h| h.folds.has(f)) {
-        Some(h) => h.consts.forward(x),
-        None => x,
-    };
+fn swiglu(w: &ExpertWeights, x: Tensor<2>) -> Tensor<2> {
     let mul = |p: &burn::module::Param<Tensor<2>>, x: Tensor<2>| crate::nn::linear2(&Linear { weight: p.clone(), bias: None }, x);
-    let gate = w.act.apply(mul(&w.gate, folded(Fold::Gate, x.clone())));
-    let up = mul(&w.up, folded(Fold::Up, x));
-    mul(&w.down, folded(Fold::Down, gate.mul(up)))
+    let gate = w.act.apply(mul(&w.gate, x.clone()));
+    let up = mul(&w.up, x);
+    mul(&w.down, gate.mul(up))
 }
 
 impl CausalLm for Reference<'_> {
@@ -187,8 +182,12 @@ impl Reference<'_> {
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
                     let always = p.pool.always(p.layer);
                     let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
-                    let mut y = p.routed.as_ref().map(|r| {
-                        let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
+                    let mut y = {
+                        let r = &p.routed;
+                        let routing = match r.router() {
+                            Some(own) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, h.clone()), r.n_experts, r.top_k),
+                            None => crate::nn::Routing::of(flat(x(1)), r.n_experts),
+                        };
                         let mut sum = vec![0f32; all.len()];
                         for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
                             let at = |r: &i32| usize::try_from(*r).unwrap() * width;
@@ -199,21 +198,32 @@ impl Reference<'_> {
                             }
                         }
                         back(sum)
-                    });
-                    if p.routed.is_none() && always.is_empty() {
-                        y = Some(back(p.pool.home(p.layer, 0).run(&all, n, width)));
-                    }
+                    };
+                    y = p.pool.with_plain(p.layer, &h, y);
                     for a in &always {
-                        let mut out = swiglu(&a.weights, h.clone(), a.folds.as_ref());
+                        let mut out = swiglu(&a.weights, h.clone());
                         if let Some(gate) = &a.gate {
                             out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
                         }
-                        y = Some(match y {
-                            Some(y) => y.add(out),
-                            None => out,
-                        });
+                        y = y.add(out);
                     }
-                    row(y.expect("a layer has experts"))
+                    row(y)
+                }
+                // Of every row, chosen on the host.
+                Block::Route(r) => {
+                    let h = flat(x(0));
+                    let (n, k) = (h.dims()[0], r.top_k);
+                    let routing = crate::nn::route_by(&r.router.gate, crate::nn::linear2(&r.router.linear, h), r.n_experts, k);
+                    let mut rows = vec![(Vec::new(), Vec::new()); n];
+                    for (e, (of, weights)) in routing.per_expert.iter().enumerate() {
+                        for (row, w) in of.iter().zip(weights) {
+                            let (ws, ids) = &mut rows[usize::try_from(*row).unwrap()];
+                            ws.push(*w);
+                            ids.push(mummu_num::f32_from_usize(e));
+                        }
+                    }
+                    let v: Vec<f32> = rows.into_iter().flat_map(|(w, ids)| [w, ids].concat()).collect();
+                    row(Tensor::from_data(TensorData::new(v, [n, 2 * k]), (device, burn::tensor::DType::F32)))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

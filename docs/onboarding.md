@@ -1,7 +1,13 @@
 # Onboarding a model into Mummu
 
-Mummu has **one code path**. Every model (language models, encoders, speech
-recognisers, text-to-speech) is converted at load time into the same form: a
+**Mummu runs only mixtures of experts. There is no dense path, and none may be
+added:** not behind a flag, not as one expert that always runs, not for a test.
+A model whose feed-forward layers have no router that picks among experts is
+refused by the one check, `onboard/mixture.rs`. Bringing such a model in starts
+with converting it to a mixture, outside this library. (An image tower's own
+layers are the one part without a router.)
+
+Mummu has **one code path**. Every mixture is read into the same form: a
 graph of shared blocks whose feed-forward work runs through one expert pool.
 No model keeps a private forward pass, and no optimisation is written for one
 model only.
@@ -15,11 +21,34 @@ generalised so that every other model gets it too.**
 1. **One runtime path.** Models run on the shared graph runner
    (`crate::onboard`). A model's own code is limited to mapping its weights and
    config onto shared blocks.
-2. **Everything is MoE.** Every learned layer (dense FFN, linear, conv,
-   transposed conv, LSTM) runs through the `ExpertPool`. Dense layers become
-   experts at load. With every expert kept ("keep-all"), the pool runs the
-   layer's whole weights in one call, so the result is bit-identical to the
-   dense model.
+2. **Every feed-forward layer is routed.** Its experts are rows of the
+   `ExpertPool`, and its router picks among them for each token. How many run
+   is not limited: tuning turns experts off for the hardware, and a model not
+   yet tuned on comparable hardware runs all of them. Experts every token runs
+   may stand beside the routed ones. Layers in a row may share one router when the
+   header's `<arch>.expert_route_block` says how many: the first of them
+   chooses, the others run its choice, which reaches them as a value of the
+   run (`ir::Block::Route`), a row a token. A layer without either cannot be
+   written down (`ir::By`), and nothing at load time turns a dense layer into
+   experts. Experts may have no gate (a split Whisper or ALBERT part:
+   `act(up·x + up_bias)` then `down`): one `ffn_up_exps` `[in, units]` with
+   its bias, one `ffn_down_exps` `[units, out]`, the units stored expert after
+   expert unpadded at the widths in `<arch>.expert_feed_forward_lengths`, and
+   `ffn_down.bias` added to the output once (`features::Ungated`,
+   `nn::PlainExpert`). Their outputs are added plainly: the router only
+   chooses, so with every expert on the layer is the part it was split from.
+   No gate is made up for them; they run expert by expert in plain tensor
+   products, not in the kernels that run gated banks. A voice model (Kokoro)
+   loads only from its file of experts (`onboard::voice`): the text encoder
+   under `bert.` in text-model names, every other part under the
+   checkpoint's names, and each part split into experts (a conv pair, a conv,
+   an LSTM direction) named by its prefix and found by its router; its
+   expert tensors stand in for the checkpoint's, units in the file's order.
+   With every expert on, the network is the original; a router that leaves
+   units out zeroes them after the norm and activation between a pair's
+   convs (the norm counting only the frames they ran), and an LSTM unit left
+   out gives 0 and keeps its cell (`voice::Gate`, `ir::Block::Gated`,
+   `ir::Block::Masked`, `voice::gated_lstm`).
 3. **Generalise, don't keep or drop.** When a model has something no other
    model has, it becomes a shared block, a pool feature or a runner feature,
    so every model can use it. The only things left model-specific are weight
@@ -41,8 +70,8 @@ generalised so that every other model gets it too.**
 A model needs no code of its own to load. `onboard::features` reads
 what each layer is made of off the header: the tensors present, their shapes
 and the metadata (attention with its bias, q/k norm, output gate and sparse
-indexer; short conv; DeltaNet; dense or routed feed-forward, with a shared
-expert or not; residual streams; n-gram rows; a draft layer; a tied head).
+indexer; short conv; DeltaNet; routed feed-forward, with a shared expert or
+not; residual streams; n-gram rows; a draft layer; a tied head).
 `onboard::build` turns that into the graph, and `onboard::weights` hands over
 the values: native blocks mapped from the file, floats read.
 
@@ -91,15 +120,14 @@ If the model needs a node that doesn't exist, **write it as a generic node**
 in `nn/` (see "Generalising a feature" below), not inside the model's file.
 
 ### 3. Convert to experts
-Every learned layer becomes an expert pool entry:
-- FFN: neurons grouped into block-aligned clusters, with the whole layer kept
-  as the keep-all slot.
+Every learned layer is an expert pool entry (the last two are speech models'
+layers, which are not feed-forward):
+- Feed-forward: the experts the file has, plus any shared expert, in one pool.
+  A layer that is not split into experts is refused, never converted here.
 - Conv / transposed conv: balanced groups of output channels (whole groups for
   grouped and depthwise convs).
 - LSTM: one recurrent expert per direction, with its state carried across
   calls.
-- Existing MoE layers (OLMoE, Qwen4): their own experts, plus any shared
-  expert, go into the same pool.
 
 Experts are views into the layer's weights, not copies, so running experts one
 by one is the same arithmetic as running the layer.
@@ -111,7 +139,8 @@ Before the model's old code is deleted, the graph must match it:
   whether the generated tokens match. For speech, the same transcript on real
   speech.
 
-Results recorded so far: qwen2.5-1.5B, OLMoE-1B-7B, Qwen3.5-2B, LFM2.5-1.2B and
+Results recorded before dense models were refused (2026-12-26), most of them of
+dense models: qwen2.5-1.5B, OLMoE-1B-7B, Qwen3.5-2B, LFM2.5-1.2B and
 Qwen4 35B were all bit-identical (max|Δ| = 0). Qwen3.6-35B-A3B (`qwen35moe`) had no private path to compare against (it was onboarded straight onto the graph); it is checked by coherent generation, native vs Q8 agreement, and speculative = plain on the toy model. Whisper-tiny.en gave the same
 transcript, with differences of about 2e-5. Kokoro was bit-identical at
 keep-all.
@@ -159,17 +188,16 @@ A feature is generalised when any model can use it without new code. Ask:
 
 | Came from | Feature | Now shared as |
 |---|---|---|
-| qwen35 | Hadamard folds | node property; folded keep-all path in the pool |
-| qwen35 | remote FFN pool | `ExpertPool` far tier; where whole parts and experts run is `onboard::place`'s call |
-| qwen35 | remote/local FFN overlap | pool feature for every tiered MoE |
-| qwen35 | host-staged clusters (`StagedExpert`) | pool staging (`ExpertPool::stage_unit`, `ExpertExec::copy_to`) for every expert kind |
-| qwen35 | `ffn_skip_tau` | the pool's keep-fraction, an auto knob for every pool with more than one unit per layer (`auto::pool_knobs`) |
+| qwen35 | Hadamard folds | node property |
+| qwen35 | remote FFN pool | `ExpertPool`; where whole parts and experts run is `onboard::place`'s call |
+| qwen35 | experts staged from the host (`StagedExpert`) | pool staging (`ExpertPool::stage_unit`, `ExpertExec::copy_to`) for every expert kind |
+| qwen35 | `ffn_skip_tau` | the keep-fraction of a speech model's sequence layers (`auto::pool_knobs`) |
 | olmoe | tier planning | one placement for every graph (`onboard::place` over `nn::placement` and `mummu_schedule::choices`) |
 | olmoe | per-request re-tier (`moe_adapt`) | `onboard::place::after_request` |
 | qwen4exp | hot/cold placement (f32 hot experts, cold on slow cores) | partly resident rows (`nn::residency`), the `placement` knob for every graph |
 | qwen4exp | file-backed bank read-ahead | in-place staging (`stages_in_place`), lookahead for every pool |
 | qwen35 | layers split across devices, a precision per layer (packs only) | the one placement (`onboard::place`): a pack's levels are options of its plan (`onboard::source`), raced and judged by the `float-linears` knob |
-| qwen35 | lookahead verify, pool/residual/layer traces | runner diagnostics under `MUMMU_TRACE` |
+| qwen35 | pool and layer traces | runner diagnostics under `MUMMU_TRACE` |
 | qwen35 | head-skipping `forward_advance` | every graph model |
 | qwen3 | embedding pooling, static cache | `onboard::pool`, `static_step` |
 | olmoe | next-router prefetch | pool feature, offered for every staging pool |
@@ -184,7 +212,7 @@ A feature is generalised when any model can use it without new code. Ask:
 | spec research (FR-Spec, VocabTrim) | trimmed draft vocabulary | `Graph::trim_head`: any MTP drafter also drafts over the 32k/16k most frequent tokens (`spec::vocab_rank`: counted from the model's own prompts and outputs per model, BPE id order as the prior), built in the background, each size an arm of the online race; verification keeps the full vocabulary |
 | spec research (Lever) | lazy verify head | `CausalLm::forward_rows_hidden` + `head_logits`: the output layer on the first draft's row, the rest only if it is kept; `spec::tune_lazy_head` races it against the eager head (same tokens required), run by `tune_graph` |
 | spec research (PLD, suffix decoding) | model-free drafting | `spec::PromptLookup` for every model: longest earlier suffix (≤12 tokens), majority continuation across its occurrences, agreement as confidence for the early stop |
-| qwen35moe | NextN on routed files only | dense `qwen35` files load their NextN block too; its FFN converts like any dense FFN into the same `Graph::mtp` |
+| qwen35moe | NextN on routed files only | any file's NextN block loads into the same `Graph::mtp`, when its feed-forward part is routed too |
 | whisper | cross-attention, conv stem | attention kind; shared conv nodes; both read off the header by `onboard::features` |
 | minilm | learned positions, norms after each part, a GELU layer without a gate | features of the one builder |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |

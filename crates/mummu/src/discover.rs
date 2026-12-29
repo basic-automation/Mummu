@@ -60,8 +60,9 @@ fn files(dir: &Path) -> Files {
 }
 
 /// What `root` holds besides the `known` names: the models, and what could
-/// not be one. A known name whose folder lacks the known files is looked at
-/// too, and served from what is there.
+/// not be one. A known name is looked at too where its folder lacks the
+/// known files, to be served from what is there, or where only its file says
+/// how it is spoken to.
 pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec<Refused>) {
     let (mut models, mut refused) = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(root) else { return (models, refused) };
@@ -69,7 +70,7 @@ pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec
     paths.sort();
     for path in paths {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        if name.starts_with('.') || known.iter().any(|s| s.name == name && s.is_installed(root)) {
+        if name.starts_with('.') || known.iter().any(|s| s.name == name && !s.read_from_file() && s.is_installed(root)) {
             continue;
         }
         let found = if path.is_dir() { look(&path, &name) } else { loose(&path) };
@@ -160,6 +161,7 @@ fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, Stri
         revision: "local".into(),
         architecture,
         format,
+        files: Vec::new(),
         disk_bytes_estimate: bytes,
         file: Some(Arc::new(file)),
     };
@@ -222,11 +224,17 @@ fn gguf(path: &Path) -> Result<(Architecture, FileFacts), String> {
         ..TokenizerConfig::default()
     };
     let pooling = f.get(&format!("{arch}.pooling_type")).and_then(GgufValue::as_u64);
-    let named = [text("general.name"), text("general.basename"), words.chat_template.as_deref()].into_iter().flatten().any(ranks);
     let architecture = match pooling {
-        _ if named => return Err("a reranker is served from its safetensors checkpoint, not from a GGUF".into()),
-        Some(4) => return Err("a reranker is served from its safetensors checkpoint, not from a GGUF".into()),
-        Some(1..) => Architecture::Embedder,
+        Some(4) => {
+            crate::rerank::Ranking::of(&f)?;
+            Architecture::Qwen3Rerank
+        }
+        // Its template asks the question, and it has no rows to answer with.
+        _ if words.chat_template.as_deref().is_some_and(ranks) => return Err(format!("a reranker's file needs {arch}.pooling_type 4 (rank) and its head's rows as 'cls.output.weight'")),
+        Some(1..) => {
+            crate::embed::SentenceConfig::from_gguf(&f)?;
+            Architecture::Embedder
+        }
         _ if !generative => Architecture::Embedder,
         _ => Architecture::generating(&arch),
     };
@@ -255,7 +263,10 @@ fn checkpoint(dir: &Path) -> Result<(Architecture, FileFacts), String> {
     let config: serde_json::Value = serde_json::from_str(&config).map_err(|e| format!("config.json: {e}"))?;
     let class = config.get("architectures").and_then(|a| a.get(0)).and_then(serde_json::Value::as_str).unwrap_or_default();
     if class.ends_with("ForSequenceClassification") {
-        return Err(format!("{class}: a classifier's head is not implemented"));
+        return Err(format!(
+            "{class}: a classifier's head is not implemented. A reranker is served from the checkpoint of a language model that \
+             answers yes or no (Qwen3-Reranker), converted to a mixture of experts"
+        ));
     }
     let words = if dir.join(crate::tok_config::FILE_NAME).is_file() {
         TokenizerConfig::from_dir(dir).map_err(|e| e.to_string())?
@@ -271,9 +282,11 @@ fn checkpoint(dir: &Path) -> Result<(Architecture, FileFacts), String> {
     let f = crate::onboard::hf::open(dir, !retrieval && class.ends_with("ForCausalLM")).map_err(|e| e.to_string())?;
     let arch = f.architecture().unwrap_or_default().to_owned();
     let generative = network(&f)?;
+    // It says it has a head of its own, and brings none: it is pooled.
+    let headless = config.get("tie_word_embeddings").and_then(serde_json::Value::as_bool) == Some(false) && f.tensor("output.weight").is_none();
     let architecture = if scores || named {
         Architecture::Qwen3Rerank
-    } else if sentence || !generative {
+    } else if sentence || !generative || headless {
         Architecture::Embedder
     } else {
         Architecture::generating(&arch)
@@ -432,6 +445,11 @@ mod tests {
         assert!(root.find("one").is_none());
         let why = crate::onboard::arch::facts("smollm3").unsupported.expect("no block for it yet");
         assert!(root.why("one").contains(why), "{}", root.why("one"));
+        for dense in [Toy::plain().dense(), Toy::plain().plain_dense()] {
+            root.put("dense", "m.gguf", &file(dense, "zorblax", |g| g));
+            assert!(root.find("dense").is_none());
+            assert!(root.why("dense").contains("must be converted to a mixture of experts first"), "{}", root.why("dense"));
+        }
         let whole = file(Toy::plain(), "qwen2", |g| g);
         let bytes = std::fs::read(&*whole).unwrap();
         std::fs::create_dir_all(root.0.join("cut")).unwrap();
@@ -444,7 +462,7 @@ mod tests {
     #[test]
     fn a_catalog_name_over_another_file_is_that_file() {
         let root = Root::new("catalog");
-        let name = "qwen3-4b-q4km";
+        let name = "olmoe-1b-7b-0125-instruct-q4km";
         root.put(name, "mine.gguf", &file(Toy::plain(), "zorblax", |g| g));
         let manager = root.manager();
         let same: Vec<_> = manager.catalog().iter().filter(|s| s.name == name).collect();
@@ -452,8 +470,28 @@ mod tests {
         assert_eq!(same[0].format, WeightFormat::Gguf { file: "mine.gguf".into() });
         assert_eq!(same[0].family(), "zorblax");
         // Its own file, once there, is the catalogue's again.
-        root.put(name, "Qwen3-4B-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
+        root.put(name, "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
         assert!(root.find(name).unwrap().file.is_none());
+    }
+
+    /// A converted language model of the catalogue is spoken to by the
+    /// template in its file; a voice model is not looked for in it.
+    #[test]
+    fn an_installed_release_is_read_where_its_file_says_how_it_is_spoken_to() {
+        use crate::registry::Task;
+        let root = Root::new("release");
+        let of = |t: Task| crate::registry::catalog().into_iter().find(|s| !s.files.is_empty() && s.task() == t).unwrap();
+        let (chat, voice) = (of(Task::Generate), of(Task::Transcribe));
+        for s in [&chat, &voice] {
+            let WeightFormat::Gguf { file: name } = &s.format else { panic!("a GGUF") };
+            root.put(&s.name, name, &file(Toy::plain(), "zorblax", |g| g));
+        }
+        let found = root.find(&chat.name).unwrap();
+        assert_eq!(found.file.unwrap().words.chat_template.as_deref(), Some("{{ messages[0].content }}"));
+        let found = root.find(&voice.name).unwrap();
+        assert_eq!((found.task(), found.file), (Task::Transcribe, None));
+        assert_eq!(root.manager().refused(), []);
+        assert!(root.manager().pullable(&chat.name).unwrap().files == chat.files);
     }
 
     #[test]
@@ -461,10 +499,21 @@ mod tests {
         let root = Root::new("pool");
         root.put("e", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 3)));
         assert_eq!(root.find("e").unwrap().task(), crate::registry::Task::Embed);
+        // Ranked, without the rows that rank; asked a reranker's question,
+        // and not said to rank.
         root.put("r", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 4)));
-        root.put("n", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_str("general.name", "Some Reranker")));
+        let mut asked = Toy::plain();
+        asked.arch = "qwen3";
+        let made = asked.weights(&crate::backend::cpu_device());
+        let tensors = asked.x.tensors().into_iter().map(|w| made.stored(&w.name).map(|(d, v)| (w.name, d, v)).unwrap());
+        root.put("n", "m.gguf", &write(spoken(asked.header()).kv_str("tokenizer.chat_template", "Judge whether the Document fits"), tensors, false));
         for name in ["r", "n"] {
-            assert!(root.find(name).is_none() && root.why(name).contains("reranker"), "{name}");
+            assert!(root.find(name).is_none() && root.why(name).contains("cls.output.weight"), "{name}: {}", root.why(name));
         }
+        // What a model is called decides nothing.
+        root.put("c", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_str("general.name", "Some Reranker")));
+        assert_eq!(root.find("c").unwrap().task(), crate::registry::Task::Generate);
+        root.put("bad", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 3).kv_str("search.normalize", "no")));
+        assert!(root.why("bad").contains("search.normalize"), "{}", root.why("bad"));
     }
 }

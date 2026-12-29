@@ -50,11 +50,13 @@ pub(crate) use linear::project as project_for_race;
 pub use norm::{layer_norm_from, norm_last};
 pub(crate) use mlp::GELU_TANH;
 pub use layer_rows::{LayerInput, LayerRows};
-pub use mlp::{Activation, SwiGluMlp, SwiGluMlpConfig};
+pub use mlp::{Activation, SwiGluMlp};
 pub mod hadamard;
 pub mod placement;
 pub mod residency;
+pub mod packed;
 pub mod packed_gemv;
+pub mod packed_gpu;
 pub mod fresh;
 pub mod kquant;
 pub mod kquant_gpu;
@@ -72,13 +74,12 @@ pub mod refarith;
 #[cfg(test)]
 pub mod routing;
 pub use moe::{
-    AlwaysOn, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, Routing, Score, SeqLayout, route_by, route_logits, softmax_route, SeqState,
-    route_check_tally, set_experts_only, set_route_check,
+    AlwaysOn, Choice, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, PlainExpert, Routing, Score, Shares, SeqLayout, route_by, route_logits, route_rows, softmax_route, SeqState,
+    set_experts_only,
     coverage_route,
-    trace_layer, trace_us,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, Q4RangeOps, packed_gemv_enabled, project_ranges, project_ranges_param, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{Rope, apply_rope, rope_tables, rotate_half};
 

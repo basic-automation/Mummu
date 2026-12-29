@@ -3,8 +3,7 @@
 //! 1. [`ir`] — the block IR: a [`Graph`] of [`Node`]s over the canonical
 //!    `nn` blocks (linear, GQA attention incl. bidirectional / output-gate,
 //!    Gated `DeltaNet`, `SwiGLU`, `MoE`/expert pool, short conv, norms,
-//!    embedding, head, elementwise), each with its [`Origin`] (exact /
-//!    distilled / partitioned + score).
+//!    embedding, head, elementwise), each with its origin.
 //! 2. [`features`] — what a language model is made of, read off its header;
 //!    [`build`] turns that into a graph over some [`weights`].
 //!    One path for every architecture: names appear in [`arch`] alone. An
@@ -12,8 +11,8 @@
 //! 3. [`run`] — the one runner over a graph, with per-node state (KV,
 //!    `DeltaNet`, conv); a [`Graph`] is a [`crate::models::CausalLm`]
 //!    (speculative rollback included).
-//! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
-//!    expert pool is the only FFN path (keep-all exact).
+//! 4. [`moe`] — the expert pool is the only feed-forward path. Only mixtures
+//!    of experts are run: [`mixture`] refuses every other model.
 //! 5. [`layers`] — every conv, transposed conv, LSTM and projection
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
@@ -23,10 +22,11 @@ pub mod build;
 pub mod diag;
 pub mod features;
 pub mod hf;
-pub mod ir;
+pub(crate) mod ir;
 pub mod knobs;
 pub mod layers;
 pub mod moe;
+mod mixture;
 pub mod mtp;
 pub mod parts;
 mod pieces;
@@ -38,10 +38,13 @@ pub mod speech;
 pub mod static_step;
 pub mod styled;
 pub mod teacher;
+pub mod voice;
 pub mod run;
 pub mod weights;
 
-pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
+pub(crate) use mixture::{check_pack, named_pack};
+pub(crate) use ir::Block;
+pub use ir::Graph;
 pub use run::{GraphCache, NodeState, PleState};
 
 use std::path::Path;
@@ -127,12 +130,27 @@ pub(crate) fn trunk_of(f: &GgufFile, device: &Device) -> Result<Graph, String> {
 /// As [`onboard_dir`], or a checkpoint of one half.
 pub fn onboard_pair(dir: &Path, device: &Device) -> Result<(Graph, Graph), ImportError> {
     let f = hf::open(dir, false)?;
-    let in_dir = |reason| ImportError::Parse { file: dir.to_path_buf(), reason };
+    pair_of(&f, device).map_err(|reason| ImportError::Parse { file: dir.to_path_buf(), reason })
+}
+
+/// The encoder and the decoder of a GGUF that holds both, its tensors named
+/// as [`hf::open`] names a checkpoint's (`enc.blk.0.…`, `dec.token_embd.weight`)
+/// and its keys `{arch}.encoder.…` and `{arch}.decoder.…` ([`parts`]).
+///
+/// # Errors
+/// A file that does not read, then as [`onboard_pair`].
+pub fn onboard_pair_gguf(path: &Path, device: &Device) -> Result<(Graph, Graph), String> {
+    crate::backend::configure_runtime();
+    pair_of(&GgufFile::open_sharded(path).map_err(|e| e.to_string())?, device)
+}
+
+/// Both halves of `f`, each held to the one check like any model.
+fn pair_of(f: &GgufFile, device: &Device) -> Result<(Graph, Graph), String> {
     let part = |h: parts::Half| -> Result<Graph, String> {
-        let f = parts::half(&f, h)?;
+        let f = parts::half(f, h)?;
         load(&f, &features::Features::of(&f)?, device, Options::default())
     };
-    Ok((part(parts::Half::Encoder).map_err(in_dir)?, part(parts::Half::Decoder).map_err(in_dir)?))
+    Ok((part(parts::Half::Encoder)?, part(parts::Half::Decoder)?))
 }
 
 /// A language model from a GGUF or a checkpoint directory.
@@ -155,9 +173,13 @@ mod graph_tests;
 #[cfg(test)]
 mod loader_tests;
 #[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
 pub(crate) mod reference;
 #[cfg(any(test, feature = "toy-models"))]
 #[doc(hidden)]
 pub mod toys;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod voice_tests;

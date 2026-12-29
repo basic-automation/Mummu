@@ -27,7 +27,7 @@ fn stacks<'a>(graphs: &[&'a Graph]) -> impl Iterator<Item = &'a Stacks> {
 }
 
 fn lstms<'a>(graphs: &[&'a Graph]) -> impl Iterator<Item = &'a MoeLayer<BiLstm>> {
-    graphs.iter().flat_map(|g| &g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false } = &n.block { Some(layer) } else { None })
+    graphs.iter().flat_map(|g| &g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false, .. } = &n.block { Some(layer) } else { None })
 }
 
 /// The settings `graphs` offer, mildest effect first.
@@ -148,7 +148,7 @@ fn stacks_mut<'a>(graphs: &'a mut [&mut Graph]) -> Vec<&'a mut Stacks> {
 }
 
 fn lstms_mut<'a>(graphs: &'a mut [&mut Graph]) -> impl Iterator<Item = &'a mut MoeLayer<BiLstm>> {
-    graphs.iter_mut().flat_map(|g| &mut g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false } = &mut n.block { Some(layer) } else { None })
+    graphs.iter_mut().flat_map(|g| &mut g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false, .. } = &mut n.block { Some(layer) } else { None })
 }
 
 /// Every setting exact, and what they need recorded on the next runs.
@@ -230,19 +230,6 @@ pub trait Sampled<const N: usize> {
     fn sample(&self) -> Result<Output, String>;
     fn graphs(&self) -> [&Graph; N];
     fn graphs_mut(&mut self) -> [&mut Graph; N];
-    /// What the model can do past the last setting of knob `name` that its
-    /// blocks do not know of (weights made for it), in words. Default:
-    /// nothing.
-    fn beyond(&self, _name: &str) -> Option<&'static str> {
-        None
-    }
-    /// Turn that on or off. Before a knob with one is set.
-    ///
-    /// # Errors
-    /// It is not to be had here; the knob stays exact.
-    fn set_beyond(&mut self, _name: &str, _on: bool) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// `0` as [`crate::auto::tune`] turns it: the settings of its graphs' blocks,
@@ -260,14 +247,6 @@ impl<M: Sampled<N>, const N: usize> Tuner<'_, M, N> {
         let graphs = self.0.graphs();
         let own = settings(&graphs).into_iter().map(Which::Own);
         own.chain(crate::auto::joint_pool_knobs(&pools(&graphs)).into_iter().map(|(k, f)| Which::Pools(k, f))).collect()
-    }
-
-    /// The name of knob `i`, when it has a setting the model adds, and which.
-    fn beyond(&self, i: usize) -> Option<(&'static str, usize)> {
-        match self.all().get(i)? {
-            Which::Own(s) => self.0.beyond(s.name).map(|_| (s.name, s.count)),
-            Which::Pools(..) => None,
-        }
     }
 }
 
@@ -294,21 +273,13 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
 
     fn knobs(&self) -> Vec<Knob> {
         let knob = |k: Which<'_>| match k {
-            Which::Own(s) => Knob { name: s.name.into(), settings: s.count + usize::from(self.0.beyond(s.name).is_some()), raced_inside: false },
+            Which::Own(s) => Knob { name: s.name.into(), settings: s.count, raced_inside: false },
             Which::Pools(k, _) => k,
         };
         self.all().into_iter().map(knob).collect()
     }
 
     fn set_knob(&mut self, knob: usize, setting: usize) {
-        let mut setting = setting;
-        if let Some((name, last)) = self.beyond(knob) {
-            match self.0.set_beyond(name, setting == last) {
-                Ok(()) if setting == last => return,
-                Ok(()) => {}
-                Err(_) => setting = 0,
-            }
-        }
         match self.all().get(knob) {
             Some(Which::Own(s)) => (s.set)(setting),
             Some(Which::Pools(_, f)) => f(setting),
@@ -317,22 +288,16 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
     }
 
     fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
-        match self.beyond(knob) {
-            Some((name, last)) if setting == last => self.0.set_beyond(name, true),
-            _ => {
-                // A pool setting drops experts; the convs' are built for it.
-                if setting > 0 && matches!(self.all().get(knob), Some(Which::Pools(..))) {
-                    stacks(&self.0.graphs()).flat_map(|s| &s.stacks).for_each(ResStack::build_experts);
-                }
-                Ok(())
-            }
+        // A pool setting drops experts; the convs' are built for it.
+        if setting > 0 && matches!(self.all().get(knob), Some(Which::Pools(..))) {
+            stacks(&self.0.graphs()).flat_map(|s| &s.stacks).for_each(ResStack::build_experts);
         }
+        Ok(())
     }
 
     fn describe_knob(&self, knob: usize, setting: usize) -> String {
         match self.all().get(knob) {
-            Some(Which::Own(s)) if setting < s.count => (s.describe)(setting),
-            Some(Which::Own(s)) => self.0.beyond(s.name).unwrap_or_default().into(),
+            Some(Which::Own(s)) => (s.describe)(setting),
             Some(Which::Pools(k, _)) => format!("{} {setting}", k.name),
             None => String::new(),
         }
@@ -342,10 +307,6 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
         let calib = match cached.and_then(|c| serde_json::from_str::<Calib>(c).ok()).filter(|c| takes(&self.0.graphs(), c)) {
             Some(c) => c,
             None => {
-                let names: Vec<&str> = settings(&self.0.graphs()).iter().map(|s| s.name).collect();
-                for name in names {
-                    self.0.set_beyond(name, false)?;
-                }
                 begin_calibration(&mut self.0.graphs_mut());
                 let ran = self.0.sample();
                 let c = end_calibration(&mut self.0.graphs_mut());
@@ -366,7 +327,7 @@ mod tests {
     use crate::nn::conv::{Conv, ConvSpec, Pad};
     use crate::onboard::layers;
     use crate::onboard::styled::{Layer, Levels};
-    use crate::onboard::{Modality, Origin};
+    use crate::onboard::ir::{Modality, Origin};
 
     fn made<const D: usize>(shape: [usize; D], seed: u64) -> Tensor<D> {
         let mut s = seed;
@@ -389,6 +350,7 @@ mod tests {
             convs: [conv(s), conv(s + 2)],
             norms: [affine(s + 4), affine(s + 6)],
             slopes: [made([1, 16, 1], s + 8).add_scalar(1.5), made([1, 16, 1], s + 9).add_scalar(1.5)],
+            gate: None,
         };
         ResStack::new(vec![layer(seed), layer(seed + 20)], group)
     }
@@ -396,7 +358,7 @@ mod tests {
     fn lstm(seed: u64, exact: bool) -> Block {
         let h = 8;
         let whh = made([2 * h * 4 * h], seed).into_data().try_into_vec::<f32>().unwrap();
-        Block::Lstm { layer: layers::lstm(BiLstm::new(made([16, 8 * h], seed + 1), made([8 * h], seed + 2), whh, h)), exact }
+        Block::Lstm { layer: layers::lstm(BiLstm::new(made([16, 8 * h], seed + 1), made([8 * h], seed + 2), whh, h)), exact, gates: [None, None] }
     }
 
     /// Rows through two LSTMs and stacks: a graph no model here is.

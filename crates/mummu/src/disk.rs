@@ -31,17 +31,6 @@ use crate::onboard::{Block, Graph};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
 use crate::tier::Tier;
 
-/// What of a pack's FFNs does not live in the trunk.
-#[derive(Default)]
-pub enum Remote<'a> {
-    /// Nothing: every FFN is whole in its layer.
-    #[default]
-    None,
-    /// Of a partitioned dense FFN, layer `l` keeps the clusters `local(l)`
-    /// and `far[l]` runs the others.
-    Clusters { local: &'a dyn Fn(usize) -> Vec<usize>, far: Vec<Vec<Arc<dyn ExpertExec>>> },
-}
-
 /// A resident model.
 pub struct Stored {
     pub graph: Graph,
@@ -78,8 +67,8 @@ impl Stored {
     /// of the GGUF the pack was made from).
     ///
     /// # Errors
-    /// A pack that does not open or read, a header no features match
-    /// ([`Features::of`]), or a weight the pack does not supply.
+    /// A pack that does not open or read, a model that is not a mixture of
+    /// experts, a header no features match ([`Features::of`]), or a weight the pack does not supply.
     pub fn open_pack(dir: &Path, id: &str, device: &Device) -> Result<Self, String> {
         crate::backend::configure_runtime();
         taking(device);
@@ -92,7 +81,7 @@ impl Stored {
     fn unplaced(dir: &Path) -> Result<Self, String> {
         let pack = Pack::open(dir)?;
         let experts = expert_shape(&pack).map(|_| Experts::new(Pack::open(dir)?)).transpose()?;
-        let (graph, entries) = build(&pack, None, None, experts.as_ref())?;
+        let (graph, entries) = build(&pack, None, experts.as_ref())?;
         let at: HashMap<&str, usize> = pack.manifest.tensors.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
         let entries = entries.into_iter().map(|(p, name)| (p, at[name.as_str()])).collect();
         let mut out = Self { graph };
@@ -106,18 +95,11 @@ impl Stored {
     ///
     /// # Errors
     /// As [`Self::open_pack`].
-    pub fn read_pack(dir: &Path, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision, remote: Remote<'_>) -> Result<Self, String> {
+    pub fn read_pack(dir: &Path, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision) -> Result<Self, String> {
         taking(device);
         let pack = Pack::open(dir)?;
-        let local = match &remote {
-            Remote::Clusters { local, .. } => Some(*local),
-            Remote::None => None,
-        };
         let experts = expert_shape(&pack).map(|_| Experts::new(Pack::open(dir)?)).transpose()?;
-        let (mut graph, _) = build(&pack, Some((device, choose)), local, experts.as_ref())?;
-        if let Remote::Clusters { far, .. } = remote {
-            crate::onboard::moe::attach_far(&mut graph, &far);
-        }
+        let (mut graph, _) = build(&pack, Some((device, choose)), experts.as_ref())?;
         graph.nodes.iter_mut().for_each(|n| n.device = Some(device.clone()));
         Ok(Self { graph })
     }
@@ -226,15 +208,15 @@ impl Drop for Stored {
 fn build<'a>(
     pack: &'a Pack,
     now: Option<Now<'a>>,
-    local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
     experts: Option<&'a Experts>,
 ) -> Result<(Graph, HashMap<ParamId, String>), String> {
+    crate::onboard::check_pack(pack)?;
     let mut x = Features::of(&pack.header()?)?;
     // The import leaves draft layers out.
     x.draft = None;
     // A pack's matrices; its vectors are read on the way.
     let matrices = x.tensors().iter().filter(|w| matches!(w.kind, Kind::Matrix | Kind::Table)).count();
-    let mut fill = Fill::new(pack, now, local, experts, matrices)?;
+    let mut fill = Fill::new(pack, now, experts, matrices)?;
     let graph = crate::onboard::build::build(&x, &mut fill)?;
     Ok((graph, fill.entries))
 }
@@ -285,9 +267,6 @@ struct Fill<'a> {
     pack: &'a Pack,
     /// `None`: placement reads the matrices, and has their shapes until then.
     now: Option<Now<'a>>,
-    local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
-    /// Entries of the partitioned FFNs → `(layer, projection)`.
-    partitioned: HashMap<&'a str, (usize, usize)>,
     experts: Option<&'a Experts>,
     entries: HashMap<ParamId, String>,
     done: u64,
@@ -297,25 +276,12 @@ impl<'a> Fill<'a> {
     fn new(
         pack: &'a Pack,
         now: Option<Now<'a>>,
-        local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
         experts: Option<&'a Experts>,
         matrices: usize,
     ) -> Result<Self, String> {
-        let mut partitioned = HashMap::new();
-        if local.is_some() {
-            // The down-projection's input transform spans the whole FFN
-            // axis; a cluster of it alone would be transformed wrongly.
-            if crate::partition::pack_is_hadamard_folded(pack)? {
-                return Err("a Hadamard-folded checkpoint cannot be split into FFN clusters".into());
-            }
-            let part = pack.manifest.ffn_partition.as_ref().ok_or("the pack has no FFN partition")?;
-            for (l, names) in part.names.iter().enumerate() {
-                partitioned.extend(names.iter().enumerate().map(|(p, n)| (n.as_str(), (l, p))));
-            }
-        }
         crate::progress::begin(crate::progress::Phase::Loading, matrices as u64, crate::progress::Unit::Tensors);
         eprintln!("[mummu] load: {matrices} matrices from the pack");
-        Ok(Self { pack, now, local, partitioned, experts, entries: HashMap::new(), done: 0 })
+        Ok(Self { pack, now, experts, entries: HashMap::new(), done: 0 })
     }
 
     fn entry(&self, name: &str) -> Result<&'a TensorEntry, String> {
@@ -339,17 +305,25 @@ fn blank(entry: &TensorEntry) -> Result<Param<Tensor<2>>, String> {
 }
 
 impl Weights for Fill<'_> {
+    fn whose(&self) -> String {
+        crate::onboard::named_pack(self.pack)
+    }
+
+    /// A pack's matrices are `[in, out]`.
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        let entry = self.entry(name)?;
+        let v = self.pack.read_f32(entry)?;
+        let out = entry.shape.last().copied().unwrap_or(1).max(1);
+        Ok((0..out).flat_map(|e| v.iter().copied().skip(e).step_by(out)).collect())
+    }
+
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         let entry = self.entry(name)?;
         let p = match self.now {
             None => blank(entry)?,
             Some((device, choose)) => {
                 let level = stored_level(entry, choose).ok_or_else(|| format!("'{name}' has no stored level"))?;
-                Param::from_tensor(if let (Some(local), Some(&(l, p))) = (self.local, self.partitioned.get(name)) {
-                    cluster_slice(self.pack, l, p, &local(l), level, device)?
-                } else {
-                    crate::backend::persistent(device, || self.pack.tensor::<2>(entry, level, device))?
-                })
+                Param::from_tensor(crate::backend::persistent(device, || self.pack.tensor::<2>(entry, level, device))?)
             }
         };
         self.note(p.id, name);
@@ -369,7 +343,7 @@ impl Weights for Fill<'_> {
         Ok(crate::backend::persistent(device, || Tensor::from_data(TensorData::new(values, [n]), (device, dtype))))
     }
 
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+    fn experts(&mut self, layers: &[usize], n: usize, act: crate::nn::Activation) -> Result<Rows, String> {
         let x = self.experts.ok_or("the pack stores no experts")?;
         let host = crate::backend::cpu_device();
         let one = |l: usize, e: usize| -> Result<Arc<dyn ExpertExec>, String> {
@@ -379,10 +353,10 @@ impl Weights for Fill<'_> {
                 // Experts are at home on the host, wherever the trunk is.
                 Some((_, choose)) => {
                     let precision = stored_level(entry(0), choose).ok_or_else(|| format!("'{}' has no stored level", entry(0).name))?;
-                    x.load(l, e, Tier { device: 0, precision }, &host)?
+                    x.load(l, e, act, Tier { device: 0, precision }, &host)?
                 }
                 None => {
-                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act: crate::nn::Activation::Silu };
+                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act };
                     DeviceExpert::new(weights, host.clone(), Tier { device: 0, precision: Precision::F32 }, 0)
                 }
             }))
@@ -398,35 +372,6 @@ impl Weights for Fill<'_> {
 // ---------------------------------------------------------------------------
 // The parts of a pack a pool holds
 // ---------------------------------------------------------------------------
-
-/// Projection `proj` (gate, up, down) of layer `layer`'s partitioned FFN,
-/// restricted to `clusters`: columns of gate and up, rows of down.
-fn cluster_slice(pack: &Pack, layer: usize, proj: usize, clusters: &[usize], level: Precision, device: &Device) -> Result<Tensor<2>, String> {
-    let part = pack.manifest.ffn_partition.as_ref().ok_or("the pack has no FFN partition")?;
-    let spans = part.layers.get(layer).ok_or("layer out of range")?;
-    if clusters.is_empty() {
-        return Err(format!("layer {layer}: empty cluster set"));
-    }
-    let ranges = clusters
-        .iter()
-        .map(|&c| spans.get(c).map(|s| (s.start, s.len)).ok_or_else(|| format!("layer {layer}: cluster {c} out of range")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let name = &part.names[layer][proj];
-    let entry = pack.entry(name).ok_or_else(|| format!("missing {name}"))?;
-    let level = stored_level(entry, &|_| level).ok_or_else(|| format!("'{name}' has no stored level"))?;
-    if proj == 2 { pack.tensor_rows(entry, level, &ranges, device) } else { pack.tensor_cols(entry, level, &ranges, device) }
-}
-
-/// Clusters `clusters` of layer `layer`'s partitioned FFN as one executor's
-/// weights, sliced from the stored bytes (nothing is rounded again).
-///
-/// # Errors
-/// A pack without the partition, an unknown layer or cluster, an empty set,
-/// or a read that fails.
-pub fn clusters(pack: &Pack, layer: usize, clusters: &[usize], level: Precision, device: &Device) -> Result<ExpertWeights, String> {
-    let proj = |p| cluster_slice(pack, layer, p, clusters, level, device).map(Param::from_tensor);
-    Ok(ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu })
-}
 
 /// `(layers, experts per layer)` of a pack that stores experts.
 #[must_use]
@@ -492,11 +437,12 @@ impl Experts {
         &self.pack
     }
 
-    /// Expert `(layer, index)` on `device` at `tier`.
+    /// Expert `(layer, index)` on `device` at `tier`, `act` on its gate: a
+    /// pack's header says which, its tensors do not.
     ///
     /// # Errors
     /// An expert the pack does not have, or a read that fails.
-    pub fn load(&self, layer: usize, index: usize, tier: Tier, device: &Device) -> Result<DeviceExpert, String> {
+    pub fn load(&self, layer: usize, index: usize, act: crate::nn::Activation, tier: Tier, device: &Device) -> Result<DeviceExpert, String> {
         let at = self.at.get(&(layer, index)).ok_or_else(|| format!("the pack has no expert ({layer}, {index})"))?;
         let mut bytes = 0;
         let mut proj = |i: usize| -> Result<Param<Tensor<2>>, String> {
@@ -505,7 +451,7 @@ impl Experts {
             bytes += resident(entry, level);
             Ok(Param::from_tensor(self.pack.tensor::<2>(entry, level, device)?))
         };
-        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu };
+        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act };
         Ok(DeviceExpert::new(weights, device.clone(), tier, bytes))
     }
 }
@@ -557,21 +503,6 @@ pub fn import_action(t: &GgufTensorInfo, trunk: usize) -> Option<ImportAction> {
     }
 }
 
-/// Whether a GGUF is served from a pack: some matrix worth packing is not
-/// in blocks the kernels run as stored (a float or ternary source). A file
-/// with expert banks never is: [`crate::onboard::bank`] reads those whatever
-/// their format, and [`crate::onboard::place`] decides where they run.
-#[must_use]
-pub fn wants_pack(f: &GgufFile) -> bool {
-    let trunk = || f.tensors.iter().filter(|t| layer_of(&t.name).is_some());
-    !trunk().any(|t| t.dims.len() == 3 && t.name.contains("_exps."))
-        && trunk().any(|t| {
-            let &[inp, out] = t.dims.as_slice() else { return false };
-            let dims = [inp, out].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
-            crate::gguf::kernel_kind(t.dtype).is_none() && crate::quant::QuantPolicy::Q8.eligible(&dims)
-        })
-}
-
 /// The width of a model's hidden rows, by its header.
 #[must_use]
 pub fn hidden_width(f: &GgufFile) -> Option<usize> {
@@ -582,7 +513,6 @@ pub fn hidden_width(f: &GgufFile) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::models::CausalLm as _;
-    use crate::onboard::features::FeedForward;
     use crate::onboard::toys::{HIDDEN, Toy};
     use std::path::PathBuf;
 
@@ -590,11 +520,6 @@ mod tests {
     fn all() -> Vec<Toy> {
         // A pack holds no draft layer.
         Toy::all().into_iter().filter(|t| ["plain", "conv", "routed", "delta", "mixture"].contains(&t.name)).map(Toy::wide).collect()
-    }
-
-    /// Has it a layer that routes?
-    fn routes(t: &Toy) -> bool {
-        t.x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { .. }))
     }
 
     fn logits(g: &Graph) -> Vec<f32> {
@@ -619,7 +544,7 @@ mod tests {
     }
 
     fn open(dir: &Path, choose: &dyn Fn(&TensorEntry) -> Precision) -> Stored {
-        Stored::read_pack(dir, &crate::backend::cpu_device(), choose, Remote::None).expect("pack reads")
+        Stored::read_pack(dir, &crate::backend::cpu_device(), choose).expect("pack reads")
     }
 
     /// Every architecture's pack is its GGUF: the one loader fills each
@@ -630,12 +555,63 @@ mod tests {
         for t in all() {
             let arch = t.name;
             let path = t.file(false);
-            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), !routes(&t), "{arch}: float matrices, unless there are expert banks");
             let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
             let got = open(&import(&path), &|_| Precision::F32);
             let d = apart(&want, &logits(&got.graph));
             assert!(d < 1e-3, "{arch}: {d}");
         }
+    }
+
+    /// A pack of a dense model is refused, and so is one of neuron clusters,
+    /// which has no router: neither way of reading one runs it whole.
+    #[test]
+    fn a_pack_without_routers_is_refused() {
+        let host = crate::backend::cpu_device();
+        let refused = |dir: &Path, clusters: bool| {
+            let mut why = vec![Stored::open_pack(dir, "dense-pack", &host).err()];
+            why.push(Stored::read_pack(dir, &host, &|_| Precision::F32).err());
+            for e in why {
+                let e = e.expect("refused");
+                assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+                assert_eq!(e.contains("neuron clusters"), clusters, "{e}");
+            }
+        };
+        let t = Toy::plain().dense();
+        let file = t.file(false);
+        let dir = import(&file);
+        refused(&dir, false);
+        let mut pack = Pack::open(&dir).unwrap();
+        crate::partition::partition_pack(&mut pack, &crate::partition::ffn_names(t.x.layers.len()), 2, |_, _| {}).expect("partitions");
+        assert!(Pack::open(&dir).unwrap().manifest.ffn_partition.is_some());
+        refused(&dir, true);
+        // The clusters taken out of the manifest by hand: still the dense
+        // tensors the header names.
+        pack.manifest.ffn_partition = None;
+        pack.save_manifest().unwrap();
+        refused(&dir, false);
+        // The header of a mixture over them: no expert has a weight.
+        std::fs::copy(import(&Toy::plain().file(false)).join("header.gguf"), dir.join("header.gguf")).unwrap();
+        assert!(Stored::open_pack(&dir, "dense-pack", &host).is_err());
+        assert!(Stored::read_pack(&dir, &host, &|_| Precision::F32).is_err());
+
+        // A router that runs every expert, in a pack: no limit on how many run.
+        let mut t = Toy::routed();
+        for l in &mut t.x.layers {
+            if let crate::onboard::features::FeedForward::Routed { experts, top_k, .. } = &mut l.ffn {
+                *top_k = *experts;
+            }
+        }
+        let file = t.file(false);
+        let dir = import(&file);
+        Stored::open_pack(&dir, "all-on-pack", &host).expect("every expert on opens");
+        // A real mixture opens until spans without a router are put on it.
+        let file = Toy::routed().file(false);
+        let dir = import(&file);
+        Stored::open_pack(&dir, "routed-pack", &host).expect("a mixture opens");
+        let mut pack = Pack::open(&dir).unwrap();
+        pack.manifest.ffn_partition = Some(crate::pack::FfnPartition::default());
+        pack.save_manifest().unwrap();
+        refused(&dir, true);
     }
 
     /// `g` gives `reference`'s logits bit for bit. The host's kernels race
@@ -747,10 +723,9 @@ mod tests {
     #[test]
     fn native_blocks_leave_with_their_model() {
         let host = crate::backend::cpu_device();
-        for t in all().into_iter().filter(|t| !routes(t)) {
+        for t in all() {
             let arch = t.name;
             let path = t.file(true);
-            assert!(!wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: blocks run as stored");
             let m = Stored::open_gguf(&path, &host).unwrap();
             let id = m.graph.nodes.iter().find_map(|n| if let Block::Attn { attn, .. } = &n.block { Some(attn.o_proj.weight.id) } else { None }).unwrap();
             assert!(kquant::site(&id).is_some(), "{arch}: native");
@@ -864,7 +839,7 @@ mod tests {
                 let found = |g: &crate::onboard::Graph| {
                     let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
                     let h = &g.host;
-                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
+                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.two_pass_head())
                 };
                 let was = found(&idle.graph);
                 ASKED.store(after, std::sync::atomic::Ordering::SeqCst);

@@ -51,16 +51,24 @@ pub fn half(f: &GgufFile, half: Half) -> Result<GgufFile, String> {
             }
         })
         .collect();
-    let mut out = GgufFile { path: f.path.clone(), version: f.version, metadata, tensors: Vec::new(), alignment: f.alignment, data_offset: f.data_offset, shards: Vec::new() };
-    let whole = [GgufShard { path: f.path.clone(), data_offset: f.data_offset, tensors: 0..f.tensors.len(), held: None }];
-    for s in if f.shards.is_empty() { &whole[..] } else { &f.shards } {
-        let start = out.tensors.len();
-        let own = |t: &GgufTensorInfo| t.name.strip_prefix(half.tensors()).map(|n| GgufTensorInfo { name: n.to_string(), ..t.clone() });
-        out.tensors.extend(f.tensors[s.tensors.clone()].iter().filter_map(own));
-        out.shards.push(GgufShard { tensors: start..out.tensors.len(), ..s.clone() });
-    }
+    let out = with_tensors(f, metadata, half.tensors());
     if out.tensors.is_empty() {
         return Err(format!("{arch} has no {half:?}"));
     }
     Ok(out)
+}
+
+/// The tensors of `f` named `prefix…`, under the rest of their names, with
+/// `metadata`: one model a file of several holds.
+#[must_use]
+pub fn with_tensors(f: &GgufFile, metadata: Vec<(String, crate::gguf::GgufValue)>, prefix: &str) -> GgufFile {
+    let mut out = GgufFile { path: f.path.clone(), version: f.version, metadata, tensors: Vec::new(), alignment: f.alignment, data_offset: f.data_offset, shards: Vec::new() };
+    let whole = [GgufShard { path: f.path.clone(), data_offset: f.data_offset, tensors: 0..f.tensors.len(), held: None }];
+    for s in if f.shards.is_empty() { &whole[..] } else { &f.shards } {
+        let start = out.tensors.len();
+        let own = |t: &GgufTensorInfo| t.name.strip_prefix(prefix).map(|n| GgufTensorInfo { name: n.to_string(), ..t.clone() });
+        out.tensors.extend(f.tensors[s.tensors.clone()].iter().filter_map(own));
+        out.shards.push(GgufShard { tensors: start..out.tensors.len(), ..s.clone() });
+    }
+    out
 }

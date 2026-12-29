@@ -60,7 +60,7 @@ install, no firewall rule as long as the bind stays on loopback.
 
 Everything else in [mummu-serve's README](../mummu-serve/README.md#configuration)
 — `MUMMU_QUANT` and the rest — applies unchanged; the app reads none of
-them itself. Expert placement, packing, caches and FFN skipping are
+them itself. Expert placement, packing and caches are
 decided by `mummu::auto`, not by variables.
 
 `MUMMU_ADDR` / `MUMMU_OLLAMA_ADDR` are honored as fallbacks so a host that

@@ -336,12 +336,10 @@ impl TopK {
 }
 
 /// What evaluating a tile needs, shared by every batch of one token: the
-/// head, the activations (raw and quantized) and the dispatch decision.
+/// head and the quantized activations.
 struct TileEval<'a> {
     w: &'a PackedQ4,
     acts: &'a Q8Acts,
-    x: &'a [f32],
-    integer_ok: bool,
 }
 
 /// The bound walk's mutable state: the running top-k, which tiles have
@@ -364,8 +362,7 @@ impl TileEval<'_> {
                 let n0 = t * TILE;
                 let n1 = ((t + 1) * TILE).min(self.w.n);
                 let mut vals = vec![0.0f32; n1 - n0];
-                self.w
-                    .dot_rows(n0, n1, self.acts, self.x, self.integer_ok, &mut vals);
+                self.w.dot_rows(n0, n1, self.acts, &mut vals);
                 (t, n0, vals)
             })
             .collect();
@@ -400,13 +397,9 @@ pub fn head_topk(
     assert_eq!(x.len(), w.k, "activation length");
     assert!(k >= 1);
     let acts = Q8Acts::quantize(x);
-    // Same dispatch rule as gemv_q4n_auto, so every evaluated row equals
-    // what the dense head would have computed for it.
-    let integer_ok = acts.quality <= super::kernels::quality_limit();
     let x_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
-    let sx_max = acts.max_scale();
-    // eps term only applies to the integer path's activation rounding.
-    let eps_c = if integer_ok { 0.5 * sx_max } else { 0.0 };
+    // What rounding the activations can add to a row.
+    let eps_c = 0.5 * acts.max_scale();
 
     let tiles = w.n.div_ceil(TILE);
     let bound_of = |t: usize| {
@@ -417,12 +410,7 @@ pub fn head_topk(
         norm_term + eps_term
     };
 
-    let eval = TileEval {
-        w,
-        acts: &acts,
-        x,
-        integer_ok,
-    };
+    let eval = TileEval { w, acts: &acts };
     let mut state = WalkState {
         top: TopK::new(k.min(w.n)),
         evaluated: vec![false; tiles],
@@ -669,9 +657,8 @@ mod tests {
         assert_topk_matches(&dense, &got, 3);
     }
 
-    /// Adversarial activations (quality gate tripped): the head falls to
-    /// the exact-f32 row path, the eps term drops out of the bound, and
-    /// the result still equals the dense f32 evaluation's top-k.
+    /// Activations with an outlier in each group: the result still equals
+    /// the dense evaluation's top-k.
     #[test]
     fn adversarial_activations_stay_exact() {
         let (k_dim, vocab) = (64, 320);
@@ -684,7 +671,7 @@ mod tests {
         }
         let got = head_topk(&w, &meta, &x, 5, &[]);
         let mut dense = vec![0.0f32; vocab];
-        gemv_q4n_auto(&w, &x, &mut dense); // dispatches to exact f32 itself
+        gemv_q4n_auto(&w, &x, &mut dense);
         assert_topk_matches(&dense, &got, 5);
     }
 

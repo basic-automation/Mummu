@@ -27,7 +27,6 @@ use mummu_num::{f32_from_usize, f64_from_usize, trunc_usize};
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::{Activation, kquant};
 use crate::onboard::Graph;
-use crate::onboard::moe::PlainMlp;
 
 /// Geometry read from an mmproj checkpoint.
 #[derive(Debug, Clone)]
@@ -348,7 +347,24 @@ pub struct VisionTower {
     /// cosines and sines of [`rope_2d`].
     layers: Graph,
     /// Folded patches → the language model's rows.
-    projector: PlainMlp,
+    projector: Projector,
+}
+
+/// Folded patches into the language model's rows: a `GELU` between two
+/// projections.
+struct Projector {
+    up: burn::nn::Linear,
+    down: burn::nn::Linear,
+}
+
+impl Projector {
+    /// `[n, d]` → `[n, d']`.
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let [n, d] = x.dims();
+        let y = crate::nn::linear(&self.down, Activation::Gelu.apply(crate::nn::linear(&self.up, x.reshape([1, n, d]))));
+        let out = y.dims()[2];
+        y.reshape([n, out])
+    }
 }
 
 /// A `clip` file's layers as the one builder reads them: their GGUF names in
@@ -414,12 +430,12 @@ impl VisionTower {
         let pos = weight_2d(&f, "v.position_embd.weight", positions, h, device)?;
 
         let own = layers_header(&f, &cfg);
-        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of(&own)?, device, crate::onboard::Options::default())?;
+        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of_tower(&own)?, device, crate::onboard::Options::default())?;
         let merged = h * cfg.merge * cfg.merge;
         let projection = |n: &str, out: usize| -> Result<burn::nn::Linear, String> {
             // In the file's own form where a kernel runs it, else as floats.
             let name = format!("mm.{n}.weight");
-            let own = f.tensor(&name).and_then(|t| crate::gguf::kernel_kind(t.dtype)).filter(|_| kquant::supported(device));
+            let own = f.tensor(&name).and_then(|t| crate::nn::kquant::Kind::of(t.dtype)).filter(|_| kquant::supported(device));
             let blocks = own.zip(f.tensor_blocks(&name).map_err(|e| e.to_string())?).and_then(|(kind, b)| kquant::KQuantWeight::new(kind, out, merged, b));
             let weight = match blocks {
                 Some(w) => kquant::param(w, device, &crate::auto::file_id(&f.path)),
@@ -427,7 +443,7 @@ impl VisionTower {
             };
             Ok(burn::nn::Linear { weight, bias: Some(burn::module::Param::from_tensor(vector(&f, &format!("mm.{n}.bias"), out, device)?)) })
         };
-        let projector = PlainMlp { up: projection("0", merged)?, down: projection("2", cfg.out_dim)?, act: Activation::Gelu };
+        let projector = Projector { up: projection("0", merged)?, down: projection("2", cfg.out_dim)? };
         Ok(Self { cfg, patch_w, patch_b, pos, layers, projector })
     }
 
@@ -1049,10 +1065,6 @@ mod tests {
                 held += w + floats(l.bias.as_ref().unwrap().val().dims()[0]);
             }
             held += rehome::parts(&tower.layers).iter().map(|p| rehome::bytes(&tower.layers, p, &device)).sum::<u64>();
-            // The feed-forward parts are pool units, which a graph's parts do
-            // not count: two matrices of 64 x 128 and their biases a layer.
-            let ffn = if kind == 8 { 64 * 128 / 32 * 36 } else { floats(64 * 128) };
-            held += 2 * (2 * ffn + floats(64 + 128));
             // The second patch kernel is there until it is added to the first.
             let second = floats(4 * 4 * 3 * 64);
             let reserved = VisionTower::device_bytes(&path, &device).unwrap();

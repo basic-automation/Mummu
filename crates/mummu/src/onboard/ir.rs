@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
+use burn::tensor::Tensor;
 
 use super::layers::MoeLayer;
 use super::styled::Stacks;
 use crate::nn::lstm::BiLstm;
 use crate::nn::stft::Stft;
 use crate::nn::{
-    Activation, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
+    Activation, Choice, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
 };
 
 /// A value slot index.
@@ -31,11 +32,6 @@ pub type Slot = usize;
 pub enum Origin {
     /// The checkpoint's own op (or an algebraic identity of it).
     Exact,
-    /// Trained to imitate the original op; `score` is the gate's
-    /// similarity (1.0 = indistinguishable on the gate's samples).
-    Distilled { score: f32 },
-    /// A dense op split into experts/clusters; `score` as above.
-    Partitioned { score: f32 },
 }
 
 pub use crate::nn::{Gate, Rope};
@@ -60,27 +56,114 @@ pub enum AttnKind {
 
 /// A feed-forward layer of any model: a row of an [`ExpertPool`] (see
 /// [`super::moe`]). What every token runs are the row's always-on experts
-/// ([`ExpertPool::always`]): the whole of a dense layer, or any number shared
-/// beside the routed ones, each with or without a gate of its own. A
-/// partitioned pack's remote clusters are the row's far tier
-/// ([`ExpertPool::has_far`]).
+/// ([`ExpertPool::always`]): any number shared beside the routed ones, each with
+/// or without a gate of its own.
 #[derive(Clone)]
 pub struct ExpertLayer {
     pub pool: Arc<ExpertPool>,
     /// This layer's row in `pool`.
     pub layer: usize,
-    /// Its other experts are chosen per token; `None`: it has no router.
-    pub routed: Option<Routed>,
+    /// How its other experts are chosen per token.
+    pub routed: Routed,
+}
+
+/// Where a layer's choice of experts comes from: every layer has one.
+#[derive(Clone)]
+pub enum By {
+    /// A router of its own.
+    Router(Router),
+    /// The choice a [`Block::Route`] made for these rows in this run, its
+    /// second input: that of row `leader`, the first layer of its block.
+    Block { leader: usize },
+}
+
+/// How a layer chooses its routed experts, the units of its pool row.
+#[derive(Clone)]
+pub struct Routed {
+    pub n_experts: usize,
+    /// The model's own top-k (the pool's knob may cap it).
+    pub top_k: usize,
+    pub by: By,
+}
+
+impl Routed {
+    /// Its own router, unless it follows another layer.
+    #[must_use]
+    pub const fn router(&self) -> Option<&Router> {
+        match &self.by {
+            By::Router(r) => Some(r),
+            By::Block { .. } => None,
+        }
+    }
+
+    /// What the pool's kernels choose this layer's experts by: `route`, the
+    /// choice made for the rows of the call, or its own router. `None`: they
+    /// do not know what its router does to the scores.
+    ///
+    /// # Panics
+    /// It follows another layer and `route` is `None`.
+    #[must_use]
+    pub fn choice<'a>(&'a self, pool: &ExpertPool, route: Option<&'a Tensor<2>>) -> Option<Choice<'a>> {
+        match &self.by {
+            By::Router(r) => r.gate.plain().map(|shares| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), shares }),
+            By::Block { .. } => Some(Choice::Made(route.expect("a layer that follows is given the choice of its rows"))),
+        }
+    }
+
+    /// Can `device` run this layer without the host having to choose: the
+    /// choice comes to it, or its router is there and one the kernels know.
+    #[must_use]
+    pub fn chosen_on(&self, device: &burn::tensor::Device) -> bool {
+        self.router().is_none_or(|r| r.gate.plain().is_some() && r.linear.weight.val().device() == *device)
+    }
+}
+
+/// A router: a score an expert, and what becomes of the scores.
+#[derive(Clone)]
+pub struct Router {
+    /// `hidden → n_experts`.
+    pub linear: Linear,
+    pub gate: Gate,
+}
+
+impl Router {
+    pub(super) fn map(&self, m: &mut impl burn::module::ModuleMapper) -> Self {
+        use burn::module::Module as _;
+        let bias = self.gate.bias.clone().map(|p| m.map_float(p));
+        Self { linear: self.linear.clone().map(m), gate: Gate { bias, ..self.gate } }
+    }
+}
+
+/// The choice a block of layers shares, made from what goes into the first of
+/// them: `[b, t, 2k]`, a token's weights, then the experts' ids. It is a
+/// value like any other of a run, so a layer that follows can only read the
+/// one made for its own rows.
+#[derive(Clone)]
+pub struct RouteLayer {
+    pub pool: Arc<ExpertPool>,
+    /// The first layer's row in `pool`.
+    pub layer: usize,
+    pub router: Router,
+    pub n_experts: usize,
+    pub top_k: usize,
+}
+
+impl RouteLayer {
+    /// The choice for `x [b, t, E]`.
+    #[must_use]
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let _s = crate::prof::scope("moe.route");
+        let [b, t, e] = x.dims();
+        let k = self.pool.top_k(self.top_k);
+        crate::nn::route_rows(&self.router.linear, &self.router.gate, x.reshape([b * t, e]), self.n_experts, k).reshape([b, t, 2 * k])
+    }
 }
 
 impl ExpertLayer {
     /// How it routes.
-    ///
-    /// # Panics
-    /// Without a router ([`Block::routed`] tells).
     #[must_use]
-    pub fn way(&self) -> &Routed {
-        self.routed.as_ref().expect("a routed layer")
+    pub const fn way(&self) -> &Routed {
+        &self.routed
     }
 }
 
@@ -111,17 +194,6 @@ impl Folds {
     pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
         crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
     }
-}
-
-/// How a layer chooses its routed experts, the units of its pool row.
-#[derive(Clone)]
-pub struct Routed {
-    /// `hidden → n_experts`.
-    pub router: Linear,
-    pub n_experts: usize,
-    /// The model's own top-k (the pool's knob may cap it).
-    pub top_k: usize,
-    pub route: Gate,
 }
 
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
@@ -186,11 +258,12 @@ pub enum Block {
         kernel: usize,
         state: usize,
     },
-    /// A feed-forward layer, dense or routed (the only FFN path, see
-    /// [`super::moe`]).
+    /// A feed-forward layer's experts and its router ([`super::moe`]).
     Experts(ExpertLayer),
+    /// The choice of experts the [`Self::Experts`] of a block read as their
+    /// second input.
+    Route(RouteLayer),
     Add,
-    Mul,
     /// The first input over the second.
     Div,
     Act(Activation),
@@ -210,8 +283,20 @@ pub enum Block {
     ConvT(MoeLayer<ConvT>),
     /// A bidirectional LSTM over the rows, its directions the experts:
     /// `[1, t, d]` → `[1, t, 2h]`. `exact`: its output decides how many rows
-    /// follow, so it is never reduced.
-    Lstm { layer: MoeLayer<BiLstm>, exact: bool },
+    /// follow, so it is never reduced. `gates`: per direction, a file's
+    /// router when its experts may be left out
+    /// ([`super::voice::gated_lstm`]).
+    Lstm { layer: MoeLayer<BiLstm>, exact: bool, gates: [Option<std::sync::Arc<super::voice::Gate>>; 2] },
+    /// Between the convs of a file's pair whose experts may be left out:
+    /// `(y [1, c, t], style [1, 1, s], x [1, ci, t])`: the norm `fc` over
+    /// the frames where each channel ran, `act`, and the channels left out
+    /// 0 (or their fill). The router reads `x`, the first conv's input.
+    Gated { fc: MoeLayer<Linear>, gate: std::sync::Arc<super::voice::Gate>, act: crate::nn::Activation },
+    /// `(y, x)`: `y` where its units ran, their fill (or 0) where they did
+    /// not; `zero`: 0 there whatever the fill (before a norm, which counts a
+    /// unit left out as 0). The router reads `x` `[1, ci, t]`. `time_major`:
+    /// `y` is `[1, t, c]`.
+    Masked { gate: std::sync::Arc<super::voice::Gate>, time_major: bool, zero: bool },
     /// A norm over time whose scale and shift a projection reads off a style
     /// row: `(x [1, c, t], style [1, 1, s])`.
     AdaIn(MoeLayer<Linear>),
@@ -314,9 +399,9 @@ impl Block {
             Self::Delta { .. } => "delta",
             Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
-            Self::Experts(p) => if p.routed.is_some() { "routed_moe" } else { "ffn" },
+            Self::Experts(_) => "routed_moe",
+            Self::Route(_) => "route",
             Self::Add => "add",
-            Self::Mul => "mul",
             Self::Div => "div",
             Self::Head(_) => "head",
             Self::Features => "features",
@@ -324,6 +409,8 @@ impl Block {
             Self::Side(_) => "side",
             Self::ConvT(_) => "conv_t",
             Self::Lstm { .. } => "lstm",
+            Self::Gated { .. } => "gated",
+            Self::Masked { .. } => "masked",
             Self::AdaIn(_) => "ada_in",
             Self::AdaNorm(_) => "ada_norm",
             Self::Stacks(_) => "stacks",
@@ -351,16 +438,10 @@ impl Block {
         }
     }
 
-    /// Its feed-forward layer, when that has a router.
+    /// Its routed experts.
     #[must_use]
     pub fn routed(&self) -> Option<&ExpertLayer> {
-        if let Self::Experts(p) = self { p.routed.is_some().then_some(p) } else { None }
-    }
-
-    /// Its feed-forward layer, when that has none.
-    #[must_use]
-    pub fn dense(&self) -> Option<&ExpertLayer> {
-        if let Self::Experts(p) = self { p.routed.is_none().then_some(p) } else { None }
+        if let Self::Experts(p) = self { Some(p) } else { None }
     }
 
     /// The per-generation state this block carries, if any.
@@ -453,72 +534,161 @@ pub enum Modality {
 
 /// A whole model.
 pub struct Graph {
-    pub nodes: Vec<Node>,
-    pub num_slots: usize,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) num_slots: usize,
     /// The slots read when a run is over ([`Graph::run_all`]); empty: the
     /// last node's.
-    pub outputs: Vec<Slot>,
+    pub(crate) outputs: Vec<Slot>,
     /// One entry per state index the nodes name.
-    pub state: Vec<StateKind>,
-    pub modality: Modality,
-    pub hidden: usize,
-    pub vocab: usize,
-    pub eos: Vec<u32>,
+    pub(crate) state: Vec<StateKind>,
+    pub(crate) modality: Modality,
+    pub(crate) hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) eos: Vec<u32>,
     /// Trained context length, when the checkpoint says.
-    pub max_positions: Option<usize>,
+    pub(crate) max_positions: Option<usize>,
     /// Logits become `cap * tanh(logit / cap)`.
-    pub logit_cap: Option<f32>,
+    pub(crate) logit_cap: Option<f32>,
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
-    pub static_on: Arc<AtomicBool>,
+    pub(crate) static_on: Arc<AtomicBool>,
     /// A long prompt of a split model may go through a layer at a time
     /// (`Graph::run_layers`). Off until a race measures it faster: on a full 16 GB card it made 4096-token
     /// prompts of both 35B models two to three times slower.
-    pub layers_on: Arc<AtomicBool>,
+    pub(crate) layers_on: Arc<AtomicBool>,
     /// A drafting-only copy of the head (Q4 on the host), made on first
     /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
     /// has no such copy. Never used for an output token.
-    pub draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,
+    pub(crate) draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,
     /// Trimmed drafting heads by vocabulary size ([`crate::spec::TRIM_SIZES`]):
     /// the token ids each covers and its weight `[hidden, n]`, built in the
     /// background on first use by a drafter (`None` while building).
-    pub trim_heads: super::run::TrimHeads,
+    pub(crate) trim_heads: super::run::TrimHeads,
     /// The checkpoint's multi-token-prediction graph, when it has one: the
     /// graph then drafts through it ([`super::mtp::MtpDrafter`]) from the
     /// rows its [`Block::Tap`] records.
-    pub mtp: Option<Arc<Graph>>,
+    pub(crate) mtp: Option<Arc<Graph>>,
     /// The pinned pool every forward runs on, once auto has raced thread
     /// counts for this machine ([`crate::auto::tune_graph`]); rayon's
     /// global pool until then.
-    pub pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    pub(crate) pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// The one-sequence captured decode kept between requests (static
     /// state, input buffers, recorded graphs): see
     /// [`crate::capture::SessionSlot`]. Dropped with the model.
-    pub decode_session: crate::capture::SessionSlot,
+    pub(crate) decode_session: crate::capture::SessionSlot,
     /// This graph's host-path picks ([`crate::flex::switches`]), installed
     /// around every run so another model's picks never apply here.
-    pub host: Arc<crate::flex::switches::Profile>,
+    pub(crate) host: Arc<crate::flex::switches::Profile>,
     /// The pool a multi-token forward (a prompt) runs on,
     /// raced separately on a prefill: a prompt is compute-bound where a
     /// decode step is bandwidth-bound, so their best thread counts differ.
     /// [`Self::pool`] until auto has raced it.
-    pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    pub(crate) prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// The pool a step that verifies a draft runs on (two to
     /// [`crate::spec::MAX_WINDOW`] plus one rows). Its products take several
     /// rows at once, so it gains from more threads than a step of one row.
     /// [`Self::pool`] until auto has raced it.
-    pub draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    pub(crate) draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// Which of its weights a device holds, and why ([`super::place`]).
-    pub placed: std::sync::Mutex<Option<super::place::State>>,
+    pub(crate) placed: std::sync::Mutex<Option<super::place::State>>,
     /// The file its weights are read from when placement says where and at
     /// which precision; `None`: they came with it, at the one they have.
-    pub sources: Option<Arc<super::source::Sources>>,
+    pub(crate) sources: Option<Arc<super::source::Sources>>,
+}
+
+/// What the rest of the world sees of a graph. Only a loader makes one: its
+/// nodes and how they are put together stay inside this crate, so no other
+/// can assemble a network whose feed-forward layers have no router.
+impl Graph {
+    /// Tokens in its vocabulary.
+    #[must_use]
+    pub const fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Width of its hidden state.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.hidden
+    }
+
+    /// The tokens that end an answer.
+    #[must_use]
+    pub fn eos(&self) -> &[u32] {
+        &self.eos
+    }
+
+    /// `ids` end an answer from now on; those that did until now.
+    pub fn set_eos(&mut self, ids: Vec<u32>) -> Vec<u32> {
+        std::mem::replace(&mut self.eos, ids)
+    }
+
+    /// It drafts through a prediction graph of its own.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// The switch of the static (captured) decode step.
+    #[must_use]
+    pub fn static_on(&self) -> &AtomicBool {
+        &self.static_on
+    }
+
+    /// Whether a long prompt may go through a layer at a time.
+    #[must_use]
+    pub fn layers_on(&self) -> &AtomicBool {
+        &self.layers_on
+    }
+
+    /// Forget the recorded decode kept between requests.
+    pub fn forget_recorded(&self) {
+        self.decode_session.clear();
+    }
+
+    /// The threads its forwards run on, once raced.
+    #[must_use]
+    pub fn threads(&self) -> &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>> {
+        &self.pool
+    }
+
+    /// The threads a step that verifies a draft runs on, once raced.
+    #[must_use]
+    pub fn draft_threads(&self) -> &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>> {
+        &self.draft_pool
+    }
+
+    /// Its host-path picks.
+    #[must_use]
+    pub fn host(&self) -> &crate::flex::switches::Profile {
+        &self.host
+    }
+
+    /// Some of its nodes run on another device than `device`.
+    #[must_use]
+    pub fn leaves(&self, device: &burn::tensor::Device) -> bool {
+        self.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device))
+    }
+
+    /// Show `v` the weights of its attention, its routers and its head.
+    pub fn visit_trunk(&self, v: &mut impl burn::module::ModuleVisitor) {
+        use burn::module::Module as _;
+        for n in &self.nodes {
+            match &n.block {
+                Block::Attn { attn, .. } => attn.visit(v),
+                Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(v)),
+                Block::Route(r) => r.router.linear.visit(v),
+                Block::Head(Head::Linear(m)) => m.visit(v),
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Graph {
     /// Register every float linear of the graph (projections, attention,
-    /// `DeltaNet`, short-conv projections, the head, the converted FFNs'
-    /// whole weights) with the load-time precision knob under `group`
+    /// `DeltaNet`, short-conv projections, the head, the shared
+    /// experts) with the load-time precision knob under `group`
     /// ([`crate::nn::precision`]).
     pub fn register_float_linears(&self, group: &str) {
         use crate::nn::precision::register_module as reg;
@@ -545,7 +715,7 @@ impl Graph {
 
     /// An empty graph.
     #[must_use]
-    pub fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {
+    pub(crate) fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {
         Self {
             nodes: Vec::new(),
             num_slots: 0,
@@ -573,13 +743,13 @@ impl Graph {
     }
 
     /// A fresh state index of `kind`.
-    pub fn new_state(&mut self, kind: StateKind) -> usize {
+    pub(crate) fn new_state(&mut self, kind: StateKind) -> usize {
         self.state.push(kind);
         self.state.len() - 1
     }
 
     /// Append a node; returns its index.
-    pub fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, origin: Origin) -> usize {
+    pub(crate) fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, origin: Origin) -> usize {
         self.num_slots = self
             .num_slots
             .max(output + 1)
@@ -598,12 +768,15 @@ impl Graph {
 
     /// Compute the move-vs-clone flags and check the graph is runnable:
     /// every input slot is written before it is read, state indices are in
-    /// range and of the kind their node needs.
+    /// range and of the kind their node needs, and a layer that follows
+    /// another's choice of experts reads that layer's.
     ///
     /// # Errors
     /// The first violation found.
-    pub fn finalize(&mut self) -> Result<(), String> {
+    pub(crate) fn finalize(&mut self) -> Result<(), String> {
         let mut written = vec![false; self.num_slots];
+        // The choice a slot holds, by the node that made it.
+        let mut choices: Vec<Option<&RouteLayer>> = vec![None; self.num_slots];
         for (i, n) in self.nodes.iter().enumerate() {
             for &s in &n.inputs {
                 if !written[s] {
@@ -615,6 +788,19 @@ impl Graph {
             {
                 return Err(format!("node {i} ({}) names state {idx} of the wrong kind", n.block.name()));
             }
+            if let Block::Experts(p) = &n.block {
+                let right = match (&p.routed.by, &n.inputs[..]) {
+                    (By::Router(_), [_]) => true,
+                    (By::Block { leader }, &[_, s]) => choices[s].is_some_and(|c| {
+                        c.layer == *leader && Arc::ptr_eq(&c.pool, &p.pool) && (c.n_experts, c.top_k) == (p.routed.n_experts, p.routed.top_k)
+                    }),
+                    _ => false,
+                };
+                if !right {
+                    return Err(format!("node {i} ({}) has no choice of experts made for it", n.block.name()));
+                }
+            }
+            choices[n.output] = if let Block::Route(r) = &n.block { Some(r) } else { None };
             written[n.output] = true;
         }
         // Backward pass: a read is the last one when no later node reads
@@ -642,7 +828,7 @@ impl Graph {
     }
 
     /// The nodes of `other`, which keeps no state, behind this one's; returns the slot its last node writes.
-    pub fn append(&mut self, other: Self) -> Slot {
+    pub(crate) fn append(&mut self, other: Self) -> Slot {
         let slots = self.num_slots;
         assert!(other.state.is_empty(), "a part with state keeps its own graph");
         let last = slots + other.nodes.last().map_or(0, |n| n.output);
@@ -656,7 +842,7 @@ impl Graph {
     }
 
     /// Name node `i`'s output for the diagnostics.
-    pub fn tag(&mut self, i: usize, tag: Tag) {
+    pub(crate) fn tag(&mut self, i: usize, tag: Tag) {
         self.nodes[i].tag = Some(tag);
     }
 
@@ -671,15 +857,4 @@ impl Graph {
         out
     }
 
-    /// Indices of the FFN nodes without a router, in order (their ordinal is the
-    /// partition's layer index).
-    #[must_use]
-    pub fn ffn_nodes(&self) -> Vec<usize> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.block.dense().is_some())
-            .map(|(i, _)| i)
-            .collect()
-    }
 }

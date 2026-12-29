@@ -2,13 +2,15 @@
 //! can matter again from the file's own blocks.
 //!
 //! A decode step reads the whole output layer, usually the widest blocks of
-//! the file, to find a few candidate tokens. A 3-bit copy of it finds the
-//! same candidates with half the bytes; the best
-//! [`crate::flex::head::head_k`] rows and all that tie with them are then
-//! computed as the file defines them, so their logits are the bits of the
-//! one-pass layer. The rest keep their 3-bit values: they only add to the
-//! sum of a full softmax. Whether that is worth the copy is auto's to judge
-//! and race ([`crate::flex::switches::two_pass_head_knob`]).
+//! the file, to find one token. A 3-bit copy of it finds the candidates with
+//! half the bytes; the best [`crate::flex::head::head_k`] rows and all that tie
+//! with them are then computed as the file defines them, so their logits are
+//! the bits of the one-pass layer. The rest keep their 3-bit values, which can
+//! be far off, and a likely token can be among them. So only a request that
+//! reads nothing but the best token runs this ([`crate::models::BestOnly`]):
+//! not sampling, a grammar, the acceptance of drafts by their probability, or
+//! what auto judges by. Whether that is worth the copy is auto's to race
+//! ([`crate::flex::switches::two_pass_head_knob`]).
 //!
 //! Why 3 bits: on the logits of real text 2 bits cost 5% perplexity on
 //! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made
@@ -410,7 +412,7 @@ mod tests {
         c.blocks[0] = Block { low: [255; 64], high: [255; 32] };
         for x in [wave(2 * QK, 0.2), vec![1.0; 2 * QK], vec![-1.0; 2 * QK]] {
             let a = Acts::quantize(Kind::Q4K, &x, 1, 2 * QK);
-            let x = Row { q: &a.qs, d: &a.d, mid: &[0.25, -3.0] };
+            let x = Row { q: &a.qs[..2 * QK], d: &a.d[..2], mid: &[0.25, -3.0] };
             let (mut got, mut want, mut wide) = ([0f32; 9], [0f32; 9], [0f32; 9]);
             products(&c.blocks, &c.scales, x, &mut got);
             plain(&c.blocks, &c.scales, x, &mut wide);
@@ -461,7 +463,7 @@ mod tests {
     fn the_best_rows_are_the_files() {
         let device = crate::backend::cpu_device();
         let (out, inp) = (6000, 512);
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).unwrap();
             let x = [wave(inp, 0.1), wave(inp, 5.0)].concat();
             let want = [w.matmul(&x[..inp], 1), w.matmul(&x[inp..], 1)].concat();

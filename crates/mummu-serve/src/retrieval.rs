@@ -141,7 +141,8 @@ impl Retrieval for Reranker {
         &RERANKER
     }
     fn load(dir: &Path, device: &Device) -> Result<Self, String> {
-        Self::load_from_dir(dir, device).map_err(|e| e.to_string())
+        let loaded = if dir.is_file() { Self::load_from_gguf(dir, device) } else { Self::load_from_dir(dir, device) };
+        loaded.map_err(|e| e.to_string())
     }
 }
 
@@ -329,7 +330,7 @@ fn would_place(spec: &ModelSpec, root: &Path) -> Option<BackendChoice> {
                 .as_ref()
                 .filter(|r| r.is(&dir, &source))
                 .map(|r| r.backend),
-            Task::Generate => None,
+            Task::Generate | Task::Transcribe | Task::Speak => None,
         }
     };
     slot_backend().or_else(|| place(resident_bytes(spec, root) + WORKING_BYTES).ok())
@@ -555,14 +556,27 @@ fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
         });
     }
     if spec.task() != task {
-        let what = match task {
-            Task::Embed => "an embedding model",
-            Task::Rerank => "a reranker",
-            Task::Generate => "a chat model",
-        };
-        return Err(Failure::bad(format!("{name:?} is not {what}")));
+        let article = if task == Task::Embed { "an" } else { "a" };
+        return Err(Failure::bad(format!("{name:?} is not {article} {}", called(task))));
     }
     Ok(spec)
+}
+
+/// What is in the models folder and refused, with the reasons: when no model
+/// can serve a request, the one put there for it is likely among them.
+fn unserved(manager: &mummu::manage::ModelManager) -> String {
+    manager.refused().iter().map(|r| format!("; {} in the models folder cannot be served: {}", r.name, r.reason)).collect()
+}
+
+/// What a model for `task` is called.
+const fn called(task: Task) -> &'static str {
+    match task {
+        Task::Embed => "embedding model",
+        Task::Rerank => "reranker",
+        Task::Generate => "chat model",
+        Task::Transcribe => "speech recognition model",
+        Task::Speak => "speech model",
+    }
 }
 
 /// The model a request that names none gets for `task`: the best installed
@@ -580,14 +594,9 @@ fn default_model(task: Task) -> Result<ModelSpec, Failure> {
         .cloned()
         .collect();
     if installed.is_empty() {
-        let what = match task {
-            Task::Embed => "embedding model (pull harrier-oss-v1-0.6b)",
-            Task::Rerank => "reranker (pull qwen3-reranker-0.6b or qwen3-reranker-4b)",
-            Task::Generate => "chat model",
-        };
         return Err(Failure {
             status: 409,
-            message: format!("no {what} is installed"),
+            message: format!("no {} is installed{}", called(task), unserved(&manager)),
         });
     }
     if let Some(on_card) = installed
@@ -823,6 +832,9 @@ pub async fn rerank(
     let spec = model_for(model, Task::Rerank)?;
     let name = spec.name.clone();
     let (scores, timing) = run::<Reranker, _, _>(&spec, move |r, device| {
+        if instruction.is_some() && r.default_instruction().is_none() {
+            return Err(Failure::bad("this reranker takes no instruction: its file does not say which words of its prompt are one (search.instruction)"));
+        }
         let scored = block_on(
             r.rank(&query, &documents, instruction.as_deref(), device, |_| {
                 if cancel.load(SeqCst) {
@@ -1431,15 +1443,15 @@ fn plan_rag(req: RagBody) -> Result<RagPlan, Failure> {
         (None, None) => {
             return Err(Failure {
                 status: 409,
-                message: "RAG needs an embedding model or a reranker installed \
-                          (pull harrier-oss-v1-0.6b and qwen3-reranker-0.6b)"
-                    .into(),
+                message: format!(
+                    "RAG needs an embedding model or a reranker installed{}",
+                    unserved(&crate::manager_of(&models_root()))
+                ),
             });
         }
         (None, Some(_)) if chunks.len() > MAX_DOCUMENTS => {
             return Err(Failure::bad(format!(
-                "{} chunks is too many to rerank without an embedding model to narrow them \
-                 first (install harrier-oss-v1-0.6b)",
+                "{} chunks is too many to rerank without an embedding model to narrow them first",
                 chunks.len()
             )));
         }

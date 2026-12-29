@@ -1,5 +1,5 @@
 //! Real-network Hub download proof: fetch a small model from `HuggingFace`,
-//! checked-load it, and run it. Ignored by default (network + ~90 MB); run with
+//! resume it, verify it. Ignored by default (network + ~90 MB); run with
 //!
 //! ```text
 //! cargo test -p mummu --release --test real_hub -- --ignored --nocapture
@@ -9,63 +9,22 @@
 
 
 use mummu::hub;
-use tokenizers::Tokenizer;
 
 /// Small enough to download in seconds, real enough to prove the pipeline.
 const REPO: &str = "sentence-transformers/all-MiniLM-L6-v2";
 
-/// The `MiniLM` entry from the built-in catalog (also pins the repo above).
-fn minilm_spec() -> mummu::registry::ModelSpec {
-    mummu::registry::catalog()
-        .into_iter()
-        .find(|s| s.repo == REPO)
-        .expect("MiniLM is in the built-in catalog")
-}
-
-#[test]
-#[ignore = "needs network"]
-fn hub_download_then_load_then_embed() {
-    let dest = mummu::persist::models_dir();
-    let mut events = 0u64;
-    let mut last_total = None;
-    // Spec-driven: the catalog entry names the repo/revision/dir.
-    let dir = minilm_spec()
-        .fetch(&dest, |p| {
-            events += 1;
-            last_total = p.total_bytes;
-        })
-        .expect("hub fetch");
-    // Either the network streamed (progress fired) or everything was already
-    // cached from a prior run (zero events) — both are correct; the load
-    // below is the real proof either way.
-    eprintln!(
-        "[real_hub] fetched into {} ({events} progress events, total {last_total:?})",
-        dir.display()
-    );
-
-    for f in ["config.json", "tokenizer.json", "model.safetensors"] {
-        assert!(dir.join(f).is_file(), "{f} must exist after fetch");
+/// A small repo to download, never to run: the catalog's own are gigabytes.
+fn small_spec() -> mummu::registry::ModelSpec {
+    mummu::registry::ModelSpec {
+        name: "all-minilm-l6-v2".into(),
+        repo: REPO.into(),
+        revision: "main".into(),
+        architecture: mummu::registry::Architecture::Embedder,
+        format: mummu::registry::WeightFormat::Safetensors,
+        files: Vec::new(),
+        disk_bytes_estimate: 0,
+        file: None,
     }
-
-    // Checked load + a real embedding: the downloaded artifacts are usable.
-    let device = mummu::backend::cpu_device();
-    let loaded = mummu::onboard::onboard_trunk(&dir, &device).expect("checked load");
-    let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer loads");
-    let enc = tok
-        .encode("Downloads that verify themselves.", true)
-        .expect("encodes");
-    let embedding = mummu::onboard::pool::embed(&loaded, enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("embeds");
-    let norm: f32 = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
-    eprintln!(
-        "[real_hub] embedding dims {}, norm {norm:.6}",
-        embedding.len()
-    );
-    assert_eq!(embedding.len(), 384);
-    assert!((norm - 1.0).abs() < 1e-3, "L2 norm should be 1, got {norm}");
 }
 
 #[test]
@@ -172,68 +131,8 @@ fn hub_sha256_verification_catches_and_heals_a_corrupt_cache() {
     eprintln!("[real_hub] sha256 gate: resume from {half} bytes re-verified the whole file");
 }
 
-/// One-shot helper the nightly uses to pull the CPU-tier Qwen into a cache
-/// dir (also a second real proof of the sharded/single-file fetch path on a
-/// 1 GB checkpoint).
-#[test]
-#[ignore = "needs network; ~1 GB"]
-fn hub_fetches_the_cpu_tier_qwen() {
-    let dest = mummu::persist::models_dir();
-    let spec = mummu::registry::catalog()
-        .into_iter()
-        .find(|s| s.name == "qwen2.5-0.5b-instruct")
-        .expect("0.5B is in the catalog");
-    let dir = spec.fetch(&dest, |_| {}).expect("hub fetch");
-    for f in ["config.json", "tokenizer.json", "model.safetensors"] {
-        assert!(dir.join(f).is_file(), "{f} must exist after fetch");
-    }
-    eprintln!("[real_hub] 0.5B fetched into {}", dir.display());
-}
-
-/// Registry → the new CPU-tier hybrid: LFM2.5-230M (June 2026) is the same
-/// `lfm2` architecture the zoo already covers, so the catalog entry alone
-/// makes it installable — this proof fetches it, checked-loads it on the CPU
-/// backend, and greedy-decodes real text end-to-end.
-#[tokio::test]
-#[ignore = "needs network"]
-async fn hub_fetches_and_runs_lfm2_230m_on_cpu() {
-    use mummu::models::CausalLm;
-    let dest = mummu::persist::models_dir();
-    let spec = mummu::registry::catalog()
-        .into_iter()
-        .find(|s| s.name == "lfm2.5-230m")
-        .expect("the 230M is in the catalog");
-    let dir = spec.fetch(&dest, |_| {}).expect("hub fetch");
-    for f in ["config.json", "tokenizer.json", "model.safetensors"] {
-        assert!(dir.join(f).is_file(), "{f} must exist after fetch");
-    }
-
-    let device = mummu::backend::cpu_device();
-    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("checked load");
-    let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer loads");
-    let raw = mummu::chat::ChatMl::lfm2().render(&[mummu::chat::Turn::user(
-        "What is 2 + 2? Answer in one short sentence.",
-    )]);
-    let ids = tok
-        .encode(raw.as_str(), false)
-        .expect("encodes")
-        .get_ids()
-        .to_vec();
-    let out = loaded
-        .greedy_generate(&ids, 16, &device)
-        .await
-        .expect("greedy decode");
-    let text = tok.decode(&out, true).expect("decode");
-    eprintln!("[real_hub/230m] {} tokens: {text:?}", out.len());
-    assert!(!out.is_empty(), "decoded no tokens");
-    assert!(
-        text.contains('4'),
-        "a 230M instruct model should answer 2 + 2 = 4, got: {text:?}"
-    );
-}
-
-/// Registry → single-file GGUF install: the catalog's LFM2.5 `Q4_K_M` spec
-/// downloads through `fetch` (one ~700 MB file, resumable/cache-first like
+/// Registry → single-file GGUF install: the catalog's `Q4_K_M` spec
+/// downloads through `fetch` (one ~4 GB file, resumable/cache-first like
 /// every hub fetch), lands where `gguf_path` says, parses as a valid GGUF of
 /// the right architecture, and its metadata builds the tokenizer — the whole
 /// app-facing "install a GGUF model" path in one proof.
@@ -244,8 +143,8 @@ fn hub_gguf_spec_downloads_and_parses() {
     let dest = mummu::persist::models_dir();
     let spec = mummu::registry::catalog()
         .into_iter()
-        .find(|s| matches!(s.format, WeightFormat::Gguf { .. }) && s.name.starts_with("lfm2.5"))
-        .expect("the catalog has the LFM2.5 GGUF entry");
+        .find(|s| matches!(s.format, WeightFormat::Gguf { .. }))
+        .expect("the catalog has a GGUF entry");
 
     let mut events = 0u64;
     let dir = spec.fetch(&dest, |_| events += 1).expect("gguf fetch");
@@ -254,10 +153,10 @@ fn hub_gguf_spec_downloads_and_parses() {
     assert!(path.is_file(), "downloaded file exists at {path:?}");
 
     let f = mummu::gguf::GgufFile::open(&path).expect("valid GGUF");
-    assert_eq!(f.architecture(), Some("lfm2"));
+    assert_eq!(f.architecture(), Some("olmoe"));
     assert!(!f.tensors.is_empty());
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from metadata");
-    assert!(tok.token_to_id("<|im_end|>").is_some());
+    assert!(tok.token_to_id("<|endoftext|>").is_some());
     eprintln!(
         "[real_hub/gguf] {} → {} tensors, tokenizer ok ({events} progress events)",
         spec.name,
@@ -271,7 +170,7 @@ fn hub_gguf_spec_downloads_and_parses() {
 /// it returns `Ok(None)` and the EOS-agreement + added-token-id checks quietly
 /// do not run. So a checkpoint installed through Mummu's own registry has to
 /// ARRIVE with that file, or every one of those gates is decorative for exactly
-/// the models Mummu installed itself. This fetches a catalog model into a
+/// the models Mummu installed itself. This fetches a small repo's spec into a
 /// **clean** dir (no hand-populated fixtures) and asserts the gate found
 /// something to check.
 #[test]
@@ -284,7 +183,7 @@ fn a_registry_install_arrives_with_the_files_the_import_gates_read() {
     if clean.exists() {
         std::fs::remove_dir_all(&clean).expect("clear the probe dir");
     }
-    let dir = minilm_spec().fetch(&clean, |_| {}).expect("hub fetch");
+    let dir = small_spec().fetch(&clean, |_| {}).expect("hub fetch");
 
     assert!(
         dir.join("tokenizer_config.json").is_file(),

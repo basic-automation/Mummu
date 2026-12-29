@@ -1,8 +1,7 @@
 //! Quantized-reference parity leg (P3): llama.cpp itself running the **SAME
 //! quantized GGUF file** our loader loads — the strict check that our
 //! container parse + dequant feed the model exactly what ggml's compute path
-//! sees. The bf16-build comparison in `real_gguf.rs` bounds quantization
-//! drift; this leg removes the quantization variable entirely by putting the
+//! sees. It removes the quantization variable entirely by putting the
 //! identical `Q4_K_M` bytes on both sides.
 //!
 //! Everything on our side comes from the ONE .gguf (config, weights,
@@ -10,8 +9,7 @@
 //! `/completion`, prompts as token-id arrays. Ignored by default; run with
 //!
 //! ```text
-//! MUMMU_GGUF_PATH=path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf \
-//! MUMMU_LFM2_GGUF_PATH=path/to/lfm2.5-1.2b-instruct-q4_k_m.gguf \
+//! MUMMU_OLMOE_GGUF_PATH=path/to/olmoe-1b-7b-0125-instruct-q4_k_m.gguf \
 //! MUMMU_LLAMA_SERVER=path/to/llama-server.exe \
 //!   cargo test -p mummu --release --test parity_gguf -- --ignored --nocapture
 //! ```
@@ -31,7 +29,7 @@ use mummu::gguf::GgufFile;
 /// that also quantize the *activations* to `Q8_K` per integer dot product — the
 /// reference's own noise floor, absent from our f32 path and an order larger
 /// than the BF16 leg's 1.5e-2 in `parity_lfm2.rs`). Measured on the dev GPU:
-/// 2.66e-1 (Qwen2), 2.60e-1 (LFM2.5) — while the 23/24-token greedy sequences
+/// 2.66e-1 (Qwen2), 2.60e-1 (LFM2.5), before dense models were refused — while the 23/24-token greedy sequences
 /// are byte-identical and the top-3 ids match in order for both, so the drift
 /// lives in the far tail. 7.5e-1 gives ~2.8x headroom; the greedy byte-match
 /// is the primary assert.
@@ -45,71 +43,6 @@ fn env_path(var: &str, what: &str) -> PathBuf {
     let p = std::env::var_os(var).map_or_else(|| panic!("set {var} to {what}"), PathBuf::from);
     assert!(p.is_file(), "{var} is not a file: {}", p.display());
     p
-}
-
-#[tokio::test]
-#[ignore = "needs the Qwen2.5 Q4_K_M GGUF (MUMMU_GGUF_PATH) + llama-server (MUMMU_LLAMA_SERVER)"]
-async fn qwen2_q4_gguf_matches_llama_cpp_on_the_same_file() {
-    let gguf = env_path("MUMMU_GGUF_PATH", "the qwen2.5-1.5b-instruct q4_k_m gguf");
-    compare_against_llama_cpp(
-        "qwen2",
-        &gguf,
-        next_port(PORT_BASE),
-        LOGPROB_ABS_TOLERANCE,
-        &mummu::backend::gpu_device(),
-        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
-        |user| {
-            mummu::chat::ChatMl::qwen2().render(&[
-                mummu::chat::Turn::system("You are a helpful assistant."),
-                mummu::chat::Turn::user(user),
-            ])
-        },
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "needs a Qwen3 Q4_K_M GGUF (MUMMU_QWEN3_GGUF_PATH) + llama-server (MUMMU_LLAMA_SERVER)"]
-async fn qwen3_q4_gguf_matches_llama_cpp_on_the_same_file() {
-    // Qwen3 is a thinking model (emits <think>…) — the greedy leg still holds
-    // byte-for-byte because both sides receive the IDENTICAL prompt-id array
-    // and greedy-decode, so the reasoning tokens match too; no chat/template
-    // stack runs on either side (the LFM2 raw-completion caveat applies).
-    let gguf = env_path("MUMMU_QWEN3_GGUF_PATH", "a qwen3 q4_k_m gguf");
-    compare_against_llama_cpp(
-        "qwen3",
-        &gguf,
-        next_port(PORT_BASE),
-        LOGPROB_ABS_TOLERANCE,
-        &mummu::backend::gpu_device(),
-        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
-        |user| {
-            mummu::chat::ChatMl::qwen2().render(&[
-                mummu::chat::Turn::system("You are a helpful assistant."),
-                mummu::chat::Turn::user(user),
-            ])
-        },
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "needs the LFM2.5 Q4_K_M GGUF (MUMMU_LFM2_GGUF_PATH) + llama-server (MUMMU_LLAMA_SERVER)"]
-async fn lfm2_q4_gguf_matches_llama_cpp_on_the_same_file() {
-    let gguf = env_path(
-        "MUMMU_LFM2_GGUF_PATH",
-        "the lfm2.5-1.2b-instruct q4_k_m gguf",
-    );
-    compare_against_llama_cpp(
-        "lfm2",
-        &gguf,
-        next_port(PORT_BASE),
-        LOGPROB_ABS_TOLERANCE,
-        &mummu::backend::gpu_device(),
-        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
-        |user| mummu::chat::ChatMl::lfm2().render(&[mummu::chat::Turn::user(user)]),
-    )
-    .await;
 }
 
 #[tokio::test]

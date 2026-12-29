@@ -38,7 +38,7 @@ fn on_a_thread<T: Send>(f: impl FnOnce() -> T + Send) -> std::thread::Result<T> 
 }
 
 #[test]
-#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF, MUMMU_QWEN35_GGUF) + a CUDA card"]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card"]
 fn a_model_answers_on_any_thread() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -49,13 +49,13 @@ fn a_model_answers_on_any_thread() {
         before(p);
     }));
     let mut bad = Vec::new();
-    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_LFM2_GGUF", "MUMMU_QWEN35_GGUF"] {
+    for var in ["MUMMU_OLMOE_GGUF"] {
         let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
         let g = on_a_thread(|| {
             HOME.run(|| {
                 let dev = mummu::backend::cuda_device();
                 let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
-                ob.graph.static_on.store(true, Ordering::Relaxed);
+                ob.graph.static_on().store(true, Ordering::Relaxed);
                 Box::new(ob.graph)
             })
         })

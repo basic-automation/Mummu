@@ -26,7 +26,7 @@ fn blocks(kind: Kind, out: usize, inp: usize, seed: &mut u64) -> Vec<u8> {
                 blk[2..4].copy_from_slice(&h);
             }
             Kind::Q6K => blk[208..210].copy_from_slice(&h),
-            Kind::Q80 => blk[0..2].copy_from_slice(&h),
+            Kind::Q80 | Kind::Q40 | Kind::Q50 => blk[0..2].copy_from_slice(&h),
         }
     }
     b
@@ -40,7 +40,7 @@ fn main() {
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool");
     let mut seed = 7u64;
     println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
-    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+    for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
         // Enough distinct weights (> 512 MB) that every pass streams from
         // DRAM, as a real decode does, instead of the L3.
         let one_w = out * inp / kind.block() * kind.block_bytes();

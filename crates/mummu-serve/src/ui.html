@@ -148,7 +148,7 @@
     <label><input id="system" type="text" placeholder="system prompt (optional)" style="width:280px"></label>
     <!-- RAG: answers grounded in text files the user attaches. Retrieval runs
          on the server (/api/rag); the files never leave this page otherwise. -->
-    <button id="docs" title="Attach text files; each question is answered from the passages that match it (needs harrier-oss-v1-0.6b and/or a reranker pulled)">📎 Documents</button>
+    <button id="docs" title="Attach text files; each question is answered from the passages that match it (needs an embedding model and/or a reranker installed)">📎 Documents</button>
     <input id="docfiles" type="file" multiple accept=".txt,.md,.markdown,.rst,.csv,.tsv,.json,.html,.htm,.xml,.log,.yaml,.yml,.toml,.ini,.rs,.py,.js,.ts,.go,.java,.c,.h,.cpp,.sh,text/*" style="display:none">
     <span id="docbadge" class="badge"></span>
   </div>

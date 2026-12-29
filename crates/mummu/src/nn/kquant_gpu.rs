@@ -51,6 +51,8 @@ const fn code(kind: Kind) -> u32 {
         Kind::Q5K => 1,
         Kind::Q6K => 2,
         Kind::Q80 => 3,
+        Kind::Q40 => 4,
+        Kind::Q50 => 5,
     }
 }
 
@@ -60,13 +62,15 @@ pub(super) const fn block_words(code: u32) -> usize {
         0 => 38,
         1 => 46,
         2 => 53,
+        4 => 5,
+        5 => 6,
         _ => 9,
     }
 }
 
 /// Values per block.
 pub(super) const fn block_values(code: u32) -> usize {
-    if code == 3 { 32 } else { 256 }
+    if code >= 3 { 32 } else { 256 }
 }
 
 fn f16_bits_to_f32_bits(b: &[u8]) -> u32 {
@@ -112,7 +116,8 @@ fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
         }
         _ => {
             to[0] = f16_bits_to_f32_bits(&b[0..2]);
-            words_into(&b[2..34], &mut to[1..]);
+            // Q8_0: i8[32]; Q4_0: qs[16]; Q5_0: qh[4] then qs[16].
+            words_into(&b[2..], &mut to[1..]);
         }
     }
 }
@@ -138,6 +143,12 @@ pub fn device_bytes(w: &KQuantWeight) -> u64 {
 pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
     let c = code(kind);
     n / block_values(c) as u64 * block_words(c) as u64 * 4
+}
+
+/// `w`'s blocks as device words on their way into a bank ([`write_rows`]).
+pub(super) fn words_on(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
+    let (words, row) = layout_words(&[w]);
+    rows_of(words, w.out, row, device)
 }
 
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
@@ -557,22 +568,34 @@ pub(crate) fn write_rows(into: &Tensor<2, Int>, new: Tensor<2, Int>, at: usize) 
 }
 
 /// Router logits `[t, e]` → device routing `[t, 2k]` (weights, then ids as
-/// f32): softmax, top-k, optional renormalization in one kernel.
+/// f32): softmax, top-k and the weights `shares` says, in one kernel.
 #[must_use]
-pub fn moe_route(logits: Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
+pub fn moe_route(logits: Tensor<2>, k: usize, shares: super::Shares) -> Tensor<2> {
     let l = logits.cast(burn::tensor::FloatDType::F32);
-    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, u32::from(norm)))
+    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, shares.code()))
+}
+
+/// Do the grouped kernels ([`moe_swiglu`], [`super::moe_tiles_gpu`],
+/// [`super::framed_gpu::experts`]) have this activation on the gate?
+#[must_use]
+pub const fn gates(act: crate::nn::Activation) -> bool {
+    matches!(act, crate::nn::Activation::Silu | crate::nn::Activation::GeluTanh)
 }
 
 /// The routed `SwiGLU` experts of `x [t, in]` → `[t, out]` over device
 /// `route` (from [`moe_route`]): grouped gate+up, grouped down with the
 /// weighted combine fused. Three launches, no host sync. `None` on a shape
-/// mismatch.
+/// mismatch, or an activation without a kernel ([`gates`]).
 #[must_use]
-pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
+pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, act: crate::nn::Activation, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
     if (gate.out, gate.inp) != (up.out, up.inp) || down.inp != gate.out || x.dims()[1] != gate.inp {
         return None;
     }
+    let gated = match act {
+        crate::nn::Activation::Silu => 3,
+        crate::nn::Activation::GeluTanh => 6,
+        _ => return None,
+    };
     let x = x.cast(burn::tensor::FloatDType::F32);
     let act = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
         x.into_dispatch(),
@@ -582,7 +605,7 @@ pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, x: Tensor<2>, ro
         gate.code | (up.code << 4),
         gate.out,
         k,
-        3,
+        gated,
     ));
     Some(Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
         act.into_dispatch(),
@@ -670,14 +693,15 @@ pub trait KQuantGpuOps: Backend {
     /// so that there is something to wait for.
     fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self>;
     /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k softmax
-    /// weights (renormalized over the k when `norm != 0`) then the k expert
+    /// weights ([`super::Shares::code`]) then the k expert
     /// ids as f32 (exact below 2^24). One plane per row, nothing leaves the
     /// device (llama.cpp's fused `topk_moe`).
     fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self>;
     /// Grouped GEMV over an expert bank (`w`/`w2` = every expert's blocks
     /// stacked, `[e·out, words]`) indexed by `route`'s device ids.
     /// `epi` 3: `x [t, in]` → `[t·k, out]`, slot `(i, s)` =
-    /// `silu(x_i · gate_id) ⊙ (x_i · up_id)`; `epi` 4: `x [t·k, in]` →
+    /// `silu(x_i · gate_id) ⊙ (x_i · up_id)`, 6 the same with GELU's tanh
+    /// form; `epi` 4: `x [t·k, in]` →
     /// `[t, out]`, `Σ_s weight_s · (x_(i,s) · down_id)` (the weighted
     /// combine fused, fixed slot order).
     #[allow(clippy::too_many_arguments)]
@@ -702,6 +726,28 @@ pub(super) mod cube_impl {
     #[cube]
     fn byte(w: u32, i: u32) -> u32 {
         (w >> (i * 8)) & 0xFF
+    }
+
+    /// Four whole numbers of a block of 32 under one scale, values `4t..4t +
+    /// 4`, as i8 in a word: how `Q8_0` has them, and `Q4_0` and `Q5_0` packed.
+    #[cube]
+    pub(in crate::nn) fn flat(w: &Tensor<u32>, blk: usize, t: usize, #[comptime] code: u32) -> u32 {
+        if comptime!(code == 3) {
+            w[blk + 1 + t]
+        } else {
+            // Low nibbles are values 0..16, high ones 16..32.
+            let half = u32::cast_from(t / 4 * 4);
+            if comptime!(code == 4) {
+                // Less 8, and its sign to the byte's top.
+                let v = ((w[blk + 1 + t % 4] >> half) & 0x0F0F_0F0F) ^ 0x0808_0808;
+                v | ((v & 0x0808_0808) * 0x1E)
+            } else {
+                let bits = (w[blk + 1] >> u32::cast_from(4 * t)) & 0xF;
+                let high = (bits * 0x0020_4081) & 0x0101_0101;
+                let v = (((w[blk + 2 + t % 4] >> half) & 0x0F0F_0F0F) | (high << 4)) ^ 0x1010_1010;
+                v | ((v & 0x1010_1010) * 0x0E)
+            }
+        }
     }
 
     /// Lane `t`'s values of the block at word `blk`: `vals[i]` belongs at
@@ -783,7 +829,7 @@ pub(super) mod cube_impl {
             }
         } else {
             let d = f32::reinterpret(w[blk]);
-            let q = w[blk + 1 + t];
+            let q = flat(w, blk, t, code);
             #[unroll]
             for i in 0..4u32 {
                 let mut v = i32::cast_from(byte(q, i));
@@ -807,11 +853,11 @@ pub(super) mod cube_impl {
         let lane = usize::cast_from(UNIT_POS_X);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
         let vs = N::value();
         // Lanes per block, blocks per plane step.
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if code >= 3 { 8usize } else { 32usize });
         let step = comptime!(bps * unroll as usize);
         let nb = x.shape(1) / bv;
         let mut acc = 0.0f32;
@@ -1008,8 +1054,11 @@ pub(super) mod cube_impl {
             #[unroll]
             for j in 0..kk {
                 let mut v = picked[j];
-                if comptime!(norm != 0) {
+                if comptime!(norm == 1) {
                     v /= wsum;
+                }
+                if comptime!(norm == 2) {
+                    v = 1.0f32;
                 }
                 out[orow + j] = v;
             }
@@ -1017,7 +1066,7 @@ pub(super) mod cube_impl {
     }
 
     /// [`KQuantGpuOps::kq_moe_gemv`]: one plane per output row,
-    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4. A
+    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 and 6 or the token for `epi` 4. A
     /// choice made over NaNs is no expert: `last` is the bank's last.
     #[cube(launch_unchecked)]
     fn kq_moe_kernel<N: Size>(
@@ -1039,7 +1088,7 @@ pub(super) mod cube_impl {
         let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
         let cy = usize::cast_from(CUBE_POS_Y);
         let kk = comptime!(k as usize);
-        if comptime!(epi == 3) {
+        if comptime!(epi != 4) {
             let token = cy / kk;
             let slot = cy % kk;
             let id = usize::cast_from(u32::min(u32::cast_from(route[token * route.stride(0) + kk + slot]), last));
@@ -1054,7 +1103,13 @@ pub(super) mod cube_impl {
             let u = plane_sum(acc2);
             let os = out.stride(0);
             if row < n_out && lane == 0 {
-                out[cy * os + row] = g / (1.0f32 + f32::exp(-g)) * u;
+                let mut a = 0.0f32;
+                if comptime!(epi == 6) {
+                    a = 0.5f32 * g * (1.0f32 + f32::tanh((g + g * g * g * 0.044_715f32) * GELU_TANH));
+                } else {
+                    a = g / (1.0f32 + f32::exp(-g));
+                }
+                out[cy * os + row] = a * u;
             }
         } else {
             let rr = cy * route.stride(0);
@@ -1170,8 +1225,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let pitch = out.stride(0);
         let id = ABSOLUTE_POS;
@@ -1212,8 +1267,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let unit = ABSOLUTE_POS;
         let t = unit % lpb;
@@ -1245,8 +1300,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let pitch = out.stride(0);
         let id = ABSOLUTE_POS;
@@ -1471,12 +1526,12 @@ pub(super) mod cube_impl {
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
         // Every expert's rows; a choice past the last is read as the last.
-        let banks = if epi == 3 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
+        let banks = if epi != 4 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
         banks.iter().for_each(|(w, code)| check(w, *code, n_out, x));
         let last = banks.iter().map(|(w, _)| w.meta.shape()[0] / n_out).min().expect("a bank") - 1;
         let [tokens, wide] = route.meta.shape().dims::<2>();
-        // `epi` 3 answers a row per choice from one of `x` per token, 4 the reverse.
-        let (routed, xs) = if epi == 3 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
+        // `epi` 3 and 6 answer a row per choice from one of `x` per token, 4 the reverse.
+        let (routed, xs) = if epi != 4 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
         assert!(wide >= 2 * k && tokens >= routed && x.meta.shape()[0] >= xs, "{:?} for {rows_out} rows of {k} experts", route.meta);
         // SAFETY: just checked.
         unsafe {
@@ -1601,7 +1656,7 @@ pub(super) mod cube_impl {
             let [n] = ids.meta.shape().dims::<1>();
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n * inp / block_values(code) * lpb;
             kq_rows_kernel::launch::<R>(
                 &client,
@@ -1636,7 +1691,7 @@ pub(super) mod cube_impl {
             let route = into_contiguous(route);
             let [m, k_len] = x.meta.shape().dims::<2>();
             let t = route.meta.shape().dims::<2>()[0];
-            let rows_out = if epi == 3 { t * k } else { t };
+            let rows_out = if epi != 4 { t * k } else { t };
             let client = x.client.clone();
             let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([rows_out, n_out]));
             let run = |config: u32| launch_moe(&x, &w, &w2, &route, &out, codes, k, epi, config);
@@ -1658,7 +1713,7 @@ pub(super) mod cube_impl {
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n_out * inp / block_values(code) * lpb;
             kq_dequant_kernel::launch::<R>(
                 &client,
@@ -1674,7 +1729,7 @@ pub(super) mod cube_impl {
         fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let w16 = empty_device::<R, half::f16>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n_out * inp / block_values(code) * lpb;
             kq_dequant_half_kernel::launch::<R>(
                 &client,
@@ -1905,7 +1960,7 @@ mod fusion_impl {
         fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self> {
             let client = x.client.clone();
             let t = route.shape[0];
-            let rows = if epi == 3 { t * k } else { t };
+            let rows = if epi != 4 { t * k } else { t };
             let stream = StreamId::current();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([rows, n_out]), DType::F32);
             let desc = CustomOpIr::new("mummu_moe_gemv", &[x.into_ir(), w.into_ir(), w2.into_ir(), route.into_ir()], &[o]);
@@ -2029,7 +2084,7 @@ pub(crate) mod tests {
                     b[2..4].copy_from_slice(&h(0.003));
                 }
                 Kind::Q6K => b[208..210].copy_from_slice(&h(0.002)),
-                Kind::Q80 => b[0..2].copy_from_slice(&h(0.004)),
+                Kind::Q80 | Kind::Q40 | Kind::Q50 => b[0..2].copy_from_slice(&h(0.004)),
             }
             bytes.extend(b);
         }
@@ -2083,7 +2138,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_half_matches_host_to_f16() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (72, 512);
             let w = random_weight(kind, out, inp, 11 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2127,7 +2182,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_matches_host_decode() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (40, 512);
             let w = random_weight(kind, out, inp, 7 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2226,8 +2281,10 @@ pub(crate) mod tests {
         let (g, u, d) = (gb.members(), ub.members(), db.members());
         let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
         for norm in [false, true] {
-            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, norm);
+            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, if norm { crate::nn::Shares::Renormalized } else { crate::nn::Shares::Scores });
+            let ones = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, crate::nn::Shares::Ones).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
             let rv: Vec<f32> = route.clone().into_data().convert::<f32>().try_into_vec().unwrap();
+            assert!(ones[..k].iter().all(|w| w.to_bits() == 1f32.to_bits()) && ones[k..] == rv[k..], "the same choice, each whole");
             let m = logits.iter().copied().fold(f32::MIN, f32::max);
             let ex: Vec<f32> = logits.iter().map(|v| (v - m).exp()).collect();
             let z: f32 = ex.iter().sum();
@@ -2242,7 +2299,22 @@ pub(crate) mod tests {
             }
             let xs: Vec<f32> = (0..hidden).map(|i| ((i * 13 % 37) as f32 - 18.0) / 18.0).collect();
             let x = Tensor::<2>::from_data(TensorData::new(xs, [1, hidden]), &device);
-            let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            // The same in f64 over the file's numbers.
+            let xh: Vec<f64> = (0..hidden).map(|i| (f64::from((i * 13 % 37) as f32) - 18.0) / 18.0).collect();
+            let times = |w: &KQuantWeight, x: &[f64]| -> Vec<f64> { w.dequantize_out_in().chunks(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| f64::from(*a) * b).sum()).collect() };
+            for act in [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh] {
+                let got: Vec<f32> = moe_swiglu(&gb, &ub, &db, act, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+                let mut want = vec![0f64; hidden];
+                for (j, &i) in top.iter().enumerate() {
+                    let bent = |g: f64| if act == crate::nn::Activation::Silu { g / (1.0 + (-g).exp()) } else { 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()) };
+                    let mid: Vec<f64> = times(&gates[i], &xh).into_iter().zip(times(&ups[i], &xh)).map(|(g, u)| bent(g) * u).collect();
+                    want.iter_mut().zip(times(&downs[i], &mid)).for_each(|(w, v)| *w += f64::from(rv[j]) * v);
+                }
+                let scale = want.iter().fold(1f64, |m, v| m.max(v.abs()));
+                assert!(want.iter().zip(&got).all(|(a, b)| (a - f64::from(*b)).abs() <= 2e-4 * scale), "{act:?} by the numbers");
+            }
+            assert!(moe_swiglu(&gb, &ub, &db, crate::nn::Activation::Gelu, x.clone(), &route, k).is_none(), "the exact form has no kernel");
+            let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, crate::nn::Activation::Silu, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
             let mut want = vec![0f32; hidden];
             for (j, &i) in top.iter().enumerate() {
                 let act = g[i].swiglu(&u[i], x.clone(), crate::nn::Activation::Silu).unwrap();
@@ -2310,7 +2382,7 @@ mod upload_tests {
     /// before it, for every kind of block, and so are they for a reader.
     #[test]
     fn weights_laid_out_on_the_way_are_the_same_words() {
-        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64)] {
+        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64), (Kind::Q40, 64), (Kind::Q50, 64)] {
             let out = 130;
             let ws: Vec<Arc<KQuantWeight>> = (0..3)
                 .map(|i| {
@@ -2342,7 +2414,7 @@ mod layout_tests {
 
     #[test]
     fn a_block_is_laid_out_as_the_kernels_read_it() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let code = code(kind);
             let mut seed = 7u32;
             let b: Vec<u8> = (0..kind.block_bytes())
@@ -2359,7 +2431,7 @@ mod layout_tests {
                     [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
                 }
                 2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
-                _ => [vec![f(&b[0..2])], words(&b[2..34])].concat(),
+                _ => [vec![f(&b[0..2])], words(&b[2..])].concat(),
             };
             let mut got = vec![0; block_words(code)];
             lay_block(code, &b, &mut got);
@@ -2371,7 +2443,7 @@ mod layout_tests {
     #[test]
     #[ignore = "a measurement"]
     fn how_fast_a_block_is_laid_out() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (code, n) = (code(kind), 4096);
             let b = vec![0x35u8; n * kind.block_bytes()];
             let mut to = vec![0u32; n * block_words(code)];

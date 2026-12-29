@@ -209,19 +209,18 @@ pub struct SkipPoint {
 }
 
 /// The FFN partition of a dense model: per layer, the cluster spans of the
-/// permuted intermediate dim and the three entry names; plus, once
-/// calibrated, a hotness prior per cluster and the skip table.
+/// permuted intermediate dim and the three entry names; plus, in
+/// packs calibrated earlier, a hotness prior per cluster and a skip table.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FfnPartition {
     pub layers: Vec<Vec<ClusterSpan>>,
     /// `[gate, up, down]` pack names per layer.
     pub names: Vec<[String; 3]>,
     /// Per-layer, per-cluster activation energy share from calibration
-    /// (empty until `pack-calibrate` ran).
+    /// (older packs only; nothing writes it any more).
     #[serde(default)]
     pub hotness: Vec<Vec<f32>>,
-    /// Measured skip trade-off (empty until calibrated) — the planner may
-    /// only pick a `tau` that appears here.
+    /// Measured skip trade-off (older packs only, like `hotness`).
     #[serde(default)]
     pub skip_table: Vec<SkipPoint>,
 }
@@ -697,6 +696,11 @@ pub fn import_gguf(
 ) -> Result<Manifest, String> {
     let source = source_of(gguf_path);
     let f = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
+    // A pack stores an expert as tensors of its own at several levels; these
+    // are kept as the file has them and only run from it.
+    if let Some(t) = f.tensors.iter().find(|t| t.dims.len() == 2 && matches!(map(t), Some(ImportAction::ExpertBank { .. }))) {
+        return Err(format!("'{}' stores its experts end to end ('{}' is {:?}): that layout has no pack, run the GGUF itself", gguf_path.display(), t.name, t.dims));
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     copy_header(gguf_path, out_dir, f.data_offset)?;
 
@@ -1328,141 +1332,6 @@ impl Pack {
         Ok(())
     }
 
-    /// A 2-D entry's **columns** `ranges` (each `(start, len)`, concatenated
-    /// in order) as a tensor at `precision`: `[rows, Σ len]`. Quantized
-    /// levels are sliced at block granularity (ranges must be block-aligned)
-    /// straight from the stored bytes — no re-quantization.
-    ///
-    /// # Errors
-    ///
-    /// When the entry is not 2-D, when a quantized level is asked for with a
-    /// range that is not [`BLOCK`]-aligned, or when the level cannot be read
-    /// (not stored for this entry, blob I/O failure, size mismatch against
-    /// the shape).
-    ///
-    /// # Panics
-    ///
-    /// If a range reaches past the entry's column count (the slice bounds
-    /// are taken from `ranges` as given). The scheme lookup for a quantized
-    /// level is an internal invariant: `Q4`/`Q8` always have one.
-    pub fn tensor_cols(
-        &self,
-        entry: &TensorEntry,
-        precision: Precision,
-        ranges: &[(usize, usize)],
-        device: &Device,
-    ) -> Result<Tensor<2>, String> {
-        let &[rows, cols] = entry.shape.as_slice() else {
-            return Err(format!("'{}' is not 2-D", entry.name));
-        };
-        let width: usize = ranges.iter().map(|r| r.1).sum();
-        match precision {
-            Precision::Q2 => Err(format!(
-                "'{}': the ternary level's blocks run along the input axis and are not column-sliced",
-                entry.name
-            )),
-            Precision::Q4 | Precision::Q8 => {
-                if ranges
-                    .iter()
-                    .any(|&(s, l)| !s.is_multiple_of(BLOCK) || !l.is_multiple_of(BLOCK))
-                {
-                    return Err("column ranges must be block-aligned for quantized levels".into());
-                }
-                let (values, scales) = self.read_quant(entry, precision)?;
-                let bpr = cols / BLOCK; // blocks per row
-                let mut v = Vec::with_capacity(rows * width);
-                let mut s = Vec::with_capacity(rows * width / BLOCK);
-                for r in 0..rows {
-                    for &(start, len) in ranges {
-                        v.extend_from_slice(&values[r * cols + start..r * cols + start + len]);
-                        s.extend_from_slice(
-                            &scales[r * bpr + start / BLOCK..r * bpr + (start + len) / BLOCK],
-                        );
-                    }
-                }
-                let scheme = precision.policy().scheme().expect("quantized level");
-                Ok(Tensor::from_data(
-                    quantized_tensor_data(&v, &s, [rows, width], scheme),
-                    device,
-                ))
-            }
-            Precision::F16 | Precision::F32 => {
-                let all = self.read_floats(entry, precision)?;
-                let mut v = Vec::with_capacity(rows * width);
-                for r in 0..rows {
-                    for &(start, len) in ranges {
-                        v.extend_from_slice(&all[r * cols + start..r * cols + start + len]);
-                    }
-                }
-                let dtype = crate::backend::float_dtype(device);
-                Ok(Tensor::from_data(
-                    TensorData::new(v, [rows, width]),
-                    (device, dtype),
-                ))
-            }
-        }
-    }
-
-    /// A 2-D entry's **rows** `ranges` (concatenated) as a tensor at
-    /// `precision`: `[Σ len, cols]`.
-    ///
-    /// # Errors
-    ///
-    /// When the entry is not 2-D, or when the level cannot be read (not
-    /// stored for this entry, blob I/O failure, size mismatch against the
-    /// shape).
-    ///
-    /// # Panics
-    ///
-    /// If a range reaches past the entry's row count (the slice bounds are
-    /// taken from `ranges` as given). The scheme lookup for a quantized
-    /// level is an internal invariant: `Q4`/`Q8` always have one.
-    pub fn tensor_rows(
-        &self,
-        entry: &TensorEntry,
-        precision: Precision,
-        ranges: &[(usize, usize)],
-        device: &Device,
-    ) -> Result<Tensor<2>, String> {
-        let &[_rows, cols] = entry.shape.as_slice() else {
-            return Err(format!("'{}' is not 2-D", entry.name));
-        };
-        let height: usize = ranges.iter().map(|r| r.1).sum();
-        match precision {
-            Precision::Q2 => Err(format!(
-                "'{}': the ternary level is not row-sliced",
-                entry.name
-            )),
-            Precision::Q4 | Precision::Q8 => {
-                let (values, scales) = self.read_quant(entry, precision)?;
-                let bpr = cols / BLOCK;
-                let mut v = Vec::with_capacity(height * cols);
-                let mut s = Vec::with_capacity(height * bpr);
-                for &(start, len) in ranges {
-                    v.extend_from_slice(&values[start * cols..(start + len) * cols]);
-                    s.extend_from_slice(&scales[start * bpr..(start + len) * bpr]);
-                }
-                let scheme = precision.policy().scheme().expect("quantized level");
-                Ok(Tensor::from_data(
-                    quantized_tensor_data(&v, &s, [height, cols], scheme),
-                    device,
-                ))
-            }
-            Precision::F16 | Precision::F32 => {
-                let all = self.read_floats(entry, precision)?;
-                let mut v = Vec::with_capacity(height * cols);
-                for &(start, len) in ranges {
-                    v.extend_from_slice(&all[start * cols..(start + len) * cols]);
-                }
-                let dtype = crate::backend::float_dtype(device);
-                Ok(Tensor::from_data(
-                    TensorData::new(v, [height, cols]),
-                    (device, dtype),
-                ))
-            }
-        }
-    }
-
     /// The source header as a payload-less GGUF — config + tokenizer readers
     /// take it as-is.
     ///
@@ -1549,7 +1418,7 @@ impl Pack {
     /// to [`Self::read_f32`]'s best-available order when the requested level
     /// is absent.
     ///
-    /// Exists because the float arms of `tensor`/`tensor_cols`/`tensor_rows`
+    /// Exists because the float arms of `tensor`
     /// used to funnel through `read_f32`, which prefers f32 — so every
     /// "F16" load silently read `f32.bin`, including the probe that once
     /// "measured" F16 speed on flex.
@@ -2135,156 +2004,4 @@ mod tests {
         }
     }
 
-    /// Append `vals` to both blobs as one entry stored at f32 and Q8.
-    fn write_test_entry(
-        f32w: &mut BlobWriter,
-        q8w: &mut BlobWriter,
-        name: &str,
-        vals: &[f32],
-        shape: Vec<usize>,
-    ) -> TensorEntry {
-        let last = *shape.last().unwrap();
-        let fbytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let (fo, fl) = f32w.append(&fbytes).unwrap();
-        let (q, sc) = quantize_blocks(vals, last, Precision::Q8);
-        let qb = i8_bytes(&q);
-        let sb: Vec<u8> = sc.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let (qo, ql) = q8w.append(&qb).unwrap();
-        let (so, sl) = q8w.append(&sb).unwrap();
-        TensorEntry {
-            name: name.into(),
-            role: Role::Linear,
-            shape,
-            precisions: [
-                (
-                    Precision::F32,
-                    Blob {
-                        values_offset: fo,
-                        values_len: fl,
-                        scales_offset: 0,
-                        scales_len: 0,
-                    },
-                ),
-                (
-                    Precision::Q8,
-                    Blob {
-                        values_offset: qo,
-                        values_len: ql,
-                        scales_offset: so,
-                        scales_len: sl,
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        }
-    }
-
-    /// Every `(start, len)` column range of `got` (a `[rows, Σ len]` slab)
-    /// matches the `[rows, cols]` `source` within `tol`.
-    fn assert_cols_match(
-        got: &[f32],
-        source: &[f32],
-        rows: usize,
-        cols: usize,
-        ranges: &[(usize, usize)],
-        tol: f32,
-        what: &str,
-    ) {
-        let width: usize = ranges.iter().map(|r| r.1).sum();
-        for r in 0..rows {
-            for (k, &(start, len)) in ranges.iter().enumerate() {
-                let base: usize = ranges[..k].iter().map(|x| x.1).sum();
-                for j in 0..len {
-                    let want = source[r * cols + start + j];
-                    assert!(
-                        (got[r * width + base + j] - want).abs() < tol,
-                        "{what} r{r} j{j}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn column_and_row_slices_round_trip_through_a_written_pack() {
-        // Build a tiny two-tensor pack by hand, then slice cluster ranges
-        // back out at f32 and Q8 and compare to the source rows/columns.
-        let dir = std::env::temp_dir().join(format!("mummu-pack-slice-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (rows, cols) = (64usize, 128usize); // both dims multiples of BLOCK
-        let gate: Vec<f32> = (0..rows * cols)
-            .map(|i| (f32_from_usize(i) * 0.017).sin())
-            .collect();
-        let down: Vec<f32> = (0..cols * rows)
-            .map(|i| (f32_from_usize(i) * 0.023).cos())
-            .collect();
-        // Write f32 and Q8 blobs with two entries.
-        let mut f32w = BlobWriter {
-            file: std::io::BufWriter::new(std::fs::File::create(dir.join("f32.bin")).unwrap()),
-            len: 0,
-            unsynced: 0,
-        };
-        let mut q8w = BlobWriter {
-            file: std::io::BufWriter::new(std::fs::File::create(dir.join("q8.bin")).unwrap()),
-            len: 0,
-            unsynced: 0,
-        };
-        let ge = write_test_entry(&mut f32w, &mut q8w, "gate", &gate, vec![rows, cols]);
-        let de = write_test_entry(&mut f32w, &mut q8w, "down", &down, vec![cols, rows]);
-        f32w.file.flush().unwrap();
-        q8w.file.flush().unwrap();
-        let manifest = Manifest {
-            version: PACK_VERSION,
-            source: None,
-            source_file: String::new(),
-            source_bytes: 0,
-            architecture: "test".into(),
-            precisions: vec![Precision::F32, Precision::Q8],
-            tensors: vec![ge.clone(), de.clone()],
-            ffn_partition: None,
-        };
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        // No header.gguf here — construct Pack directly.
-        let pack = Pack::new(dir.clone(), manifest);
-        let device = crate::backend::cpu_device();
-        // Columns [32,32) and [96,32) of gate → [rows, 64].
-        let ranges = [(32usize, 32usize), (96, 32)];
-        let cslab = pack
-            .tensor_cols(&ge, Precision::F32, &ranges, &device)
-            .unwrap();
-        assert_eq!(cslab.dims(), [rows, 64]);
-        let got = cslab.into_data().try_to_vec::<f32>().unwrap();
-        assert_cols_match(&got, &gate, rows, cols, &ranges, 1e-6, "col f32");
-        // Same ranges as rows of down → [64, rows].
-        let rslab = pack
-            .tensor_rows(&de, Precision::F32, &ranges, &device)
-            .unwrap();
-        assert_eq!(rslab.dims(), [64, rows]);
-        let gotr = rslab.into_data().try_to_vec::<f32>().unwrap();
-        for (k, &(start, len)) in ranges.iter().enumerate() {
-            let base: usize = ranges[..k].iter().map(|x| x.1).sum();
-            for i in 0..len {
-                for c in 0..rows {
-                    let want = down[(start + i) * rows + c];
-                    assert!(
-                        (gotr[(base + i) * rows + c] - want).abs() < 1e-6,
-                        "row f32 i{i} c{c}"
-                    );
-                }
-            }
-        }
-        // Q8 column slice dequantizes close to the source.
-        let cq = pack
-            .tensor_cols(&ge, Precision::Q8, &ranges, &device)
-            .unwrap();
-        let dq = cq.dequantize().into_data().try_to_vec::<f32>().unwrap();
-        assert_cols_match(&dq, &gate, rows, cols, &ranges, 0.05, "col q8");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

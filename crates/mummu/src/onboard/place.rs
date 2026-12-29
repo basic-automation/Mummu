@@ -6,7 +6,7 @@
 //!
 //! Two kinds of thing are placed, by one plan: the pool rows' experts
 //! ([`crate::nn::residency`]) and the parts of the trunk
-//! ([`super::rehome`]): attention, norms, converted dense layers, the head.
+//! ([`super::rehome`]): attention, norms, the head.
 //!
 //! - [`place`] runs once, when the graph is made. Everything fits: it all
 //!   goes to the device, nothing is measured. Else each class of parts and
@@ -589,20 +589,20 @@ impl Devices for Card<'_> {
         }
         let row = item - self.parts.len();
         let Some(pool) = self.pool.as_deref() else { return Ok(()) };
-        let held = pool.bank(row).map_or(0, |b| b.len()) as u64;
+        let held = pool.bank(row).map_or(0, |b| b.bytes());
         let device = &self.device;
         let _ = on_stream(self.stream, || pool.set_resident(row, &[], device));
-        self.bytes = self.bytes.saturating_sub(held * self.rows[item].unit_bytes);
+        self.bytes = self.bytes.saturating_sub(held);
         Ok(())
     }
 
     fn exchange(&mut self, _d: usize, item: usize, experts: &[u16]) -> bool {
         let (Some(row), Some(pool)) = (item.checked_sub(self.parts.len()), self.pool.as_deref()) else { return false };
         let t = Instant::now();
-        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.len()) as u64;
+        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.bytes());
         let before = held(pool);
         let sent = on_stream(self.stream, || pool.exchange(row, experts));
-        self.bytes = self.bytes.saturating_sub((before - held(pool).min(before)) * self.rows[item].unit_bytes);
+        self.bytes = self.bytes.saturating_sub(before - held(pool).min(before));
         if let Some(b) = sent {
             self.sent.0 += b;
             self.sent.1 += t.elapsed().as_secs_f64();
@@ -641,9 +641,18 @@ fn describe_rows(g: &Graph, pool: &Arc<ExpertPool>, classes: &mut Vec<String>) -
         .map(|l| {
             let k = routed(g).find(|r| r.layer == l).map_or(1, |r| r.way().top_k);
             let (unit_bytes, units) = (pool.unit_device_bytes(l), pool.routed_len(l));
-            let kinds = pool.home(l, 0).kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
-            let class = class_of(classes, format!("row {unit_bytes} {units} {k} {kinds}"));
-            Row { unit_bytes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None, levels: Vec::new() }
+            let home = pool.home(l, 0);
+            // Experts end to end cost what their layer does, whatever each
+            // one's width.
+            let (key, sizes) = match home.packed() {
+                Some((row, _)) => (format!("row {} {units} {k}", row.kinds()), pool.expert_device_bytes(l)),
+                None => {
+                    let kinds = home.kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
+                    (format!("row {unit_bytes} {units} {k} {kinds}"), Vec::new())
+                }
+            };
+            let class = class_of(classes, key);
+            Row { unit_bytes, sizes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None, levels: Vec::new() }
         })
         .collect()
 }
@@ -667,7 +676,7 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
                 .collect();
             let unit_bytes = rehome::bytes(h, p, device);
             let class = levels.first().map_or_else(|| class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), |l| l.class);
-            Row { unit_bytes, units: 1, k: 1, class, calls: 1.0, uses: None, levels }
+            Row { unit_bytes, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels }
         })
         .collect()
 }
@@ -694,11 +703,12 @@ fn time_row(r: &ExpertLayer, hidden: usize, device: &Device, steps: bool, cold: 
             Tensor::<3>::from_data(TensorData::new(v, [1, 1, hidden]), (device, crate::backend::float_dtype(device)))
         })
         .collect();
+    let made: Vec<Option<Tensor<3>>> = (0..STEPS).map(|i| super::pieces::made_for(r, 1, i, device).map(|m| m.unsqueeze_dim(0))).collect();
     let pass = || {
         let t = std::time::Instant::now();
         let mut y = xs[0].clone().zeros_like();
-        for x in &xs {
-            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), false);
+        for (x, made) in xs.iter().zip(&made) {
+            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), made.clone(), false);
         }
         let _ = y.into_data();
         t.elapsed().as_secs_f64() / STEPS as f64
@@ -1041,7 +1051,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
         card.release(r).ok()?;
         card.settle();
         let on: Vec<u16> = (0..n).filter_map(|e| u16::try_from(e).ok()).collect();
-        let need = card.rows[r].unit_bytes * n as u64;
+        let need = card.rows[r].held(&on);
         if n > 0 && (card.room(0)? < need || card.put(0, r, &on).is_err()) {
             return None;
         }
@@ -1544,9 +1554,19 @@ fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Resul
 /// [`place`] for a graph whose weights were loaded onto a device: its
 /// experts, by the weights id their file's blocks are registered under.
 pub(super) fn place_loaded(g: &mut Graph) {
-    let Some((device, id)) = routed(g).next().map(|r| {
-        let id = r.pool.home(r.layer, 0).kquant_sites().map_or_else(|| "float".to_string(), |s| s[0].group().to_string());
-        (r.way().router.weight.val().device(), id)
+    // The first routed layer has a router, its own or its block's.
+    let router = g.nodes.iter().find_map(|n| match &n.block {
+        Block::Route(r) => Some(&r.router),
+        b => b.routed().and_then(|r| r.way().router()),
+    });
+    let Some((device, id)) = routed(g).next().zip(router).map(|(r, router)| {
+        let home = r.pool.home(r.layer, 0);
+        let id = match (home.packed(), home.kquant_sites()) {
+            (Some((row, _)), _) => row.group().to_string(),
+            (None, Some(s)) => s[0].group().to_string(),
+            (None, None) => "float".to_string(),
+        };
+        (router.linear.weight.val().device(), id)
     }) else {
         return;
     };
@@ -2571,7 +2591,7 @@ mod tests {
     /// After an undone move free room is still filled, by whole rows alone.
     #[test]
     fn filling_free_room_is_no_forecast() {
-        let rows: Vec<Row> = [1, 4, 4].map(|units| Row { unit_bytes: 1, units, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() }).into();
+        let rows: Vec<Row> = [1, 4, 4].map(|units| Row { unit_bytes: 1, sizes: Vec::new(), units, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() }).into();
         let all = |n: u16| Some((0, (0..n).collect::<Vec<u16>>()));
         let held = vec![None, all(4), None];
         assert!(only_fills(&held, &vec![all(1), all(4), all(4)], &rows));
@@ -2588,13 +2608,13 @@ mod tests {
         let r = routed(&g).next().expect("a routed row");
         let x = Tensor::<3>::ones([1, 1, g.hidden], (&host, crate::backend::float_dtype(&host)));
         let runs = || r.pool.take_uses().0.iter().flatten().sum::<u64>();
-        let before = super::super::run::routed(r, x.clone(), false).into_data();
+        let before = super::super::run::routed(r, x.clone(), None, false).into_data();
         assert!(runs() > 0);
         let all = 0..g.nodes.len();
         let (took, slots) = g.time_spans(std::slice::from_ref(&all), &host, 2);
         assert!(took[0].iter().all(|s| *s > 0.0) && g.time_span(&all, &slots[0], &host, 2) > 0.0);
         assert_eq!(runs(), 0, "no expert ran");
-        assert_eq!(super::super::run::routed(r, x, false).into_data(), before);
+        assert_eq!(super::super::run::routed(r, x, None, false).into_data(), before);
         assert!(runs() > 0);
     }
 
@@ -2615,8 +2635,8 @@ mod tests {
     /// reads every byte, then experts; a table only looked up in stays home.
     #[test]
     fn a_guessed_plan_fills_the_card() {
-        let part = |mib: u64, class| Row { unit_bytes: mib << 20, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
-        let row = Row { unit_bytes: 2 << 20, units: 256, k: 8, class: 2, calls: 1.0, uses: None, levels: Vec::new() };
+        let part = |mib: u64, class| Row { unit_bytes: mib << 20, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let row = Row { unit_bytes: 2 << 20, sizes: Vec::new(), units: 256, k: 8, class: 2, calls: 1.0, uses: None, levels: Vec::new() };
         // A table, then four layers of a part and a row of experts each.
         let mut rows = vec![part(500, 0)];
         rows.extend((0..4).map(|_| part(40, 1)));
@@ -2791,8 +2811,26 @@ mod tests {
         }
         let _ = Device::sync(&card);
         let after = reserved();
-        // Less is as good: what an earlier use left may go meanwhile.
-        assert!(after.0 <= before.0 && after.1 <= before.1, "no more of the card: {after:?}, before {before:?}");
+        // The pool for passing tensors is as large as it was. Beside the
+        // weights the other number counts what recordings hold, a few hundred
+        // bytes more or less from run to run: half of one expert is allowed,
+        // of the dozens that were sent.
+        let slack = pool.unit_device_bytes(0) / 2;
+        let more = |now: (Option<u64>, Option<u64>), was: (Option<u64>, Option<u64>)| now.0 > was.0 || now.1 > was.1.map(|b| b + slack);
+        println!("[mummu] card memory {before:?}, then {after:?}, half an expert is {slack} bytes");
+        assert!(!more(after, before), "no more of the card: {after:?}, before {before:?}, allowed {slack}");
+        // One expert left behind is seen.
+        {
+            let words = usize::try_from(pool.unit_device_bytes(0) / 4).expect("a toy's");
+            let left = crate::backend::persistent(&card, || {
+                let t = Tensor::<1>::from_data(TensorData::new(vec![1f32; words], [words]), &card);
+                let _ = Device::sync(&card);
+                t
+            });
+            let now = reserved();
+            assert!(more(now, after), "an expert left behind goes unseen: {now:?}, before {after:?}, allowed {slack}");
+            drop(left);
+        }
         // Whatever comes next finds nobody on the way.
         let there = with(g, |_, st| {
             assert!(st.fresh.sent.is_none());
@@ -2925,7 +2963,7 @@ mod tests {
     /// A state over fake costs: four parts of 1 GiB, a card that runs them
     /// twice as fast as the host.
     fn state(slow: [f64; 2]) -> State {
-        let row = |class| Row { unit_bytes: 1 << 30, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let row = |class| Row { unit_bytes: 1 << 30, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
         State {
             id: "fake".into(),
             device: crate::backend::cpu_device(),

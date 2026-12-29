@@ -220,10 +220,10 @@ fn build_tags() -> serde_json::Value {
     let models: Vec<_> = manager
         .catalog()
         .iter()
-        // Chat models and embedders, as ollama lists both. A reranker is
-        // left out: ollama has no such model, and a chat UI offering one
-        // would only invite a chat it refuses.
-        .filter(|s| s.task() != mummu::registry::Task::Rerank)
+        // Chat models and embedders, as ollama lists both. A reranker or a
+        // voice model is left out: ollama has no such model, and a chat UI
+        // offering one would only invite a chat it refuses.
+        .filter(|s| matches!(s.task(), mummu::registry::Task::Generate | mummu::registry::Task::Embed))
         .filter(|s| engine::is_installed(s, &root))
         .map(|s| model_entry(s, &root))
         .collect();
@@ -325,11 +325,13 @@ struct NameRequest {
 /// and [`engine::thinks`] read the same places a request is served from.
 /// An embedder reports "embedding" alone, as ollama does for `all-minilm`;
 /// it cannot chat, so "completion" would only invite a chat that fails. A
-/// reranker has no ollama word, so it gets its own.
+/// reranker or a voice model has no ollama word, so it gets its own.
 fn capabilities(spec: &ModelSpec, root: &Path) -> Vec<&'static str> {
     match spec.task() {
         mummu::registry::Task::Embed => return vec!["embedding"],
         mummu::registry::Task::Rerank => return vec!["rerank"],
+        mummu::registry::Task::Transcribe => return vec!["transcription"],
+        mummu::registry::Task::Speak => return vec!["speech"],
         mummu::registry::Task::Generate => {}
     }
     let mut caps = vec!["completion"];
@@ -1609,11 +1611,20 @@ mod tests {
         root
     }
 
-    fn catalog_spec(name: &str) -> ModelSpec {
-        mummu::registry::catalog()
-            .into_iter()
-            .find(|s| s.name == name)
-            .unwrap_or_else(|| panic!("{name} is in the catalog"))
+    /// A spec of `architecture`, in the catalogue's GGUF form.
+    fn spec_of(architecture: Architecture) -> ModelSpec {
+        let mut spec = mummu::registry::catalog().into_iter().find(|s| s.gguf_path(Path::new("")).is_some()).expect("a GGUF entry");
+        spec.name = format!("{architecture:?}").to_lowercase();
+        spec.architecture = architecture;
+        spec
+    }
+
+    /// The catalogue, and a spec of every other family a header can name.
+    fn specs() -> Vec<ModelSpec> {
+        use Architecture::{Lfm2, MiniLm, Qwen2, Qwen3, Qwen3Embed, Qwen3Rerank, Qwen35};
+        let mut out = mummu::registry::catalog();
+        out.extend([Qwen2, Qwen3, Qwen35, Lfm2, MiniLm, Qwen3Embed, Qwen3Rerank].map(spec_of));
+        out
     }
 
     fn a_plan_for(spec: ModelSpec, root: &Path) -> RunPlan {
@@ -1670,8 +1681,7 @@ mod tests {
     }
 
     /// The hard-coded `["completion"]` this replaced told every client the
-    /// same thing about every model. Each family's answer is pinned here,
-    /// for every catalog entry, in the strings and order real ollama uses
+    /// same thing about every model. Each family's answer is pinned here, in the strings and order real ollama uses
     /// (checked 2026-09-21 against ollama's `server/images.go` and its
     /// registry: qwen2.5 → completion, tools; qwen3 → completion, tools,
     /// thinking; qwen3.5 → completion, vision, tools, thinking; all-minilm →
@@ -1679,7 +1689,7 @@ mod tests {
     #[test]
     fn show_reports_what_a_request_to_each_catalog_model_gets() {
         let root = scratch_root("caps");
-        for spec in mummu::registry::catalog() {
+        for spec in specs() {
             let expected: &[&str] = match spec.architecture {
                 // LFM2's Pythonic calls are read back like Hermes ones, in
                 // both builds (see `engine::preserved_tokens`).
@@ -1689,7 +1699,11 @@ mod tests {
                 Architecture::Olmoe => &["completion"],
                 Architecture::MiniLm | Architecture::Qwen3Embed => &["embedding"],
                 Architecture::Qwen3Rerank => &["rerank"],
-                Architecture::Other | Architecture::Embedder => unreachable!("only for found models"),
+                // Its own file says the rest, once it is on disk.
+                Architecture::Other => &["completion"],
+                Architecture::Transcriber => &["transcription"],
+                Architecture::Speaker => &["speech"],
+                Architecture::Embedder => unreachable!("only for found models"),
             };
             assert_eq!(capabilities(&spec, &root), expected, "{}", spec.name);
         }
@@ -1724,8 +1738,8 @@ mod tests {
     #[test]
     fn an_mmproj_is_vision_only_beside_a_model_of_its_width() {
         let root = scratch_root("vision");
-        for (name, arch, hidden) in [("qwen3.5-2b", "qwen35", 2048), ("qwen2.5-1.5b-instruct-q4km", "qwen2", 1536)] {
-            let spec = catalog_spec(name);
+        for (family, arch, hidden) in [(Architecture::Qwen35, "qwen35", 2048), (Architecture::Qwen2, "qwen2", 1536)] {
+            let spec = spec_of(family);
             let weights = spec.gguf_path(&root).expect("a GGUF entry");
             std::fs::create_dir_all(weights.parent().expect("model dir")).expect("model dir");
             let keys = ["block_count", "embedding_length", "attention.head_count"].map(|k| format!("{arch}.{k}"));
@@ -1734,16 +1748,18 @@ mod tests {
             std::fs::write(weights.with_file_name("mmproj-F16.gguf"), tower).expect("mmproj");
         }
         assert_eq!(
-            capabilities(&catalog_spec("qwen3.5-2b"), &root),
+            capabilities(&spec_of(Architecture::Qwen35), &root),
             ["completion", "vision", "tools", "thinking"],
             "ollama's own list for qwen3.5, in its order"
         );
         assert_eq!(
-            capabilities(&catalog_spec("qwen2.5-1.5b-instruct-q4km"), &root),
+            capabilities(&spec_of(Architecture::Qwen2), &root),
             ["completion", "tools"]
         );
         // The same Qwen3.5 without its tower is text-only.
-        assert!(!capabilities(&catalog_spec("qwen3.5-2b-q8"), &root).contains(&"vision"));
+        let mut bare = spec_of(Architecture::Qwen35);
+        bare.name.push_str("-bare");
+        assert!(!capabilities(&bare, &root).contains(&"vision"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1754,13 +1770,13 @@ mod tests {
     #[test]
     fn tools_are_advertised_exactly_where_a_request_may_carry_them() {
         let root = scratch_root("offer");
-        for spec in mummu::registry::catalog() {
+        for spec in specs() {
             if spec.task() != mummu::registry::Task::Generate {
                 continue; // not chat-servable: `plan` never gets this far
             }
             let name = spec.name.clone();
             let advertised = capabilities(&spec, &root).contains(&"tools");
-            let mut p = a_plan_for(spec, &root);
+            let mut p = a_plan_for(spec.clone(), &root);
             match offer_tools(&mut p, &name, weather_tool()) {
                 Ok(()) => {
                     assert!(advertised, "{name} took tools /api/show does not advertise");
@@ -1773,7 +1789,7 @@ mod tests {
                 }
             }
             // No tools is never a refusal.
-            let mut p = a_plan_for(catalog_spec(&name), &root);
+            let mut p = a_plan_for(spec, &root);
             assert!(offer_tools(&mut p, &name, Vec::new()).is_ok(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -2523,7 +2539,7 @@ mod tests {
     fn thinking_is_advertised_exactly_where_a_request_may_ask_to_see_it() {
         let root = scratch_root("think");
         let (mut accepted, mut refused) = (0, 0);
-        for spec in mummu::registry::catalog() {
+        for spec in specs() {
             if spec.task() != mummu::registry::Task::Generate {
                 continue; // not chat-servable: `plan` never gets this far
             }

@@ -77,7 +77,7 @@ crate::flex::elementwise::simd! {
     /// Unpacks the `NR` output rows from `o0` of `w` into `panel`.
     fn fill_panel(panel: &mut Panel, w: &KQuantWeight, o0: usize) {
         let (nb, ns) = (w.inp / QK, subs(w.kind));
-        let (rb, bb) = (w.row_bytes(), w.kind.block_bytes());
+        let bb = w.kind.block_bytes();
         let q6 = w.kind == Kind::Q6K;
         let mut u = Unpacked { q: [0; QK], sc: [0; 16], mn: [0; 8], d: 0.0, dmin: 0.0 };
         for o in 0..NR {
@@ -98,7 +98,7 @@ crate::flex::elementwise::simd! {
                 }
                 continue;
             }
-            let row = &w.bytes[(o0 + o) * rb..(o0 + o + 1) * rb];
+            let row = w.row(o0 + o);
             for b in 0..nb {
                 unpack(w.kind, &row[b * bb..(b + 1) * bb], &mut u);
                 let add = if q6 { 32 } else { 0 };
@@ -831,7 +831,9 @@ mod tests {
                 x[..256].iter_mut().for_each(|v| *v = 0.0);
                 let a = Acts::quantize(kind, &x, m, inp);
                 let mut want = vec![0f32; m * out];
-                super::super::rows_generic(&w, &a, 0, out, &mut |r, o, v| want[r * out + o] = v);
+                // The panels hold what 8 bits make of the rows, the row
+                // kernels' first part.
+                super::super::rows_generic(&w, &a, 0, out, &mut |r, o, v| if r < m { want[r * out + o] = v });
                 let scale = want.iter().fold(1f32, |acc, v| acc.max(v.abs()));
                 let mut ba = BlockActs::default();
                 ba.fill(kind, &x, m, inp);

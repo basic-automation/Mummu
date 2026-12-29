@@ -585,7 +585,7 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// on other devices. v12 (v11 is another branch's): `weights-precision`
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
-/// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
+/// settings were new limits.
 /// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
@@ -1071,10 +1071,16 @@ fn knobs_key(id: &str) -> String {
     format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint())
 }
 
+/// Saved picks as the knobs are now ([`crate::flex::switches::still_offered`]).
+fn offered(picks: &mut [(String, usize)]) {
+    picks.iter_mut().for_each(|(n, s)| *s = crate::flex::switches::still_offered(n, *s));
+}
+
 /// The picks saved under `id`, unless they are known to have been timed on
 /// another device than `on` (empty: any).
 fn saved_knobs(id: &str, on: &str) -> Option<KnobCache> {
-    let c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    let mut c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    offered(&mut c.picks);
     (on.is_empty() || c.on.is_empty() || c.on == on).then_some(c)
 }
 
@@ -1250,6 +1256,10 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // What a tune that was stopped had settled: the search goes on behind it.
     let partial = format!("{key}-partial");
     let stopped = crate::persist::read(&partial).and_then(|s| serde_json::from_str::<Partial>(&s).ok()).filter(|p| p.on == on);
+    let stopped = stopped.map(|mut p| {
+        offered(&mut p.picks);
+        p
+    });
     // One on a guessed placement is where to start on the timed one.
     let stopped = stopped.and_then(|p| {
         if elsewhere(&p.guess, &now) {
@@ -1700,6 +1710,8 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
         self.id.clone()
     }
     fn run_sample(&self) -> Result<Output, String> {
+        // Timed as a request for the best token runs; judged on every logit.
+        let _best = crate::models::BestOnly::carry(!crate::flex::switches::judging());
         self.sample.run(self.model, &self.device)
     }
     fn run_affected(&self) -> Result<(), String> {
@@ -1775,20 +1787,6 @@ pub const LM_SAMPLE_STEPS: usize = 49;
 /// Keep-fractions the FFN router knob steps through (setting 0 exact).
 pub const FFN_KEEP_STEPS: [f32; 7] = [1.0, 0.97, 0.94, 0.9, 0.85, 0.8, 0.7];
 
-/// Gate sample strides the FFN router-sample knob steps through (setting 0
-/// the whole gate, exact routing): the router estimates each unit's gate
-/// energy from `1/stride` of its gate ([`crate::nn::ExpertPool::set_probe_stride`]).
-pub const FFN_PROBE_STEPS: [usize; 4] = [1, 2, 4, 8];
-
-/// The FFN router's gate-sample knob over `pool` (views of whole layers).
-#[must_use]
-pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len(), raced_inside: false },
-        Box::new(move |s| pool.set_probe_stride(FFN_PROBE_STEPS[s.min(FFN_PROBE_STEPS.len() - 1)])),
-    )
-}
-
 /// The shared FFN-router knob over `pool`.
 #[must_use]
 pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
@@ -1827,8 +1825,8 @@ fn graph_key(id: &str, split: bool, device: &burn::tensor::Device) -> String {
 /// If that was the card, it is moved to the card's own, and stays final.
 fn part_shared_picks(id: &str) {
     let shared = format!("graph-{id}");
-    // Every host is offered this one, no card is.
-    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n == "host-vnni-limit");
+    // Every host is offered one of these, no card is.
+    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n.starts_with("host-"));
     let Some(c) = saved_knobs(&shared, "").filter(|c| c.on.is_empty() && !hosts(c)) else { return };
     let card = format!("graph-{id}-card");
     if saved_knobs(&card, "").is_none()
@@ -1842,20 +1840,11 @@ fn part_shared_picks(id: &str) {
     }
 }
 
-/// Units per layer a converted dense FFN is clustered into before its
-/// keep-fraction is tuned (whole quant blocks; keep-all is unchanged).
-pub const GRAPH_CLUSTERS: usize = 32;
-
-/// Tune a graph-runner language model (every converted dense model: qwen2,
-/// qwen3, lfm2, …): its converted FFNs are clustered
-/// ([`crate::onboard::moe::partition`], persisted per weights id — keep-all
-/// still runs each layer whole, bit-identical), then every knob
-/// [`pool_knobs`] offers for the pool is tuned through the standard text
-/// judge, then speculation's lossy acceptance
+/// Tune a language model's graph: every knob it is offered ([`graph_knobs`])
+/// through the standard text judge, then speculation's lossy acceptance
 /// ([`crate::spec::tune_acceptance`]) and lazy verify head
 /// ([`crate::spec::tune_lazy_head`]). What each of them loses comes out of
-/// one budget ([`crate::ledger`]). A graph without a converted pool has
-/// no knobs to tune.
+/// one budget ([`crate::ledger`]).
 ///
 /// # Errors
 /// The sample fails.
@@ -3213,11 +3202,9 @@ fn tune_graph_knobs(
 /// - native k-quant weights, float linears: their precision;
 /// - work on the host: its kernels' switches, the fused recurrence only with
 ///   a `DeltaNet`;
-/// - routed layers: their pool's ([`pool_knobs`], with the top-k);
-/// - dense layers: their pool's, clustered first so that a keep-fraction has
-///   units to drop.
+/// - routed layers: their pool's ([`pool_knobs`], with the top-k).
 pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &burn::tensor::Device) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    use crate::onboard::{Block, moe};
+    use crate::onboard::Block;
     // Precision first: the other knobs then race on the weights that will
     // actually run. Float linears (an f32 / bf16 checkpoint's) may go to Q8
     // or Q4 at load, judged like any lossy knob; those of a file that stores
@@ -3242,24 +3229,6 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
     if let Some((pool, k)) = routed {
         knobs.extend(pool_knobs(&pool, Some(k), device));
     }
-    // Clusters are whole quant blocks: an FFN that is not made of them stays
-    // one unit per layer. So does one of native k-quant blocks: they are only
-    // read whole ([`crate::nn::kquant::Site::forward_ranges`]), so a part of
-    // the layer takes as long as all of it, and choosing it comes on top.
-    let blocks = |w: &crate::nn::ExpertWeights| {
-        if [&w.gate, &w.up, &w.down].iter().any(|p| crate::nn::kquant::site(&p.id).is_some()) {
-            return false;
-        }
-        let width = w.gate.val().dims()[1];
-        width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
-    };
-    // Once: a graph whose knobs are raced again has its clusters.
-    if moe::ffn_pool(graph).is_some_and(|p| p.experts_per_layer() == 1 && p.num_layers() > 0 && (0..p.num_layers()).all(|l| matches!(&p.always(l)[..], [a] if blocks(&a.weights)))) {
-        moe::partition(graph, id, GRAPH_CLUSTERS);
-    }
-    if let Some(pool) = moe::ffn_pool(graph) {
-        knobs.extend(pool_knobs(&pool, None, device));
-    }
     knobs
 }
 
@@ -3282,8 +3251,8 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
 ///
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
 ///   accelerator, where the routing runs;
-/// - pools with more than one unit per layer on the dense path: the
-///   router's keep-fraction (lossy);
+/// - a speech model's sequence layers, with more than one expert each: the
+///   keep-fraction (lossy);
 ///
 /// Every lossy setting is judged by the model's own sample through the
 /// standard judge ([`Output::acceptable`]); nothing bypasses it.
@@ -3303,9 +3272,6 @@ pub fn pool_knobs(
         }
         None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => {
             knobs.push(ffn_router_knob(Arc::clone(pool)));
-            if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1 && pool.get(l, 0).view_ranges().is_some()) {
-                knobs.push(ffn_probe_knob(Arc::clone(pool)));
-            }
         }
         None => {}
     }
@@ -4240,6 +4206,30 @@ mod knob_tests {
         }
     }
 
+    /// The integer tensor cores were setting 3 of `gpu-prefill-half`. A tune
+    /// that chose them, finished or stopped, runs at setting 2, and nothing
+    /// is raced again for it.
+    #[test]
+    fn a_saved_choice_of_the_integer_cores_is_not_used() {
+        let level = |m: &HalfArm| crate::flex::switches::scoped(Some(Arc::clone(&m.profile)), crate::flex::switches::lossy_prefill);
+        let key = knobs_key("half-arm");
+        let picks = |k: &str| format!("\"picks\":[[\"gpu-prefill-half\",3]{k}],\"busy\":false,\"on\":\"\"");
+        crate::persist::write(&key, &format!("{{\"state\":null,\"loss\":0.001,{}}}", picks(",[\"k\",1]")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "the saved picks");
+        assert_eq!(level(&m), 2);
+        assert_eq!(cached_pick("half-arm", "gpu-prefill-half"), Some(2));
+        crate::persist::remove(&key);
+        crate::persist::write(&format!("{key}-partial"), &format!("{{{}}}", picks("")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "a stopped tune");
+        assert_eq!(level(&m), 2);
+        // Nor by whoever sets it past what is offered.
+        (m.half.1)(3);
+        assert_eq!(level(&m), 2);
+        crate::persist::remove(&key);
+    }
+
     /// Three knobs no setting of which is worth it; says which were tried,
     /// and is stopped when it comes to `stop_at`.
     struct Stopped {
@@ -4789,6 +4779,33 @@ mod knob_tests {
         assert!(!pool_priority_normal(0.080, 0.100));
     }
 
+    /// The two-pass output layer is timed as a request for the best token
+    /// runs it and judged on the one pass's logits, which is what every
+    /// other choice made with it on is judged on too.
+    #[test]
+    fn a_two_pass_head_is_timed_and_never_judged_by() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let mut toy = crate::onboard::toys::Toy::plain();
+        (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
+        let stored = crate::disk::Stored::open_gguf(&toy.file(true), &device).unwrap();
+        let g = &stored.graph;
+        let sample = Arc::new(LmSample::new(vec![3, 1, 4], 4));
+        let m = LmKnobs::new(g, "two-pass-toy".into(), sample, device.clone(), Vec::new(), (Ledger::of("two-pass-toy", &device), ledger::KNOBS));
+        let same = |a: &Output, b: &Output| a.ppl_loss(b).is_none_or(|l| l == (0.0, 0.0)) && a.distance(b) == 0.0;
+        let base = m.run_sample().unwrap();
+        crate::flex::switches::two_pass_head_knob(&g.host).1(1);
+        assert!(same(&crate::flex::switches::judged(|| m.run_sample()).unwrap(), &base));
+        // Another test may be judging, which all of the process sees.
+        use crate::flex::switches::judging;
+        let timed = (0..100).find_map(|_| {
+            let free = !judging();
+            let out = m.run_sample().unwrap();
+            (free && !judging()).then_some(out)
+        });
+        assert!(timed.is_none_or(|t| !same(&t, &base)), "the race times two passes");
+    }
+
     #[test]
     fn graph_knobs_offer_the_host_switches_on_the_host_only() {
         let cpu = crate::backend::cpu_device();
@@ -4796,9 +4813,8 @@ mod knob_tests {
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
         assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
-        let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
-        let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
-        assert!(l < t, "the limit is raced before twin vs i8");
+        assert!(!names.contains(&"host-vnni-limit".to_string()), "no limit to what the packed kernels may round: they round twice");
+        assert!(!names.contains(&"host-twin-gemv".to_string()), "a twin is another rounding of the weight, not a kernel for it");
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
@@ -4944,7 +4960,7 @@ mod device_tests {
     /// once a timing has put them elsewhere, they are raced there. Minutes on
     /// a busy machine, so it is not among those every merge runs (`gpu_`).
     #[test]
-    #[ignore = "needs MUMMU_GGUF_PATH and a CUDA card"]
+    #[ignore = "needs MUMMU_OLMOE_GGUF and a CUDA card"]
     #[cfg(feature = "cuda")]
     fn settings_are_raced_in_slices_on_a_guessed_placement() {
         use crate::onboard::place::{self, Patience};
@@ -4959,7 +4975,7 @@ mod device_tests {
         }
         let over = || END.lock().unwrap().is_some_and(|t| Instant::now() >= t);
         let _restore = Restore(KNOB_LIMIT.replace(Duration::from_secs(10)));
-        let path = std::path::PathBuf::from(std::env::var("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+        let path = std::path::PathBuf::from(std::env::var("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
         let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
         let id = format!("sliced-{}", std::process::id());
         let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the model loads");
@@ -5024,7 +5040,7 @@ mod device_tests {
 
         // Quiet at last, and with more room.
         LOAD.set(Some(0.0));
-        place::limit(g, 1000 << 20);
+        place::limit(g, 1500 << 20);
         place::look_again(g);
         assert!(place::retime(g, &|| false), "timed");
         let timed = place::whereabouts(g);
@@ -5174,7 +5190,7 @@ mod device_tests {
     fn a_shared_entry_goes_to_the_device_it_was_timed_on() {
         let (host, card) = (|id: &str| knobs_key(&format!("graph-{id}")), |id: &str| knobs_key(&format!("graph-{id}-card")));
         let save = |key: &str, knob: &str| crate::persist::write(key, &format!("{{\"state\":null,\"picks\":[[\"weights-precision\",1],[\"{knob}\",0]],\"busy\":false,\"loss\":0.0}}"));
-        save(&host("shared-host"), "host-vnni-limit");
+        save(&host("shared-host"), "host-prefill-int");
         part_shared_picks("shared-host");
         assert!(crate::persist::read(&host("shared-host")).is_some() && crate::persist::read(&card("shared-host")).is_none());
         save(&host("shared-card"), "gpu-prefill-half");

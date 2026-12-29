@@ -4,13 +4,17 @@ A minimal HTTP server + single-page chat UI over [mummu](../mummu). axum on
 a multi-threaded tokio runtime, one resident model per backend, streamed
 completions over SSE (or a WebSocket, for proxies that cut long responses).
 
+**It serves only mixtures of experts.** A dense model is refused by name wherever it comes from (the
+catalog, the models folder, an Ollama import), and listed under `refused` in `/api/models`: it must
+be converted to a mixture first. There is no dense path in mummu, and none may be added.
+
 ## Endpoints
 
 | Method | Path          | What                                              |
 | ------ | ------------- | ------------------------------------------------- |
 | GET    | `/`           | the embedded chat UI                              |
 | GET    | `/api/health` | device policy + GPU adapter inventory             |
-| GET    | `/api/models` | the registry catalog with `installed` flags       |
+| GET    | `/api/models` | the registry catalog with `installed` flags: `models` (chat), `retrieval`, `voice` |
 | POST   | `/api/pull`   | `{"model": name}` — download, SSE progress frames |
 | POST   | `/api/chat`   | messages + options — SSE `delta`/`done` frames    |
 | POST   | `/api/unload` | drop the resident model (frees VRAM/RAM)          |
@@ -44,7 +48,7 @@ model directory (which also holds the multi-precision `.mummu` pack).
 
 ```json
 {
-  "model": "qwen3-0.6b",
+  "model": "olmoe-1b-7b-0125-instruct-q4km",
   "messages": [{"role": "user", "content": "hi"}],
   "options": {"temperature": 0.7, "top_p": 0.9, "top_k": 64, "seed": 1, "max_tokens": 512}
 }
@@ -62,74 +66,26 @@ Every option is optional; `temperature: 0` is exact greedy. Roles are
 | `MUMMU_MODELS_DIR` | `./models`     | model cache root (registry layout)          |
 | `MUMMU_BACKEND`    | unset (auto)   | `cuda` \| `wgpu` \| `cpu`; auto = wgpu probe |
 | `MUMMU_FORCE_CPU`  | unset          | `1` forces the CPU backend (wins over all)  |
-| `MUMMU_QUANT`      | unset (off)    | starting quant policy `q8` \| `q4` for the fit planner (qwen35 + OLMoE GGUFs); the planner escalates from here to fit |
+| `MUMMU_QUANT`      | unset (off)    | starting quant policy `q8` \| `q4` for a GGUF's trunk |
 
 Auto policy is mummu's runtime probe: GPU (wgpu — Vulkan/DX12/Metal, no CUDA
 toolchain) when a hardware adapter is present, else CPU (burn-flex). The
 `cuda` backend exists only in `--features cuda` builds and is never picked
 automatically.
 
-**Fit planner.** For GGUF models of the quantizable families (qwen35, OLMoE)
-every request is planned: resident bytes are estimated from the GGUF header
-under each quant policy, and the first `(backend, policy)` that fits wins —
-the preferred backend first (Off→Q8→Q4 from the `MUMMU_QUANT` start), then
-the CPU with the same ladder; Q4-on-wgpu is never planned. That is how one
-server keeps a 2B on CUDA at f32 and loads a 27B as `Cpu @ Q4`. Every fit
-check is logged.
+**Where a model runs.** There is nothing to set. A model starts on the preferred backend, and
+`mummu::onboard::place` decides part by part (each trunk part, each expert) which device holds it and
+at which precision, from what the card has free, what the parts cost on each device and which experts
+the requests use. What does not fit stays on the host. It looks again after each request and while
+idle, so a co-tenant that grows on the card pushes parts home and one that leaves gets them back.
 
-**`.mummu` pack (P9 stage 3).** The first load of a qwen35 / OLMoE GGUF
-imports it **once** into `<model dir>/pack`: every tensor — and every MoE
+**`.mummu` pack (P9 stage 3).** A GGUF can be
+imported **once** into `<model dir>/pack`: every tensor — and every MoE
 expert separately — at every level (`q4.bin`, `q8.bin`, `f16.bin`,
 `f32.bin`, block-32 scales, burn's canonical quantized layout), so later
-loads are a copy at whatever level the planner picked, never a
+loads are a copy at whatever level placement picks, never a
 re-quantization. Pre-import with `cargo run --release --example pack-import
 -- <model.gguf> <model dir>/pack`. The import is atomic (temp dir + rename).
-
-**Dense models tier too (P9 stage 3c).** A dense qwen35 pack gets its
-FFNs **partitioned** into neuron clusters on import (or on first load of an
-older pack) — exact, the neurons are only reordered in place, so the dense
-loader is unchanged — and the same planner then places clusters: a local
-slab on the main backend at the planned level, the rest on the other
-devices at theirs (`tiers: N FFN clusters on cpu @ Q8 …`). Every cluster
-always runs, so this is the same model. **Skipping** clusters per token
-(gate-energy router, training-free) is a separate, opt-in, *measured*
-trade that `mummu::auto` makes: the pool's keep-fraction is a knob judged
-on the model's own sample by the standard text judge and kept only when it
-is measurably faster (`pack-calibrate` still writes its skip table for
-analysis). Packing, expert tiers and the disk cache are likewise automatic.
-
-**Tiered experts (P9 stage 3b).** For an MoE pack the experts are not all
-loaded onto one backend at one level: `mummu::tier::plan_tiers` places each
-expert on a device (CPU, and the wgpu/CUDA GPU when present) at the
-precision that device runs best — f32 first on the GPU, int8/int4 on the
-CPU — within each device's budget after the trunk, hottest experts first.
-Every request's routing hits feed a smoothed hotness; after each request
-the plan is recomputed and up to 16 experts are **hot-swapped** between
-tiers on a background thread (the pack makes every level available
-instantly). Placement and every re-tier are logged; `/api/ps` still reports
-the model's main backend. Host memory is one pool: before the experts load,
-the server checks `MemAvailable` against the worst-case CPU tier (every
-expert at int8) plus slack and **evicts another model from the CPU slot**
-if that is what it takes — a resident 27B plus a tiered OLMoE once tripped
-the Docker VM's OOM killer.
-
-**Live placement (dense qwen35 packs).** There is no GPU budget to set. Which
-device each layer runs on, and at what precision each of its parts is stored
-there, is solved jointly (`mummu::mix::joint`) from measurements: every
-device's streaming rate at every level it can run (timed at load, under the
-machine's real contention), the card's capacity `total − guard(ambient)`
-where ambient is everything on the card that is not this process and the
-guard is a tracked quantile envelope of it, the state the request's own
-context needs, and a working-set residual measured after every generation.
-The placement is re-solved before every request — a long context or an image
-makes room first, so it cannot OOM the card — and every 5 s while idle: a
-co-tenant that grows pushes layers to the host now, and one that leaves gets
-them back once the saving over the last hour's traffic pays for re-reading
-them (`placement repair|improve: …` lines). A vision tower is only held on
-the card while images are being served. The old `MUMMU_GPU_BUDGET_GB`,
-`MUMMU_ACTIVATION_RESERVE_GB`, `MUMMU_VRAM_GUARD_GB`, `MUMMU_CTX`,
-`MUMMU_LAYER_PREFIX`, `MUMMU_HOST_LAYERS` and `MUMMU_VRAM_LIVE_BUDGET` are
-gone; a set `MUMMU_GPU_BUDGET_GB` is reported as ignored.
 
 ## Embedding
 

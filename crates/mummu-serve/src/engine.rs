@@ -588,8 +588,7 @@ pub fn resident_dirs() -> Vec<std::path::PathBuf> {
 }
 
 /// Load the model and leave its graph tuned: the one path of every served
-/// model. Where its weights come from depends on the file alone
-/// ([`disk::wants_pack`]), never on the architecture.
+/// model.
 fn load_any(
     spec: &ModelSpec,
     models_root: &Path,
@@ -619,10 +618,7 @@ fn load_any(
                 .get("tokenizer.ggml.eot_token_id")
                 .and_then(mummu::gguf::GgufValue::as_u64)
                 .and_then(|id| u32::try_from(id).ok());
-            // A pack is made from one file; a split set runs as it is.
-            let packed = f.shard_count() == 1 && disk::wants_pack(&f);
             drop(f);
-            let pack = if packed { Some(ensure_pack(&dir, &path, spec)?) } else { None };
             let id = mummu::auto::file_id(&path);
             placement::loading(&id, backend);
             // The residency baseline, from the sample cache and NOT from the
@@ -630,12 +626,9 @@ fn load_any(
             // card's `nvmlDeviceGetMemoryInfo` parks for seconds — see
             // `status::vram_baseline`.
             let before = crate::status::vram_baseline(RESIDENCY_BASELINE_BUDGET);
-            // Either file, the library decides what of it an accelerator
-            // holds once the whole graph is known (`mummu::onboard::place`).
-            let lm = match pack {
-                Some(pack) => Stored::open_pack(&pack, &id, device)?,
-                None => Stored::open_gguf(&path, device)?,
-            };
+            // The library decides what of it an accelerator holds once the
+            // whole graph is known (`mummu::onboard::place`).
+            let lm = Stored::open_gguf(&path, device)?;
             if let Some(planned) = mummu::onboard::place::held(&lm.graph) {
                 certify_residency(backend, planned, before);
             }
@@ -644,8 +637,9 @@ fn load_any(
     };
     let ends = spec.file.as_ref().and_then(|f| turn_end(f, &tokenizer));
     for id in eot.into_iter().chain(ends) {
-        if !lm.graph.eos.contains(&id) {
-            lm.graph.eos.push(id);
+        if !lm.graph.eos().contains(&id) {
+            let all = [lm.graph.eos(), &[id]].concat();
+            lm.graph.set_eos(all);
         }
     }
     let prompt = tokenizer
@@ -675,8 +669,8 @@ fn load_any(
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
     // weight read, which is where a split model's token goes.
-    if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
-        lm.graph.static_on.store(true, SeqCst);
+    if lm.graph.leaves(device) {
+        lm.graph.static_on().store(true, SeqCst);
         racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
@@ -799,6 +793,9 @@ fn template(arch: Architecture) -> Result<Template, String> {
         Architecture::Qwen3Rerank => {
             return Err("a reranker — not chat-servable (use /v1/rerank)".into());
         }
+        Architecture::Transcriber | Architecture::Speaker => {
+            return Err("a voice model — not chat-servable (this server has no endpoint for speech)".into());
+        }
     })
 }
 
@@ -812,6 +809,10 @@ pub fn not_chat_servable(spec: &ModelSpec) -> String {
         ),
         mummu::registry::Task::Rerank => format!(
             "{} is a reranker — not chat-servable; use /v1/rerank",
+            spec.name
+        ),
+        mummu::registry::Task::Transcribe | mummu::registry::Task::Speak => format!(
+            "{} is a voice model — not chat-servable; this server has no endpoint for speech",
             spec.name
         ),
         mummu::registry::Task::Generate => format!("{} is a chat model", spec.name),
@@ -1416,113 +1417,6 @@ fn residency_suspect_line(planned: u64, observed: u64, label: &str) -> String {
         gib(planned),
         gib(observed),
     )
-}
-
-/// The `.mummu` pack beside a GGUF (`<model dir>/pack`, under Mummu's
-/// managed models dir), importing it on first use. Mummu manages it: every
-/// level is stored (q2 only for a ternary source) so placement can pick any.
-/// A pack made from another file, one that was in the folder before, is not
-/// this one's and is set aside ([`mummu::pack::find`]).
-/// Errors if the import fails.
-fn ensure_pack(
-    model_dir: &Path,
-    gguf_path: &Path,
-    spec: &ModelSpec,
-) -> Result<std::path::PathBuf, String> {
-    use mummu::pack::Precision;
-    let precisions = Precision::ALL.to_vec();
-    if let Some(pack_dir) = mummu::pack::find(model_dir, gguf_path)? {
-        // A ternary model's pack imported before the native level existed
-        // gains it in place, once (~6.5 GB appended for the 27B, instead of
-        // a 44 GB re-import). `add_ternary_level` decides from the pack's
-        // header copy, so other models never touch their GGUF here.
-        if precisions.contains(&Precision::Q2) {
-            let started = Instant::now();
-            let added = mummu::pack::add_ternary_level(&pack_dir, gguf_path, |i, n, name| {
-                if i % 32 == 0 {
-                    eprintln!("[mummu-serve] native ternary level {i}/{n} ({name})");
-                }
-            })?;
-            if added > 0 {
-                eprintln!(
-                    "[mummu-serve] native ternary level added to {} tensors of {} in {:.0}s",
-                    added,
-                    spec.name,
-                    started.elapsed().as_secs_f32()
-                );
-            }
-        }
-        return Ok(pack_dir);
-    }
-    eprintln!(
-        "[mummu-serve] importing {} to a .mummu pack ({precisions:?}) in {} — one-time",
-        spec.name,
-        model_dir.display()
-    );
-    let started = Instant::now();
-    let header = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
-    let trunk = disk::trunk_layers(&header)?;
-    // Bytes per tensor index, as a prefix sum, while the header is still
-    // open. `import_gguf` reports (index, total, name) and the numbers it
-    // reports were already going to the log as percentages — this is what
-    // carries them to the BAR as well, with a rate and an ETA, because a
-    // percentage in a log line 20 lines back is not what the person watching
-    // an empty bubble is looking at. One vector of ~851 u64s, built once.
-    let import_bytes: Vec<u64> = header
-        .tensors
-        .iter()
-        .scan(0u64, |acc, t| {
-            let before = *acc;
-            *acc += t.byte_len();
-            Some(before)
-        })
-        .collect();
-    let import_total: u64 = header
-        .tensors
-        .iter()
-        .map(mummu::gguf::GgufTensorInfo::byte_len)
-        .sum();
-    drop(header);
-    // Import into a temp dir, then rename — a crash mid-import never leaves
-    // a half pack that `is_pack` would accept.
-    let tmp = model_dir.join("pack.importing");
-    let _ = std::fs::remove_dir_all(&tmp);
-    let mut last_pct = usize::MAX;
-    // Its own counted phase, not part of `loading`: the import walks every
-    // tensor in the FILE, while the load that follows reads only the ones the
-    // plan places. Measured on qwen3.5-2b-q8 this phase is 58 s against the
-    // counted load pass's 6 s, and it used to report `loading, done 0,
-    // total 0` for all of it.
-    mummu::progress::begin(
-        mummu::progress::Phase::Importing,
-        import_bytes.len() as u64,
-        mummu::progress::Unit::Tensors,
-    );
-    mummu::pack::import_gguf(gguf_path, &tmp, &precisions, &|t| disk::import_action(t, trunk), |i, n, name| {
-        // `i` is the tensor about to be read, so `i` are done and the prefix
-        // sum at `i` is what has come off the disk.
-        mummu::progress::advance(i as u64, import_bytes.get(i).copied().unwrap_or(0));
-        let pct = i * 100 / n.max(1);
-        if pct != last_pct && pct % 5 == 0 {
-            last_pct = pct;
-            eprintln!("[mummu-serve] pack import {pct}% ({name})");
-        }
-    })?;
-    // The callback fires BEFORE each tensor, so the last one it reported was
-    // n-1 of n. Complete the count rather than leaving the bar one tensor
-    // short of a phase that is over.
-    mummu::progress::advance(import_bytes.len() as u64, import_total);
-    let pack_dir = mummu::pack::make_current(&tmp, model_dir)?;
-    eprintln!(
-        "[mummu-serve] pack ready in {:.0}s: {}",
-        started.elapsed().as_secs_f32(),
-        pack_dir.display()
-    );
-    // The one-time phases are done and the load's own counted pass has not
-    // begun. Uncounted `loading` (an honest sweep) beats leaving a finished
-    // count standing under a label nothing is working on.
-    mummu::progress::phase(mummu::progress::Phase::Loading);
-    Ok(pack_dir)
 }
 
 /// Where and how one model will run: the P6-lite fit decision.
@@ -2661,7 +2555,7 @@ fn encode_images(
     if req.images.is_empty() {
         return Ok(Vec::new());
     }
-    if !takes_images(req.spec, req.models_root, m.lm.graph.hidden) {
+    if !takes_images(req.spec, req.models_root, m.lm.graph.width()) {
         return Err(format!(
             "{} has no vision tower for its width beside its weights and cannot take images",
             req.spec.name
@@ -2982,6 +2876,7 @@ mod plan_fit_tests {
             format: WeightFormat::Gguf {
                 file: "missing.gguf".into(),
             },
+            files: Vec::new(),
             disk_bytes_estimate: 0,
             file: None,
         };

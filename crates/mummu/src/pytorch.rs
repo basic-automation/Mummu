@@ -21,7 +21,7 @@ pub struct Entry {
     /// `None`: not a float (a buffer of indices).
     pub dtype: Option<GgmlType>,
     /// Read from the file each time it is asked for.
-    data: Arc<dyn Fn() -> Result<TensorData, String> + Send + Sync>,
+    pub(crate) data: Arc<dyn Fn() -> Result<TensorData, String> + Send + Sync>,
 }
 
 impl Entry {

@@ -1,5 +1,4 @@
-//! Graph-runner parity with the hand-written forwards, state rollback, and
-//! the dense→MoE split's exactness.
+//! Graph-runner parity with the hand-written forwards, and state rollback.
 
 use burn::tensor::Tensor;
 
@@ -97,52 +96,9 @@ fn finalize_moves_last_reads_and_clones_the_rest() {
 
 #[test]
 fn finalize_rejects_a_read_before_write() {
-    let mut g = Graph::new(super::Modality::CausalLm, 4, 4, Vec::new());
+    let mut g = Graph::new(super::ir::Modality::CausalLm, 4, 4, Vec::new());
     g.push(Block::Add, &[0, 1], 0, Origin::Exact);
     assert!(g.finalize().unwrap_err().contains("before any write"));
-}
-
-/// Keep-all through the expert pool is BIT-exact with the dense FFN (the
-/// whole layer runs fused): logits identical to the hand-written forward,
-/// before and after clustering into views.
-#[test]
-fn keep_all_is_bit_exact_with_the_dense_ffn() {
-    let device = crate::backend::cpu_device();
-    let mut g = Toy::plain().graph(&device);
-    let first = Toy::plain().graph(&device);
-    let r = Reference(&first);
-    let prompt = [3u32, 14, 15, 9, 26];
-    let exact = |g: &Graph| {
-        let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
-        let a = host(r.forward(&prompt, 0, &mut ca, &device));
-        let b = host(g.forward(&prompt, 0, &mut cb, &device));
-        crate::flex::assert_same(&a, &b, "prefill logits");
-        let a = host(r.forward(&[42], 5, &mut ca, &device));
-        let b = host(g.forward(&[42], 5, &mut cb, &device));
-        crate::flex::assert_same(&a, &b, "decode logits");
-    };
-    exact(&g);
-    super::moe::partition(&mut g, "", 2);
-    let pool = super::moe::pool(&g).unwrap();
-    assert_eq!(pool.experts_per_layer(), 2);
-    exact(&g);
-}
-
-/// A lossy keep-fraction routes over the cluster views and still runs.
-#[test]
-fn lossy_keep_routes_over_views() {
-    let device = crate::backend::cpu_device();
-    let mut g = Toy::plain().graph(&device);
-    super::moe::partition(&mut g, "", 4);
-    let pool = super::moe::pool(&g).unwrap();
-    // Every view at keep 1.0 without the fused path = the dense sum
-    // (numerically, not bitwise).
-    pool.set_keep_fraction(0.7);
-    let mut c = g.new_cache();
-    let v = host(g.forward(&[3, 4, 5], 0, &mut c, &device));
-    assert!(v.iter().all(|x| x.is_finite()));
-    let (computed, offered) = pool.take_dense_rows();
-    assert!(computed <= offered && offered > 0, "the router saw rows ({computed}/{offered})");
 }
 
 /// Static-vs-dynamic parity for any graph: prefill `prompt` into `cache`
@@ -190,18 +146,30 @@ fn static_step_logits_equal_the_dynamic_forward() {
     let g = Toy::plain().graph(&device);
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(g.static_ok(&device));
-    assert!(g.static_capturable(&device), "plain attention + FFN capture");
     let worst = static_parity(&g, g.fresh_cache(), &[3, 14, 15, 9, 26], &[42, 7, 1, 33]);
     eprintln!("static vs dynamic: worst |Δlogit| {worst:e}");
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
 
-/// A real language model (`MUMMU_GGUF_PATH`) against the plain forward:
+/// A decoder that attends to a memory has the same static step.
+#[test]
+fn a_decoder_over_a_memory_steps_statically_as_it_does_dynamically() {
+    let device = crate::backend::cpu_device();
+    let g = Toy::halves()[1].graph(&device);
+    let memory: Vec<f32> = (0u8..=255).cycle().take(16 * 64).enumerate().map(|(i, v)| (f32::from(v) - 128.0) / 128.0 * if i % 3 == 0 { 1.0 } else { -0.5 }).collect();
+    let memory = Tensor::<3>::from_data(burn::tensor::TensorData::new(memory, [1, 16, 64]), &device);
+    let mut cache = g.fresh_cache();
+    g.set_memory(&mut cache, &memory);
+    let worst = static_parity(&g, cache, &[3, 14, 15], &[42, 7, 1, 33]);
+    assert!(worst < 1e-4, "static logits drift {worst}");
+}
+
+/// A real language model (`MUMMU_OLMOE_GGUF`) against the plain forward:
 /// a prompt and greedy steps fed from its argmax.
 #[test]
-#[ignore = "needs MUMMU_GGUF_PATH (any language model)"]
+#[ignore = "needs MUMMU_OLMOE_GGUF (a mixture)"]
 fn real_graph_matches_the_plain_forward() {
-    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
     let device = crate::backend::cpu_device();
     let g = super::open(&path, &device).unwrap();
     let r = Reference(&g);
@@ -398,7 +366,10 @@ fn a_rejected_two_pass_head_leaves_no_copy() {
     let head = g.nodes.iter().find_map(|n| if let Block::Head(Head::Linear(l)) = &n.block { Some(l.weight.clone()) } else { None }).expect("a head of its own");
     assert!(coarse::fits(&head) && !coarse::held(&head));
     let knob = crate::flex::switches::two_pass_head_knob(&g.host).1;
-    let run = || drop(host(g.forward(&[3, 1, 4], 0, &mut g.new_cache(), &device)));
+    let run = || {
+        let _best = crate::models::BestOnly::carry(true);
+        drop(host(g.forward(&[3, 1, 4], 0, &mut g.new_cache(), &device)));
+    };
     knob(1);
     run();
     g.settle_head();
@@ -408,4 +379,106 @@ fn a_rejected_two_pass_head_leaves_no_copy() {
     assert!(coarse::held(&head), "between two arms of a race it stays");
     g.settle_head();
     assert!(!coarse::held(&head), "rejected: freed");
+}
+
+/// A model that keeps every row of logits it hands over, and whether it was
+/// one of a pass that asked for all of them (one that verifies drafts).
+struct Overheard<'a> {
+    graph: &'a super::Graph,
+    rows: std::sync::Mutex<Vec<(bool, Vec<f32>)>>,
+}
+
+impl Overheard<'_> {
+    fn keep(&self, y: burn::tensor::Tensor<2>) -> burn::tensor::Tensor<2> {
+        let vocab = y.dims()[1];
+        let all = crate::models::AllRows::active();
+        self.rows.lock().unwrap().extend(host(y.clone()).chunks(vocab).map(|r| (all, r.to_vec())));
+        y
+    }
+}
+
+impl crate::models::CausalLm for Overheard<'_> {
+    type Cache = <super::Graph as crate::models::CausalLm>::Cache;
+
+    fn new_cache(&self) -> Self::Cache {
+        self.graph.new_cache()
+    }
+    fn is_eos(&self, _: u32) -> bool {
+        false
+    }
+    fn forward(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) -> burn::tensor::Tensor<2> {
+        self.keep(self.graph.forward(ids, past, cache, device))
+    }
+    fn forward_advance(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) {
+        self.graph.forward_advance(ids, past, cache, device);
+    }
+}
+
+/// The output layer runs in two passes only for a request that reads the best
+/// token alone; that one gets the token one pass says. Everything else, a
+/// forward nobody said anything about included, gets the one pass's logits.
+#[test]
+fn only_the_best_token_is_worth_two_passes() {
+    use crate::decode::{SamplerOptions, generate_loop, speculative_loop_with};
+    use crate::spec::Mode;
+    struct Any;
+    impl crate::constrain::Constraint for Any {
+        fn allows(&self, _: u32) -> bool {
+            true
+        }
+        fn accept(&mut self, _: u32) {}
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+    let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = crate::backend::cpu_device();
+    let mut toy = Toy::plain();
+    (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
+    let stored = crate::disk::Stored::open_gguf(&toy.file(true), &device).unwrap();
+    let g = &stored.graph;
+    assert!(g.two_pass_head_fits());
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    // Repeats, so that prompt lookup has something to draft.
+    let prompt = [3u32, 4, 5, 6, 7, 3, 4, 5, 6, 7, 3, 4];
+    let go = |_: u32| std::ops::ControlFlow::Continue(());
+    let ask = |two: bool, opts: &SamplerOptions, constrained: bool, accept: usize| {
+        crate::flex::switches::two_pass_head_knob(&g.host).1(usize::from(two));
+        let m = Overheard { graph: g, rows: std::sync::Mutex::new(Vec::new()) };
+        let plain = {
+            let (mut cache, mut any) = (m.new_cache(), Any);
+            let c = constrained.then_some(&mut any as &mut dyn crate::constrain::Constraint);
+            let step = |ids: &[u32], past: usize, _: bool| Some(m.forward(ids, past, &mut cache, &device));
+            rt.block_on(generate_loop(step, &prompt, 60, opts, |_| false, go, c)).unwrap().ids
+        };
+        let drafted = if constrained { Vec::new() } else { rt.block_on(speculative_loop_with(&m, &prompt, 60, opts, &device, go, Mode::Fixed(2), Some(accept))).unwrap().ids };
+        (plain, drafted, m.rows.into_inner().unwrap())
+    };
+    let greedy = SamplerOptions::greedy();
+    let warm = |top_k| SamplerOptions { temperature: 0.8, top_p: 0.9, top_k, seed: 7 };
+    let (one, two) = (ask(false, &greedy, false, 0), ask(true, &greedy, false, 0));
+    assert_eq!((&one.0, &one.1), (&two.0, &two.1), "the same tokens");
+    assert_eq!(one.2.len(), two.2.len());
+    assert!(one.2.iter().zip(&two.2).all(|(a, b)| a.1 != b.1), "every row of a greedy request takes two passes");
+    for (what, opts, constrained, accept) in [
+        ("sampling", warm(1024), false, 0),
+        ("sampling of few", warm(1), false, 0),
+        ("a grammar", greedy.clone(), true, 0),
+        ("sampling under a grammar", warm(40), true, 0),
+    ] {
+        assert!(ask(false, &opts, constrained, accept) == ask(true, &opts, constrained, accept), "{what} reads one pass's logits");
+    }
+    // Drafts kept by their probability: the rows that say it are one pass's.
+    let last = crate::spec::ACCEPT_STEPS.len() - 1;
+    let (one, two) = (ask(false, &greedy, false, last), ask(true, &greedy, false, last));
+    assert_eq!((one.0, one.1), (two.0, two.1));
+    let verified = |rows: Vec<(bool, Vec<f32>)>| rows.into_iter().filter(|r| r.0).collect::<Vec<_>>();
+    let (one, two) = (verified(one.2), verified(two.2));
+    assert!(!one.is_empty() && one == two, "{} rows verify drafts", one.len());
+    // A caller that says nothing: one pass, for the last row and for all.
+    let quiet = |two: bool| {
+        crate::flex::switches::two_pass_head_knob(&g.host).1(usize::from(two));
+        (host(g.forward(&prompt, 0, &mut g.new_cache(), &device)), host(g.forward_rows(&prompt, 0, &mut g.new_cache(), &device)))
+    };
+    assert!(quiet(false) == quiet(true));
 }

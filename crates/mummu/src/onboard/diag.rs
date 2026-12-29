@@ -1,6 +1,5 @@
 //! Graph-wide diagnostics, all switched by `MUMMU_TRACE` (see
-//! [`crate::trace`]): `graph`, `layer`, `teacher=<dir>`, `pool`,
-//! `residual`, `lookahead`. What used to live inside individual models'
+//! [`crate::trace`]): `graph`, `layer`, `teacher=<dir>`, `pool`. What used to live inside individual models'
 //! private forwards, available to every graph.
 
 use burn::tensor::{Device, Tensor};
@@ -96,76 +95,5 @@ impl PoolTrace {
             mib(self.start.1),
             mib(self.peak.1),
         );
-    }
-}
-
-/// Residual-geometry probe on? (`MUMMU_TRACE=residual`).
-pub fn residual_probe() -> bool {
-    crate::trace::on("residual")
-}
-
-/// Radial lookahead verify on? (`MUMMU_TRACE=lookahead`).
-pub fn lookahead_verify() -> bool {
-    crate::trace::on("lookahead")
-}
-
-fn sum(t: Tensor<3>) -> f32 {
-    t.sum().into_data().convert::<f32>().try_to_vec::<f32>().map_or(f32::NAN, |v| v[0])
-}
-
-/// Residual-geometry probe: the radial split
-/// `N(a+b) = alpha*N(a) + rstd(a+b)*(g.*b_perp)` is exact, so lookahead's
-/// commit-mode viability is the size of `b_perp` against `a` — measured,
-/// not argued. `a` is the local prefix `x + ffn`, `remote` the late piece.
-pub fn residual_probe_report(layer: usize, a: Tensor<3>, remote: &Tensor<3>) {
-    let dot = sum(a.clone().mul(remote.clone()));
-    let na2 = sum(a.clone().mul(a));
-    let nb2 = sum(remote.clone().mul(remote.clone()));
-    if na2 > 0.0 {
-        let sigma = 1.0 + dot / na2;
-        let bperp2 = (nb2 - dot * dot / na2).max(0.0);
-        let twice_dot = 2.0 * dot;
-        let alpha = sigma * (na2 / (na2 + nb2 + twice_dot).max(1e-12)).sqrt();
-        eprintln!(
-            "[residual-probe] layer={layer} b_over_a={:.4} bperp_over_a={:.4} alpha_minus_1={:+.5}",
-            (nb2 / na2).sqrt(),
-            (bperp2 / na2).sqrt(),
-            alpha - 1.0,
-        );
-    }
-}
-
-/// Lookahead verify tally: per verified layer, the cosine of the
-/// speculative next-FFN input (computed on the local prefix while the
-/// remote FFN drained) against the exact one.
-#[derive(Default)]
-pub struct LookaheadTally {
-    pub n: usize,
-    pub worst_cos: f64,
-    pub sum_cos: f64,
-}
-
-impl LookaheadTally {
-    pub fn add(&mut self, spec: &Tensor<3>, exact: &Tensor<3>) {
-        let dot = f64::from(sum(spec.clone().mul(exact.clone())));
-        let na = f64::from(sum(spec.clone().mul(spec.clone()))).sqrt();
-        let nb = f64::from(sum(exact.clone().mul(exact.clone()))).sqrt();
-        let c = dot / (na * nb).max(1e-30);
-        if self.n == 0 || c < self.worst_cos {
-            self.worst_cos = c;
-        }
-        self.n += 1;
-        self.sum_cos += c;
-    }
-
-    pub fn report(&self) {
-        if self.n > 0 {
-            eprintln!(
-                "[lookahead-verify] {} layers: mean cos {:.6}, worst {:.6}",
-                self.n,
-                self.sum_cos / self.n as f64,
-                self.worst_cos
-            );
-        }
     }
 }

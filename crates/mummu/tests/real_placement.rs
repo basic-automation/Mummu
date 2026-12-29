@@ -1,10 +1,10 @@
-//! Placement on a real model and a real card: a trunk (and its experts) that
+//! Placement on a real mixture and a real card: a trunk (and its experts) that
 //! may take only part of the card gives the same answer, follows a room that
 //! shrinks and grows between requests, makes room for a long prompt, and
 //! gives every byte back.
 //!
 //! ```text
-//! MUMMU_GGUF_PATH=model.gguf cargo test -p mummu --release --features cuda \
+//! MUMMU_OLMOE_GGUF=olmoe-*.gguf cargo test -p mummu --release --features cuda \
 //!   --test real_placement -- --ignored --nocapture
 //! ```
 
@@ -107,9 +107,9 @@ impl Drop for Forget {
 }
 
 #[test]
-#[ignore = "needs MUMMU_GGUF_PATH and a CUDA card"]
+#[ignore = "needs MUMMU_OLMOE_GGUF and a CUDA card"]
 fn a_placement_follows_the_room() {
-    let path = std::path::PathBuf::from(std::env::var("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+    let path = std::path::PathBuf::from(std::env::var("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
     let (host, card) = (mummu::backend::cpu_device(), mummu::backend::cuda_device());
     let id = mummu::auto::file_id(&path);
     let ids: Vec<u32> = (0..64u32).map(|i| 1000 + i * 37 % 5000).collect();

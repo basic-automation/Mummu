@@ -8,7 +8,7 @@
 //! Decode is bound by memory, and an integrated GPU reads the same memory as
 //! the CPU, so its speed alone says nothing: the question is whether it adds
 //! to a busy CPU or takes from it. Every arm runs over the same weights: all
-//! rows of a dense model's layers, or 8 experts a layer that change every
+//! 8 experts a layer that change every
 //! step, so nothing is answered from a cache.
 //!
 //! - The host runs [`KQuantWeight::matmul`] on a decode team, as a graph does.
@@ -149,6 +149,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                     let _ = writeln!(s, "    a{k} += xd[db + {k}u] * d * f32(i{k});");
                 }
             }
+            Kind::Q40 | Kind::Q50 => unimplemented!("not measured here"),
             Kind::Q80 => {
                 s += "    let bo = p.w0 + row * p.row + b * 34u; let o = bo >> 2u; let odd = (bo & 2u) != 0u;\n";
                 for i in 0..9 {
@@ -405,20 +406,20 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
     fn arena(f: &GgufFile, memory: impl FnOnce(usize) -> memmap2::MmapMut) -> Arena {
         const MOST: usize = 2 << 30;
         let mut groups: std::collections::BTreeMap<usize, Vec<(Kind, usize, usize, Blocks)>> = std::collections::BTreeMap::new();
-        let experts = f.tensors.iter().any(|t| t.name.contains("_exps."));
-        let layers = f.tensors.iter().filter(|t| t.name.contains(if experts { "gate_exps." } else { "ffn_gate." })).count().max(1);
+        let layers = f.tensors.iter().filter(|t| t.name.contains("gate_exps.")).count();
+        assert!(layers > 0, "{} holds no experts: only mixtures of experts run", f.path.display());
         let mut per = usize::MAX;
-        for t in f.tensors.iter().filter(|t| t.name.starts_with("blk.") && t.dims.len() == if experts { 3 } else { 2 } && (!experts || t.name.contains("_exps."))) {
+        for t in f.tensors.iter().filter(|t| t.name.starts_with("blk.") && t.dims.len() == 3 && t.name.contains("_exps.")) {
             let Some(kind) = Kind::of(t.dtype) else { continue };
             let blk: usize = t.name.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
-            let n = if experts { t.dims[2] as usize } else { 1 };
+            let n = t.dims[2] as usize;
             let bytes = inp * out / kind.block() * kind.block_bytes();
             let all = f.tensor_mapped(&t.name).expect("mapped");
             per = per.min(n);
             for e in 0..n {
                 // Weights that do not fit: the first experts of every layer.
-                if experts && (e + 1) * bytes * 3 * layers > MOST {
+                if (e + 1) * bytes * 3 * layers > MOST {
                     per = per.min(e);
                     break;
                 }
@@ -443,11 +444,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
         let map = Arc::new(map.make_read_only().expect("read only"));
         let at = meta.iter().map(|m| m.3.start).collect();
         let weights = meta.into_iter().map(|(k, inp, out, r)| KQuantWeight::new(k, out, inp, Blocks::Mapped(Arc::clone(&map), r)).expect("blocks")).collect();
-        let steps = if experts {
-            (0..per / EXPERTS).map(|s| of.values().flat_map(|l| l[s * EXPERTS..(s + 1) * EXPERTS].iter().flatten().copied()).collect()).collect()
-        } else {
-            vec![of.into_values().flatten().flatten().collect()]
-        };
+        let steps = (0..per / EXPERTS).map(|s| of.values().flat_map(|l| l[s * EXPERTS..(s + 1) * EXPERTS].iter().flatten().copied()).collect()).collect();
         Arena { map, weights, at, steps }
     }
 

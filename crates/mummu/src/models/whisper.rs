@@ -49,10 +49,13 @@ fn f32s<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 }
 
 impl Whisper {
-    /// Load `dir/{config.json, model.safetensors, tokenizer.json}`.
+    /// Load `dir/{config.json, tokenizer.json}` and the model: the one GGUF
+    /// in `dir` when there is one (both halves in one file,
+    /// [`crate::onboard::onboard_pair_gguf`]), else its safetensors.
     ///
     /// # Errors
-    /// A file is missing or malformed, or the checkpoint doesn't fit.
+    /// A file is missing or malformed, more than one GGUF, or the checkpoint
+    /// doesn't fit.
     pub fn load(dir: &Path, device: &Device) -> Result<Self, ImportError> {
         let parse = |file: std::path::PathBuf, reason: String| ImportError::Parse { file, reason };
         let cfg_path = required_file(dir, "config.json")?;
@@ -60,7 +63,10 @@ impl Whisper {
         let config: WhisperConfig = serde_json::from_slice(&bytes).map_err(|e| parse(cfg_path, e.to_string()))?;
         let tok_path = required_file(dir, "tokenizer.json")?;
         let tokenizer = tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| parse(tok_path, e.to_string()))?;
-        let (encoder, decoder) = crate::onboard::onboard_pair(dir, device)?;
+        let (encoder, decoder) = match model_gguf(dir)? {
+            Some(path) => crate::onboard::onboard_pair_gguf(&path, device).map_err(|reason| parse(path, reason))?,
+            None => crate::onboard::onboard_pair(dir, device)?,
+        };
         let mel_filters = mel_filters(config.num_mel_bins);
         Ok(Self { config, encoder, decoder, tokenizer, device: device.clone(), mel_filters })
     }
@@ -140,6 +146,22 @@ impl Whisper {
     }
 }
 
+/// The GGUF in `dir`, if it has one.
+fn model_gguf(dir: &Path) -> Result<Option<std::path::PathBuf>, ImportError> {
+    let read = |e: std::io::Error| ImportError::Parse { file: dir.to_path_buf(), reason: e.to_string() };
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(read)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .collect();
+    found.sort();
+    match found.len() {
+        0 | 1 => Ok(found.pop()),
+        _ => Err(ImportError::Parse { file: dir.to_path_buf(), reason: format!("{} GGUF files, one model is loaded: {found:?}", found.len()) }),
+    }
+}
+
 /// `log softmax(logits)[i]`.
 fn log_softmax_at(logits: &[f32], i: usize) -> f32 {
     let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -214,90 +236,82 @@ fn pick(logits: &[f32], c: &WhisperConfig, first: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::mel::{SAMPLE_RATE, resample};
 
-    /// The checkpoint (`whisper_dir`) against the plain forward: encoder
-    /// output and the logits of every greedy step, over a vowel-like signal.
+    /// A converted Whisper (a GGUF of both halves with experts, beside its
+    /// `config.json` and `tokenizer.json`: `MUMMU_WHISPER_MOE_DIR`) transcribes
+    /// the clips `MUMMU_WHISPER_PCM_DIR/<id>.f32` (16 kHz f32le), each id of
+    /// `MUMMU_WHISPER_TRANSCRIPTS` (`[{id, text}]`) once. Prints the word
+    /// error rate over all their words; `MUMMU_WHISPER_WANT_WER` (percent),
+    /// when set, is what it must be within `MUMMU_WHISPER_WITHIN` (default
+    /// 0.1) points of. `MUMMU_WHISPER_DEVICE=cuda` runs the rest on the card.
+    /// Loads as floats (nothing packed) unless `MUMMU_WHISPER_AS_STORED` is set.
     #[test]
-    fn the_graphs_run_as_the_plain_forward() {
-        use crate::onboard::reference::Reference;
-        let Some(dir) = crate::eval::whisper_dir() else {
-            eprintln!("skipped: no whisper checkpoint");
+    #[ignore = "needs a converted Whisper and LibriSpeech clips"]
+    fn a_converted_whisper_transcribes_as_the_whole_model() {
+        let var = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+        let (Some(dir), Some(pcm), Some(refs)) = (var("MUMMU_WHISPER_MOE_DIR"), var("MUMMU_WHISPER_PCM_DIR"), var("MUMMU_WHISPER_TRANSCRIPTS")) else {
+            eprintln!("skipped: MUMMU_WHISPER_MOE_DIR, MUMMU_WHISPER_PCM_DIR and MUMMU_WHISPER_TRANSCRIPTS say where");
             return;
         };
-        let pcm: Vec<f32> = (0..3 * SAMPLE_RATE as usize)
-            .map(|i| {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let tone = |hz: f32| (std::f32::consts::TAU * hz * t).sin();
-                (t * 3.0 * std::f32::consts::PI).sin().abs() * (0.3 * tone(140.0) + 0.2 * tone(700.0) + 0.1 * tone(1200.0))
-            })
-            .collect();
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let memory = Reference(&w.encoder).encode(&[], Some(w.mel(&pcm)), &w.device);
-        let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        let enc = apart(&f32s(memory.clone()), &f32s(w.encode(&pcm)));
-        let mut steps = Vec::new();
-        let ids = w.decode_with(&pcm, None, 64, |l| steps.push(l.to_vec())).0;
-        let mut cache = w.decoder.fresh_cache();
-        w.decoder.set_memory(&mut cache, &memory);
-        let (mut new, mut past, mut worst) = (w.prompt(), 0, 0f32);
-        for (i, got) in steps.iter().enumerate() {
-            use crate::models::CausalLm;
-            let want = f32s(Reference(&w.decoder).forward(&new, past, &mut cache, &w.device));
-            worst = worst.max(apart(&want, got) / want.iter().fold(1f32, |m, v| m.max(v.abs())));
-            assert_eq!(pick(&want, &w.config, i == 0), ids.get(i).copied().unwrap_or(w.config.eos_token_id), "step {i}");
-            past += new.len();
-            new = ids.get(i).map(|&i| vec![i]).unwrap_or_default();
+        let device = match std::env::var("MUMMU_WHISPER_DEVICE").as_deref() {
+            #[cfg(feature = "cuda")]
+            Ok("cuda") => crate::backend::cuda_device(),
+            Ok("cpu") | Err(_) => crate::backend::cpu_device(),
+            Ok(other) => panic!("MUMMU_WHISPER_DEVICE {other}: cpu or cuda"),
+        };
+        // As floats unless MUMMU_WHISPER_AS_STORED: nothing is packed, so no
+        // quantized host shortcut (host-vnni-limit, host-twin-gemv) runs.
+        let floats = std::env::var_os("MUMMU_WHISPER_AS_STORED").is_none();
+        let t0 = std::time::Instant::now();
+        let load = || Whisper::load(&dir, &device).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let w = if floats { crate::import::with_float_load(load) } else { load() };
+        eprintln!("loaded {} in {:.1} s", if floats { "as floats" } else { "as stored" }, t0.elapsed().as_secs_f64());
+        for (half, g) in [("encoder", &w.encoder), ("decoder", &w.decoder)] {
+            if let Some(pool) = crate::onboard::moe::pool(g) {
+                let on = (0..pool.num_layers()).filter(|&l| pool.bank(l).is_some()).count();
+                eprintln!("{half}: experts of {on} of {} rows resident on the run device", pool.num_layers());
+            }
         }
-        eprintln!("whisper: encoder apart by {enc:.1e}, logits by {worst:.1e} of their peak over {} steps", steps.len());
-        assert!(steps.len() > 1 && enc < 1e-2 && worst < 1e-4, "encoder {enc}, logits {worst}");
+        let all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let (mut errors, mut words, mut clips) = (0f64, 0usize, 0usize);
+        let t0 = std::time::Instant::now();
+        for clip in &all {
+            let id = clip["id"].as_str().unwrap();
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let text = clip["text"].as_str().unwrap();
+            let bytes = std::fs::read(pcm.join(format!("{id}.f32"))).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let heard = w.transcribe(&samples).unwrap();
+            let n = crate::eval::normalize_words(text).len();
+            #[allow(clippy::cast_precision_loss)]
+            let e = crate::eval::wer(text, &heard) * n as f64;
+            if e > 0.0 {
+                eprintln!("{id}: {e} of {n} words\n  said:  {text}\n  heard: {heard}");
+            }
+            errors += e;
+            words += n;
+            clips += 1;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rate = 100.0 * errors / words as f64;
+        println!("word error rate {rate:.2}% ({errors} errors over {words} words of {clips} clips) in {:.1} s on {device:?}", t0.elapsed().as_secs_f64());
+        if let Some(want) = std::env::var("MUMMU_WHISPER_WANT_WER").ok().and_then(|v| v.parse::<f64>().ok()) {
+            let within = std::env::var("MUMMU_WHISPER_WITHIN").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.1);
+            assert!((rate - want).abs() <= within, "{rate:.2}% against {want}%");
+        }
     }
 
-    /// The decoder graph's static step (cross-attention memory and causal
-    /// self-attention per slot, sliced positions gathered per slot) equals
-    /// its dynamic decode. Needs a checkpoint.
+    /// The checkpoints of this family are dense: one that is here is refused.
     #[test]
-    fn decoder_static_step_matches_dynamic() {
+    fn a_dense_checkpoint_is_refused() {
         let Some(dir) = crate::eval::whisper_dir() else {
             eprintln!("skipped: no whisper checkpoint");
             return;
         };
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let pcm: Vec<f32> = (0..SAMPLE_RATE as usize).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
-        let memory = w.encode(&pcm);
-        let dec = &w.decoder;
-        let mut cache = dec.fresh_cache();
-        dec.set_memory(&mut cache, &memory);
-        let worst = crate::onboard::tests::static_parity(dec, cache, &[50258, 50259, 50359], &[50363, 400, 401, 402]);
-        eprintln!("whisper decoder static vs dynamic: {worst:e}");
-        assert!(worst < 1e-4, "static vs dynamic {worst}");
-    }
-
-    /// Transcribes a Kokoro clip of a Tang sentence. Needs the checkpoint
-    /// (`MUMMU_WHISPER_DIR` or a known location, see [`crate::eval`]), a
-    /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP`, and its text in a sidecar
-    /// `.txt` next to it (`clip-s1.f32` → `clip-s1.txt`); skips otherwise.
-    #[test]
-    fn transcribes_a_kokoro_clip() {
-        let (Some(dir), Some(clip)) = (crate::eval::whisper_dir(), std::env::var_os("MUMMU_WHISPER_CLIP")) else {
-            eprintln!("skipped: no whisper checkpoint / MUMMU_WHISPER_CLIP");
-            return;
-        };
-        let sidecar = std::path::Path::new(&clip).with_extension("txt");
-        let Ok(want) = std::fs::read_to_string(&sidecar) else {
-            eprintln!("skipped: no clip text at {}", sidecar.display());
-            return;
-        };
-        let want = want.trim();
-        let pcm: Vec<f32> = std::fs::read(&clip)
-            .expect("clip")
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let text = w.transcribe(&resample(&pcm, 24_000, SAMPLE_RATE)).expect("transcribe");
-        eprintln!("transcript: {text:?}");
-        let wer = crate::eval::wer(want, &text);
-        assert!(wer <= 0.25, "WER {wer:.2} for {text:?}");
+        let e = Whisper::load(&dir, &crate::backend::cpu_device()).err().expect("refused").to_string();
+        assert!(e.contains("must be converted to a mixture of experts first"), "{e}");
     }
 }

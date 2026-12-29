@@ -17,24 +17,35 @@
 //! dim K** (note: the device format groups along N; this host format is its
 //! own quantization, produced by [`PackedQ4::from_f32`]), stored
 //! offset-binary (`stored = q + 8`, `q ∈ [-7, 7]`, so `stored ∈ [1, 15]`).
-//! Activations are quantized per 32-element group of K to i8:
-//! `x[k] = sx(g)·qx[k] + ε`, `|ε| ≤ sx(g)/2`. Then
+//! Activations are quantized per 32-element group of K, twice ([`Q8Acts`]):
+//! to i8, then what that left to i8 again. In steps of the second part
+//! `x[k] = sx(g)·qx[k] + ε`, `|ε| ≤ sx(g)/2`, `|qx| ≤ 127·254 + 127`. Then
 //!
 //! ```text
 //! y[n] = Σ_g sw(n,g)·sx(g)·( Σ_{k∈g} stored[k,n]·qx[k]  −  8·Σ_{k∈g} qx[k] )
 //! ```
 //!
-//! Both inner sums are `vpdpbusd` (u8 × i8 → i32) dots — the second against
-//! a constant all-8 vector — and the kernel subtracts them **in the integer
-//! domain**, per lane, before anything touches f32. That ordering is
-//! load-bearing: the offset part (`8·Σqx`) is routinely a thousand times the
-//! true dot, and an f32 accumulator that carries it to a final correction
+//! The first inner sum is two `vpdpbusd` (u8 × i8 → i32) dots, one per part,
+//! put together as `254·first + second`; the second does not depend on the
+//! weights and is summed once per activation row. The kernel subtracts it
+//! **in the integer domain**, per lane, before anything touches f32. That
+//! ordering is load-bearing: the offset part is routinely a thousand times
+//! the true dot, and an f32 accumulator that carries it to a final correction
 //! loses ~5e-4 of the answer to cancellation (measured; the first cut of
 //! this kernel did exactly that). Subtracted as i32 it is exact: per-lane
-//! magnitudes stay ≤ `4·15·127 = 7620 ≪ 2³¹`, a lane never accumulates more
-//! than one group, and the difference is the true `Σ q·qx ≤ 4·7·127`. The
-//! only approximation in the whole path is ε — bounded, and checked by the
-//! auto-dispatch below.
+//! magnitudes stay ≤ `4·15·32385 < 2²¹`, a lane never accumulates more than
+//! one group, and a whole group's difference is `≤ 32·7·32385 < 2²³`, which
+//! f32 holds exactly.
+//!
+//! One rounding was not enough. A single value of 14 beside values of 0.05
+//! takes the whole i8 range, the others become 0 or ±1, and a gate on the
+//! row's mean relative error never saw it: the error is the same few steps
+//! in every group, so one group with an outlier vanishes among the rest
+//! (LFM2.5: answers off by up to 2.3 in log-probability, no row stopped at
+//! any limit). With two parts there is nothing to gate.
+//! The second part costs little: one row streams at the memory's speed either
+//! way (as fast as plain floats would), and 8 rows at once run about twice as
+//! fast as floats do.
 //!
 //! ## Storage layout (the second 2×)
 //!
@@ -51,20 +62,10 @@
 //! horizontal sum happens **once per row**, never per block.
 //!
 //! Scales are f16, one per (row, group), in a separate contiguous array.
-//!
-//! ## Exactness dispatch
-//!
-//! [`gemv_q4n_auto`] estimates the activation-quantization error budget per
-//! call (`ε` is the only error) and routes pathological activation
-//! distributions — a group whose magnitude is dominated by one outlier
-//! quantizes the other 31 elements to noise — to [`gemv_q4n_f32`], the
-//! exact-in-f32 path over the same packed bytes. The dispatch decision is
-//! logged (throttled) so a model that keeps falling off the fast path is
-//! visible, per the SPEC 1 contract.
 
 use super::elementwise::simd;
 use half::f16;
-use mummu_num::{f32_from_i32, f32_from_usize, f64_from_usize, narrow, trunc_i8, trunc_i32};
+use mummu_num::{f32_from_i32, f32_from_usize, trunc_i32};
 use rayon::prelude::*;
 
 /// Quantization group width along K. Matches the repo-wide block width so
@@ -270,10 +271,8 @@ impl PackedQ4 {
 
     /// Evaluate output rows `n0..n1` against one activation vector,
     /// writing into `out` — the tile evaluator for the bounded head.
-    /// `integer` selects the VNNI/scalar quantized path (the caller has
-    /// already applied the quality dispatch); otherwise the exact-f32
-    /// path over the same packed bytes. Row results are IDENTICAL to what
-    /// [`gemv_q4n_auto`] computes for those rows under the same dispatch.
+    /// Row results are IDENTICAL to what [`gemv_q4n_auto`] computes for
+    /// those rows.
     ///
     /// # Panics
     /// If the row range is not `n0 <= n1 <= self.n`, if `out.len() != n1 - n0`,
@@ -284,21 +283,15 @@ impl PackedQ4 {
         n0: usize,
         n1: usize,
         acts: &Q8Acts,
-        x: &[f32],
-        integer: bool,
         out: &mut [f32],
     ) {
         assert!(n0 <= n1 && n1 <= self.n, "row range");
         assert_eq!(out.len(), n1 - n0, "output length");
-        assert_eq!(acts.qs.len(), self.k, "activation length");
+        assert_eq!(acts.len(), self.k, "activation length");
         let mut combined = vec![0.0f32; self.groups()];
         for (n, out) in (n0..n1).zip(out) {
-            *out = if integer {
-                combine_scales(self.row_scales(n), &acts.scales, None, &mut combined);
-                row_int(self.row_qs(n), &acts.qs, &combined, None)
-            } else {
-                row_f32(self.row_qs(n), self.row_scales(n), x, None)
-            };
+            combine_scales(self.row_scales(n), &acts.scales, None, &mut combined);
+            *out = row_int(self.row_qs(n), acts, &combined, None);
         }
     }
 }
@@ -349,18 +342,61 @@ fn unpack_row(packed: &[u8], row_q: &mut [u8]) {
 // Activation quantization
 // ---------------------------------------------------------------------------
 
-/// One activation vector quantized per 32-group of K: `x[k] ≈ sx(g)·qx[k]`.
+/// Steps of the second part of a value to one of the first: what rounding to
+/// the first leaves is at most half a step of it, 127 of these.
+const PARTS: i32 = 254;
+
+/// One activation vector quantized per 32-group of K, twice: to 8 bits, then
+/// what that left to 8 bits of its own,
+/// `x[k] ≈ scale(g) · (PARTS · q[k] + left[k])`.
+///
+/// One rounding is not enough: a group with one large value loses the values
+/// beside it, and a group cannot say how much they matter.
 ///
 /// Built once per (token, projection input) and shared by every output row.
 pub struct Q8Acts {
-    /// i8 values, natural k order.
-    qs: Vec<i8>,
-    /// Per-group scale `sx(g) = max|x in g| / 127` (1.0 for an all-zero group).
+    /// The first parts, natural k order.
+    q: Vec<i8>,
+    /// The second parts.
+    left: Vec<i8>,
+    /// Per-group step of the second part, `max|x in g| / 127 / PARTS` (1.0
+    /// for an all-zero group): no value is off by more than half of it.
     scales: Vec<f32>,
-    /// Predicted mean relative quantization error of the whole vector:
-    /// `Σ_g 32·(sx(g)/2) / Σ_k |x[k]|`. ~1/254 ≈ 0.004 for well-behaved
-    /// activations; large values flag outlier-dominated groups.
-    pub quality: f32,
+    /// What the stored nibbles' offset of 8 adds to each i32 lane of each
+    /// whole chunk ([`row_dot_vnni`]).
+    offsets: Vec<[i32; 16]>,
+}
+
+simd! {
+    /// Both parts of `x`, whole groups, the groups' steps and the chunks'
+    /// offsets.
+    fn quantize_groups(x: &[f32], q: &mut [i8], left: &mut [i8], scales: &mut [f32], offsets: &mut [[i32; 16]]) {
+        let parts = q.as_chunks_mut::<GROUP>().0.iter_mut().zip(left.as_chunks_mut::<GROUP>().0);
+        for ((x, (q, left)), step) in x.as_chunks::<GROUP>().0.iter().zip(parts).zip(scales) {
+            let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            if amax == 0.0 {
+                continue;
+            }
+            let scale = amax / 127.0;
+            let (inv, fine) = (1.0 / scale, PARTS as f32 / scale);
+            for i in 0..GROUP {
+                let first = (x[i] * inv).round_ties_even().clamp(-127.0, 127.0);
+                let rest = first.mul_add(-scale, x[i]);
+                q[i] = first as i8;
+                left[i] = (rest * fine).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+            *step = scale / PARTS as f32;
+        }
+        let parts = q.as_chunks::<CHUNK>().0.iter().zip(left.as_chunks::<CHUNK>().0);
+        for (offset, (q, left)) in offsets.iter_mut().zip(parts) {
+            for (l, v) in offset.iter_mut().enumerate() {
+                *v = 0;
+                for i in l * 4..l * 4 + 4 {
+                    *v += 8 * (PARTS * i32::from(q[i]) + i32::from(left[i]));
+                }
+            }
+        }
+    }
 }
 
 impl Q8Acts {
@@ -374,45 +410,20 @@ impl Q8Acts {
             x.len().is_multiple_of(GROUP),
             "activation length must divide by {GROUP}"
         );
-        let groups = x.len() / GROUP;
-        let mut qs = vec![0i8; x.len()];
-        let mut scales = vec![1.0f32; groups];
-        let mut err_budget = 0.0f64;
-        let mut l1 = 0.0f64;
-        for g in 0..groups {
-            let seg = &x[g * GROUP..(g + 1) * GROUP];
-            let amax = seg.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-            scales[g] = scale;
-            let inv = 1.0 / scale;
-            for (j, &v) in seg.iter().enumerate() {
-                qs[g * GROUP + j] = trunc_i8((v * inv).round().clamp(-127.0, 127.0));
-                l1 += f64::from(v.abs());
-            }
-            // Two roundings on purpose: this statistic feeds the dispatch
-            // gate, which must not move by an ulp.
-            // An all-zero group quantizes exactly (no error): masked or
-            // gathered activations must not push the batch off the
-            // integer path.
-            if amax > 0.0 {
-                let group_err = f64::from(scale) * 0.5 * f64_from_usize(GROUP);
-                err_budget += group_err;
-            }
-        }
-        let quality = if l1 > 0.0 {
-            narrow(err_budget / l1)
-        } else {
-            0.0
-        };
-        Self {
-            qs,
-            scales,
-            quality,
-        }
+        let (mut q, mut left) = (vec![0i8; x.len()], vec![0i8; x.len()]);
+        let mut scales = vec![1.0f32; x.len() / GROUP];
+        let mut offsets = vec![[0i32; 16]; x.len() / CHUNK];
+        quantize_groups(x, &mut q, &mut left, &mut scales, &mut offsets);
+        Self { q, left, scales, offsets }
     }
 
-    /// Largest per-group activation scale — the coefficient of the
-    /// activation-quantization error bound (`eps <= max_scale/2 · A_row`).
+    /// The activation row's length K.
+    const fn len(&self) -> usize {
+        self.q.len()
+    }
+
+    /// The largest step of a group: no activation is off by more than half
+    /// of it (`eps <= max_scale/2 · A_row`).
     #[must_use]
     pub fn max_scale(&self) -> f32 {
         self.scales.iter().fold(0.0f32, |m, &s| m.max(s))
@@ -455,67 +466,68 @@ fn combine_scales(sw: &[f16], sx: &[f32], chunks: Option<&[usize]>, combined: &m
     }
 }
 
-/// `sum (nibble - 8) * qx` over `N` weights in the nibbles at `shift`. The
+/// `sum (nibble - 8) * x` in second-part steps over `N` weights in the nibbles at `shift`. The
 /// fixed width is what lets it vectorise.
 #[inline(always)]
-fn nibble_dot<const N: usize>(qs: &[u8], qx: &[i8], shift: u32) -> f32 {
-    let (qs, qx) = (qs.first_chunk::<N>().expect("a group"), qx.first_chunk::<N>().expect("a group"));
-    let mut dot = 0i32;
+fn nibble_dot<const N: usize>(qs: &[u8], [q, left]: [&[i8]; 2], shift: u32) -> f32 {
+    let qs = qs.first_chunk::<N>().expect("a group");
+    let (q, left) = (q.first_chunk::<N>().expect("a group"), left.first_chunk::<N>().expect("a group"));
+    let (mut dot, mut rest) = (0i32, 0i32);
     for i in 0..N {
         #[allow(clippy::cast_possible_wrap)]
         let w = ((qs[i] >> shift) & 0x0F) as i8 - 8;
-        dot += i32::from(w) * i32::from(qx[i]);
+        dot += i32::from(w) * i32::from(q[i]);
+        rest += i32::from(w) * i32::from(left[i]);
     }
-    f32_from_i32(dot)
+    f32_from_i32(PARTS * dot + rest)
 }
 
 simd! {
-    /// `y = sum_g combined[g] * sum_{k in g} (stored[k] - 8) * qx[k]` over
+    /// `y = sum_g combined[g] * sum_{k in g} (stored[k] - 8) * x[k]` over
     /// `chunks` (all: `None`): [`gemv_q4n_scalar`]'s row, bit for bit. The
     /// inner sums become `sdot` on ARM and `vpmaddwd` on x86.
-    fn row_int_loop(qs: &[u8], qx: &[i8], combined: &[f32], chunks: Option<&[usize]>, y: &mut f32) {
-        let full = qx.len() / CHUNK;
+    fn row_int_loop(qs: &[u8], x: &Q8Acts, combined: &[f32], chunks: Option<&[usize]>, y: &mut f32) {
+        let full = x.len() / CHUNK;
         *y = 0.0;
-        for i in 0..chunks.map_or(qx.len().div_ceil(CHUNK), <[usize]>::len) {
+        for i in 0..chunks.map_or(x.len().div_ceil(CHUNK), <[usize]>::len) {
             let c = chunks.map_or(i, |c| c[i]);
-            let (qs, qx) = (&qs[c * GROUP..], &qx[c * CHUNK..]);
+            let qs = &qs[c * GROUP..];
+            let x = |from: usize| [&x.q[c * CHUNK + from..], &x.left[c * CHUNK + from..]];
             if c < full {
-                *y += combined[2 * c] * nibble_dot::<GROUP>(qs, qx, 0);
-                *y += combined[2 * c + 1] * nibble_dot::<GROUP>(qs, &qx[GROUP..], 4);
+                *y += combined[2 * c] * nibble_dot::<GROUP>(qs, x(0), 0);
+                *y += combined[2 * c + 1] * nibble_dot::<GROUP>(qs, x(GROUP), 4);
             } else {
                 // One group: its low nibbles, then its high ones.
                 const H: usize = GROUP / 2;
-                *y += combined[2 * c] * (nibble_dot::<H>(qs, qx, 0) + nibble_dot::<H>(qs, &qx[H..], 4));
+                *y += combined[2 * c] * (nibble_dot::<H>(qs, x(0), 0) + nibble_dot::<H>(qs, x(H), 4));
             }
         }
     }
 }
 
 /// One weight row on the integer path, by the fastest kernel this CPU has.
-/// `qs` holds `qx.len() / 2` bytes, `combined` one scale per group.
-fn row_int(qs: &[u8], qx: &[i8], combined: &[f32], chunks: Option<&[usize]>) -> f32 {
-    debug_assert!(qs.len() * 2 == qx.len() && combined.len() * GROUP == qx.len());
+/// `qs` holds half of `x.len()` bytes, `combined` one scale per group.
+fn row_int(qs: &[u8], x: &Q8Acts, combined: &[f32], chunks: Option<&[usize]>) -> f32 {
+    debug_assert!(qs.len() * 2 == x.len() && combined.len() * GROUP == x.len());
     #[cfg(target_arch = "x86_64")]
     if vnni_available() {
         // SAFETY: the features were detected; lengths as documented.
         return unsafe {
             match chunks {
-                None => row_dot_vnni(qs, qx, combined),
-                Some(c) => row_dot_vnni_chunks(qs, qx, combined, c),
+                None => row_dot_vnni(qs, x, combined, 0..x.len() / CHUNK),
+                Some(c) => row_dot_vnni(qs, x, combined, c.iter().copied().filter(|c| *c < x.len() / CHUNK)),
             }
         };
     }
     let mut y = 0.0;
-    row_int_loop(qs, qx, combined, chunks, &mut y);
+    row_int_loop(qs, x, combined, chunks, &mut y);
     y
 }
 
 simd! {
-    /// One weight row against un-quantized activations, over `chunks` (all:
-    /// `None`), in 16 running sums. Every caller of the exact path goes
-    /// through here, so they agree bit for bit; a chunk whose activations
-    /// are zero adds nothing.
-    fn row_f32_loop(qs: &[u8], sw: &[f16], x: &[f32], chunks: Option<&[usize]>, y: &mut f32) {
+    /// One weight row against un-quantized activations, in 16 running sums:
+    /// what the integer rows are tested against.
+    fn row_f32_loop(qs: &[u8], sw: &[f16], x: &[f32], y: &mut f32) {
         const L: usize = GROUP / 2;
         let mut acc = [0.0f32; L];
         let mut group = |a: &[u8], b: &[u8], shift: [u32; 2], x: &[f32], s: f32| {
@@ -528,8 +540,7 @@ simd! {
             }
         };
         let full = x.len() / CHUNK;
-        for i in 0..chunks.map_or(x.len().div_ceil(CHUNK), <[usize]>::len) {
-            let c = chunks.map_or(i, |c| c[i]);
+        for c in 0..x.len().div_ceil(CHUNK) {
             let (qs, x) = (&qs[c * GROUP..], &x[c * CHUNK..]);
             if c < full {
                 group(qs, &qs[L..], [0, 0], x, sw[2 * c].to_f32());
@@ -542,56 +553,16 @@ simd! {
     }
 }
 
-fn row_f32(qs: &[u8], sw: &[f16], x: &[f32], chunks: Option<&[usize]>) -> f32 {
+fn row_f32(qs: &[u8], sw: &[f16], x: &[f32]) -> f32 {
     let mut y = 0.0;
-    row_f32_loop(qs, sw, x, chunks, &mut y);
+    row_f32_loop(qs, sw, x, &mut y);
     y
 }
 
-simd! {
-    /// Row `r` of `x` `[m][k]` dotted with `w` `[k]`, for every `r`.
-    fn dots(w: &[f32], x: &[f32], put: &mut dyn FnMut(usize, f32)) {
-        for (r, x) in x.chunks_exact(w.len()).enumerate() {
-            let mut acc = [0.0f32; 16];
-            for (w, x) in w.as_chunks::<16>().0.iter().zip(x.as_chunks::<16>().0) {
-                for i in 0..16 {
-                    acc[i] += w[i] * x[i];
-                }
-            }
-            put(r, acc.iter().sum());
-        }
-    }
-}
-
-/// Activation distributions whose predicted mean relative quantization error
-/// exceeds this fall back to the exact f32 path.
+/// `y = x · W` over the packed representation, by the integer path. `out.len() == w.n`, `x.len() == w.k`.
 ///
-/// Calibrated against measured reality, not synthetic waves: uniform-ish
-/// test vectors predict ~0.004, but REAL decode activations on the 27B
-/// (post-RMSNorm hidden states, `SwiGLU` products) measure 0.022–0.043 —
-/// heavy tails raise per-group `amax/mean` without hurting the dot, whose
-/// error concentrates over K terms (the same per-32 i8 activation
-/// quantization llama.cpp applies universally, with no dispatch at all).
-/// An early 0.02 limit routed every production host GEMV to the slow exact
-/// path and silently gave the speedup back. 0.12 keeps the gate where it
-/// catches the genuinely pathological shape — a lone outlier owning each
-/// group predicts ~0.126 — and nothing real. It is only the untuned
-/// default: auto sets the limit per model from its judge
-/// ([`super::switches::vnni_limit_knob`]).
-pub const QUALITY_LIMIT: f32 = super::switches::VNNI_LIMIT_DEFAULT;
-
-/// The effective dispatch limit (auto's pick, else [`QUALITY_LIMIT`]).
-#[must_use]
-pub fn quality_limit() -> f32 {
-    super::switches::vnni_limit()
-}
-
-/// `y = x · W` over the packed representation, integer fast path when legal,
-/// exact f32 path otherwise. `out.len() == w.n`, `x.len() == w.k`.
-///
-/// This is the hand-off entry point: quantizes the activations, applies the
-/// exactness dispatch, and logs (throttled, at most once per distinct shape)
-/// when a call leaves the fast path.
+/// This is the hand-off entry point: quantizes the activations and runs
+/// [`gemv_q4n_int`].
 ///
 /// # Panics
 /// If `x.len() != w.k` or `out.len() != w.n`.
@@ -599,28 +570,7 @@ pub fn gemv_q4n_auto(w: &PackedQ4, x: &[f32], out: &mut [f32]) {
     assert_eq!(x.len(), w.k, "activation length");
     assert_eq!(out.len(), w.n, "output length");
     let acts = Q8Acts::quantize(x);
-    if acts.quality > quality_limit() {
-        log_fallback(w.k, w.n, acts.quality);
-        gemv_q4n_f32(w, x, out);
-        return;
-    }
     gemv_q4n_int(w, &acts, out);
-}
-
-/// Throttled dispatch log: the SPEC contract requires the decision to be
-/// visible, not silent — but once per shape, not once per token.
-fn log_fallback(k: usize, n: usize, quality: f32) {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashSet<(usize, usize)>>> = Mutex::new(None);
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.get_or_insert_with(HashSet::new).insert((k, n)) {
-        eprintln!(
-            "[mummu] packed gemv [{k} x {n}]: exact f32 path (act quality {quality:.4})"
-        );
-    }
 }
 
 /// The integer path. Rows are split across the rayon pool; each worker
@@ -631,7 +581,7 @@ fn log_fallback(k: usize, n: usize, quality: f32) {
 /// If `acts` were quantized from a vector of length other than `w.k`, or if
 /// `out.len() != w.n`.
 pub fn gemv_q4n_int(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
-    assert_eq!(acts.qs.len(), w.k);
+    assert_eq!(acts.len(), w.k);
     assert_eq!(out.len(), w.n);
     // Chunk rows so each rayon task amortizes its setup; 16 rows ≈ 40-140 KB
     // of packed stream per task at production K.
@@ -645,82 +595,98 @@ pub fn gemv_q4n_int(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
             for (i, o) in chunk.iter_mut().enumerate() {
                 let n = n0 + i;
                 combine_scales(w.row_scales(n), &acts.scales, None, &mut combined);
-                *o = row_int(w.row_qs(n), &acts.qs, &combined, None);
+                *o = row_int(w.row_qs(n), acts, &combined, None);
             }
         });
 }
 
-/// One row's `Σ_g combined[g] · Σ_{k∈g} (stored[k] − 8)·qx[k]` with AVX-512
-/// VNNI.
-///
-/// The signed dot is formed as the i32 difference of two `vpdpbusd` dots —
-/// stored bytes × qx, and the constant 8 × qx — BEFORE the f32 convert (see
-/// the module header: carrying the offset into f32 costs ~5e-4 of the
-/// answer to cancellation). Instruction budget per 64 weights: 1 packed
-/// load, 3 unpack ops, 1 activation load, 2 `vpdpbusd` + 1 subtract (fresh
-/// accumulators — a lane never crosses a group, which is the overflow
-/// proof), 1 int→f32 convert, 3 scale-broadcast ops, 1 FMA ≈ 13 — ~0.2
-/// instructions per weight, still an order of magnitude under the memory
-/// budget once rayon spreads rows over cores. The horizontal sum runs once
-/// per row.
+/// A chunk of a weight row as unsigned bytes in k order.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
-unsafe fn row_dot_vnni(qs: &[u8], qx: &[i8], combined: &[f32]) -> f32 {
-    use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_set1_ps, _mm256_srli_epi16,
-        _mm512_castps256_ps512, _mm512_castsi256_si512, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32,
-        _mm512_fmadd_ps, _mm512_insertf32x8, _mm512_inserti64x4, _mm512_loadu_si512,
-        _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512,
-        _mm512_sub_epi32,
+#[inline]
+fn unpack_chunk(qs: &[u8; GROUP]) -> std::arch::x86_64::__m512i {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+    // SAFETY: 32 bytes.
+    let w = unsafe { _mm256_loadu_si256(qs.as_ptr().cast()) };
+    let mask = _mm256_set1_epi8(0x0F);
+    let (lo, hi) = (_mm256_and_si256(w, mask), _mm256_and_si256(_mm256_srli_epi16(w, 4), mask));
+    _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1)
+}
+
+/// `acc` and chunk `c` of an activation row times the chunk's weights `q`
+/// ([`unpack_chunk`]).
+///
+/// Each part is a `vpdpbusd` with the stored bytes, put together and freed of
+/// the bytes' offset as integers BEFORE the f32 convert (see the module
+/// header: carrying the offset into f32 costs ~5e-4 of the answer to
+/// cancellation). Lanes 0..8 sum group `2c`, 8..16 group `2c + 1`; a lane
+/// never crosses a group, which is the overflow proof.
+///
+/// # Safety
+/// `c < x.len() / CHUNK`, and `combined` holds a scale for each group of `x`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
+#[inline]
+unsafe fn add_chunk(
+    acc: std::arch::x86_64::__m512,
+    q: std::arch::x86_64::__m512i,
+    x: &Q8Acts,
+    c: usize,
+    combined: *const f32,
+) -> std::arch::x86_64::__m512 {
+    #[allow(clippy::wildcard_imports)]
+    use std::arch::x86_64::*;
+    // SAFETY: as the caller says.
+    let (first, left, offset, s0, s1) = unsafe {
+        (
+            _mm512_loadu_si512(x.q.as_ptr().add(c * CHUNK).cast()),
+            _mm512_loadu_si512(x.left.as_ptr().add(c * CHUNK).cast()),
+            _mm512_loadu_si512(x.offsets.as_ptr().add(c).cast()),
+            _mm256_set1_ps(*combined.add(2 * c)),
+            _mm256_set1_ps(*combined.add(2 * c + 1)),
+        )
     };
-    let k = qx.len();
-    let full = k / CHUNK;
-    unsafe {
-        let lo_mask = _mm256_set1_epi8(0x0F);
-        let eights = _mm512_set1_epi8(8);
-        let zero = _mm512_setzero_si512();
-        let mut accf = _mm512_setzero_ps();
-        for c in 0..full {
-            let w = _mm256_loadu_si256(qs.as_ptr().add(c * GROUP).cast());
-            let lo = _mm256_and_si256(w, lo_mask);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), lo_mask);
-            let q = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-            let xa = _mm512_loadu_si512(qx.as_ptr().add(c * CHUNK).cast());
-            // 16 i32 lanes: 0..8 sum group 2c, 8..16 sum group 2c+1.
-            let dot = _mm512_sub_epi32(
-                _mm512_dpbusd_epi32(zero, q, xa),
-                _mm512_dpbusd_epi32(zero, eights, xa),
-            );
-            let s0 = _mm256_set1_ps(*combined.get_unchecked(2 * c));
-            let s1 = _mm256_set1_ps(*combined.get_unchecked(2 * c + 1));
-            let sc = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
-            accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, accf);
-        }
-        let mut y = _mm512_reduce_add_ps(accf);
-        // K % 64 == 32 tail: one group, packed lo = j, hi = j + 16.
-        if !k.is_multiple_of(CHUNK) {
-            let base = full * CHUNK;
-            let ob = full * GROUP;
-            let mut dot = 0i32;
-            for j in 0..GROUP / 2 {
-                let b = *qs.get_unchecked(ob + j);
-                dot += (i32::from(b & 0x0F) - 8) * i32::from(*qx.get_unchecked(base + j));
-                dot += (i32::from(b >> 4) - 8) * i32::from(*qx.get_unchecked(base + GROUP / 2 + j));
-            }
-            // Two roundings on purpose: the same product-then-add the scalar
-            // reference performs.
-            let tail = *combined.get_unchecked(2 * full) * f32_from_i32(dot);
-            y += tail;
-        }
-        y
+    let zero = _mm512_setzero_si512();
+    let whole = _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, q, first), _mm512_set1_epi32(PARTS));
+    let dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(whole, q, left), offset);
+    _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1), acc)
+}
+
+/// What the last group adds when K is an odd number of groups.
+fn tail(qs: &[u8], x: &Q8Acts, combined: &[f32]) -> f32 {
+    const H: usize = GROUP / 2;
+    if x.len().is_multiple_of(CHUNK) {
+        return 0.0;
     }
+    let (qs, k) = (&qs[qs.len() - H..], x.len() - GROUP);
+    let x = |from: usize| [&x.q[k + from..], &x.left[k + from..]];
+    combined[combined.len() - 1] * (nibble_dot::<H>(qs, x(0), 0) + nibble_dot::<H>(qs, x(H), 4))
+}
+
+/// [`row_int_loop`] with AVX-512 VNNI over the whole chunks `chunks`
+/// (ascending) and the tail group. The horizontal sum runs once per row.
+///
+/// # Safety
+/// `chunks` stay below `x.len() / CHUNK`; the slices are as [`row_int`] says.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
+unsafe fn row_dot_vnni(qs: &[u8], x: &Q8Acts, combined: &[f32], chunks: impl Iterator<Item = usize>) -> f32 {
+    use std::arch::x86_64::{_mm512_reduce_add_ps, _mm512_setzero_ps};
+    let packed = qs.as_chunks::<GROUP>().0;
+    let mut acc = _mm512_setzero_ps();
+    for c in chunks {
+        // SAFETY: as the caller says.
+        acc = unsafe { add_chunk(acc, unpack_chunk(packed.get_unchecked(c)), x, c, combined.as_ptr()) };
+    }
+    _mm512_reduce_add_ps(acc) + tail(qs, x, combined)
 }
 
 /// [`gemv_q4n_auto`] restricted to output rows `rows` (all when `None`) and
 /// to the 64-wide K chunks `chunks` (all when `None`; `x` is zero outside
 /// them). Every computed output is the same bits [`gemv_q4n_auto`] gives it
-/// for this `x`: the activations are quantized from the whole vector, the
-/// dispatch is the same, and a skipped chunk is one whose activations are all
+/// for this `x`: the activations are quantized from the whole vector, and a
+/// skipped chunk is one whose activations are all
 /// zero — it would add exactly nothing. This is what lets a subset of a
 /// layer's experts (output columns of `gate`/`up`, input rows of `down`) run
 /// in one call with the numerics of the whole layer. `out.len()` is the
@@ -740,50 +706,30 @@ pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chu
     };
     let row_of = |i: usize| rows.map_or(i, |r| r[i]);
     let acts = Q8Acts::quantize(x);
-    if acts.quality > quality_limit() {
-        log_fallback(w.k, w.n, acts.quality);
-        out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
-            for (idx, slot) in chunk.iter_mut().enumerate() {
-                let n = row_of(task * 16 + idx);
-                *slot = row_f32(w.row_qs(n), w.row_scales(n), x, Some(chunks));
-            }
-        });
-        return;
-    }
     out.par_chunks_mut(16).enumerate().for_each(|(t, chunk)| {
         let mut combined = vec![0.0f32; w.groups()];
         for (i, o) in chunk.iter_mut().enumerate() {
             let n = row_of(t * 16 + i);
             combine_scales(w.row_scales(n), &acts.scales, Some(chunks), &mut combined);
-            *o = row_int(w.row_qs(n), &acts.qs, &combined, Some(chunks));
+            *o = row_int(w.row_qs(n), &acts, &combined, Some(chunks));
         }
     });
 }
 
 /// Many independent GEMVs (`(weight, x)` jobs, e.g. the active experts of
 /// a routed layer) in ONE parallel region: every job's outputs are the bits
-/// [`gemv_q4n_auto`] gives them (per-job activation quantization and
-/// dispatch), but the pool is entered once instead of once per job.
+/// [`gemv_q4n_auto`] gives them (per-job activation quantization),
+/// but the pool is entered once instead of once per job.
 ///
 /// # Panics
 /// A job's `x.len()` differs from its weight's `k`.
 #[must_use]
 pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
-    enum Prep {
-        Int(Q8Acts),
-        F32,
-    }
-    let preps: Vec<Prep> = jobs
+    let acts: Vec<Q8Acts> = jobs
         .iter()
         .map(|(w, x)| {
             assert_eq!(x.len(), w.k, "activation length");
-            let acts = Q8Acts::quantize(x);
-            if acts.quality > quality_limit() {
-                log_fallback(w.k, w.n, acts.quality);
-                Prep::F32
-            } else {
-                Prep::Int(acts)
-            }
+            Q8Acts::quantize(x)
         })
         .collect();
     let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(w, _)| vec![0.0f32; w.n]).collect();
@@ -794,77 +740,14 @@ pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
         }
     }
     tasks.into_par_iter().for_each(|(j, n0, chunk)| {
-        let (w, x) = jobs[j];
-        match &preps[j] {
-            Prep::Int(acts) => {
-                let mut combined = vec![0.0f32; w.groups()];
-                for (i, o) in chunk.iter_mut().enumerate() {
-                    combine_scales(w.row_scales(n0 + i), &acts.scales, None, &mut combined);
-                    *o = row_int(w.row_qs(n0 + i), &acts.qs, &combined, None);
-                }
-            }
-            Prep::F32 => {
-                for (i, o) in chunk.iter_mut().enumerate() {
-                    *o = row_f32(w.row_qs(n0 + i), w.row_scales(n0 + i), x, None);
-                }
-            }
+        let (w, acts) = (jobs[j].0, &acts[j]);
+        let mut combined = vec![0.0f32; w.groups()];
+        for (i, o) in chunk.iter_mut().enumerate() {
+            combine_scales(w.row_scales(n0 + i), &acts.scales, None, &mut combined);
+            *o = row_int(w.row_qs(n0 + i), acts, &combined, None);
         }
     });
     outs
-}
-
-/// [`row_dot_vnni`] over the listed chunks only (ascending; index `k/64` is
-/// the 32-wide tail). With every chunk listed it is the same instruction
-/// sequence, so the same bits.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
-unsafe fn row_dot_vnni_chunks(qs: &[u8], qx: &[i8], combined: &[f32], chunks: &[usize]) -> f32 {
-    use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_set1_ps, _mm256_srli_epi16,
-        _mm512_castps256_ps512, _mm512_castsi256_si512, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32,
-        _mm512_fmadd_ps, _mm512_insertf32x8, _mm512_inserti64x4, _mm512_loadu_si512,
-        _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512,
-        _mm512_sub_epi32,
-    };
-    let k = qx.len();
-    let full = k / CHUNK;
-    unsafe {
-        let lo_mask = _mm256_set1_epi8(0x0F);
-        let eights = _mm512_set1_epi8(8);
-        let zero = _mm512_setzero_si512();
-        let mut accf = _mm512_setzero_ps();
-        let mut tail = false;
-        for &c in chunks {
-            if c >= full {
-                tail = true;
-                continue;
-            }
-            let w = _mm256_loadu_si256(qs.as_ptr().add(c * GROUP).cast());
-            let lo = _mm256_and_si256(w, lo_mask);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), lo_mask);
-            let q = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-            let xa = _mm512_loadu_si512(qx.as_ptr().add(c * CHUNK).cast());
-            let dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, q, xa), _mm512_dpbusd_epi32(zero, eights, xa));
-            let s0 = _mm256_set1_ps(*combined.get_unchecked(2 * c));
-            let s1 = _mm256_set1_ps(*combined.get_unchecked(2 * c + 1));
-            let sc = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
-            accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, accf);
-        }
-        let mut y = _mm512_reduce_add_ps(accf);
-        if tail && !k.is_multiple_of(CHUNK) {
-            let base = full * CHUNK;
-            let ob = full * GROUP;
-            let mut dot = 0i32;
-            for j in 0..GROUP / 2 {
-                let b = *qs.get_unchecked(ob + j);
-                dot += (i32::from(b & 0x0F) - 8) * i32::from(*qx.get_unchecked(base + j));
-                dot += (i32::from(b >> 4) - 8) * i32::from(*qx.get_unchecked(base + GROUP / 2 + j));
-            }
-            let t = *combined.get_unchecked(2 * full) * f32_from_i32(dot);
-            y += t;
-        }
-        y
-    }
 }
 
 /// The same integer math, scalar — the portable path and the reference the
@@ -875,7 +758,7 @@ unsafe fn row_dot_vnni_chunks(qs: &[u8], qx: &[i8], combined: &[f32], chunks: &[
 /// If `acts` were quantized from a vector of length other than `w.k`, or if
 /// `out.len() != w.n`.
 pub fn gemv_q4n_scalar(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
-    assert_eq!(acts.qs.len(), w.k);
+    assert_eq!(acts.len(), w.k);
     assert_eq!(out.len(), w.n);
     let groups = w.groups();
     let mut row = vec![0u8; w.k];
@@ -887,7 +770,7 @@ pub fn gemv_q4n_scalar(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
             let mut dot = 0i32;
             for j in 0..GROUP {
                 let kk = g * GROUP + j;
-                dot += (i32::from(row[kk]) - 8) * i32::from(acts.qs[kk]);
+                dot += (i32::from(row[kk]) - 8) * (PARTS * i32::from(acts.q[kk]) + i32::from(acts.left[kk]));
             }
             // Two roundings on purpose: this is the reference fold.
             let term = rs[g].to_f32() * acts.scales[g] * f32_from_i32(dot);
@@ -901,9 +784,8 @@ pub fn gemv_q4n_scalar(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
 ///
 /// Dequantizes on the fly and multiply-accumulates against the un-quantized
 /// activations. This is "exact with respect to the stored quantization" —
-/// the reference the fast path's only error (activation ε) is measured
-/// against, and the fallback the dispatch routes pathological activations
-/// to.
+/// the reference the integer path's only error (activation ε) is measured
+/// against.
 ///
 /// # Panics
 /// If `x.len() != w.k` or `out.len() != w.n`.
@@ -913,7 +795,7 @@ pub fn gemv_q4n_f32(w: &PackedQ4, x: &[f32], out: &mut [f32]) {
     out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
         for (idx, slot) in chunk.iter_mut().enumerate() {
             let n = task * 16 + idx;
-            *slot = row_f32(w.row_qs(n), w.row_scales(n), x, None);
+            *slot = row_f32(w.row_qs(n), w.row_scales(n), x);
         }
     });
 }
@@ -921,8 +803,7 @@ pub fn gemv_q4n_f32(w: &PackedQ4, x: &[f32], out: &mut [f32]) {
 /// Per-row hard bound on the fast path's activation-quantization error.
 ///
 /// `|Δy[n]| ≤ Σ_g (sx(g)/2) · Σ_{k∈g} |W'[k,n]|` where `W'` is the
-/// dequantized packed weight. Used by tests; the runtime dispatch uses the
-/// cheaper whole-vector [`Q8Acts::quality`] statistic instead.
+/// dequantized packed weight. Used by tests.
 #[must_use]
 pub fn act_error_bound(w: &PackedQ4, acts: &Q8Acts) -> Vec<f32> {
     let groups = w.groups();
@@ -959,8 +840,6 @@ pub fn act_error_bound(w: &PackedQ4, acts: &Q8Acts) -> Vec<f32> {
 /// is bit-compatible with m independent GEMVs (the scalar test pins this).
 pub struct Q8ActsBatch {
     pub rows: Vec<Q8Acts>,
-    /// Worst per-row quality statistic — the dispatch gate for the batch.
-    pub worst_quality: f32,
 }
 
 impl Q8ActsBatch {
@@ -971,12 +850,7 @@ impl Q8ActsBatch {
     #[must_use]
     pub fn quantize(x: &[f32], m: usize, k: usize) -> Self {
         assert_eq!(x.len(), m * k, "activation batch shape");
-        let rows: Vec<Q8Acts> = x.chunks_exact(k).map(Q8Acts::quantize).collect();
-        let worst_quality = rows.iter().fold(0.0f32, |w, r| w.max(r.quality));
-        Self {
-            rows,
-            worst_quality,
-        }
+        Self { rows: x.chunks_exact(k).map(Q8Acts::quantize).collect() }
     }
 }
 
@@ -989,11 +863,6 @@ impl Q8ActsBatch {
 /// gap on host layers (decode GEMV is byte-bound; a prompt is GEMM
 /// territory from m ≈ 2 up).
 ///
-/// Dispatch mirrors [`gemv_q4n_auto`]: the batch takes the integer path
-/// only when every row's quantization quality clears the limit; a batch
-/// with one pathological row goes wholesale to the exact-f32 path (which
-/// is ALSO weight-stream-once here — the fallback keeps GEMM economics).
-///
 /// # Panics
 /// If `x.len() != m * w.k` or `out.len() != m * w.n`.
 pub fn gemm_q4n_auto(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
@@ -1003,11 +872,6 @@ pub fn gemm_q4n_auto(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
         return;
     }
     let acts = Q8ActsBatch::quantize(x, m, w.k);
-    if acts.worst_quality > quality_limit() {
-        log_fallback(w.k, w.n, acts.worst_quality);
-        gemm_q4n_f32(w, x, m, out);
-        return;
-    }
     gemm_q4n_int(w, &acts, out);
 }
 
@@ -1038,7 +902,7 @@ pub fn gemm_q4n_int(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
     let m = acts.rows.len();
     assert_eq!(out.len(), m * w.n, "output batch shape");
     for r in &acts.rows {
-        assert_eq!(r.qs.len(), w.k, "activation row length");
+        assert_eq!(r.len(), w.k, "activation row length");
     }
     let groups = w.groups();
     let n = w.n;
@@ -1101,76 +965,30 @@ fn rows_int(qs: &[u8], act_rows: &[Q8Acts], combined: &[f32], groups: usize, ys:
         return unsafe { row_dot_vnni_mr(qs, act_rows, combined, groups, ys) };
     }
     for ((a, c), y) in act_rows.iter().zip(combined.chunks_exact(groups)).zip(ys) {
-        *y = row_int(qs, &a.qs, c, None);
+        *y = row_int(qs, a, c, None);
     }
 }
 
 /// One weight row against up to [`GEMM_MR`] activation rows: the m=1
 /// kernel's structure with the unpack hoisted out of the row loop, so the
 /// weight chunk is decoded once and multiplied [`GEMM_MR`] times.
+///
+/// # Safety
+/// The slices are as [`row_int`] says, `combined` in rows of `groups`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
-unsafe fn row_dot_vnni_mr(
-    qs: &[u8],
-    act_rows: &[Q8Acts],
-    combined: &[f32],
-    groups: usize,
-    ys: &mut [f32],
-) {
-    use std::arch::x86_64::{
-        _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_set1_ps, _mm256_srli_epi16,
-        _mm512_castps256_ps512, _mm512_castsi256_si512, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32,
-        _mm512_fmadd_ps, _mm512_insertf32x8, _mm512_inserti64x4, _mm512_loadu_si512,
-        _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512,
-        _mm512_sub_epi32,
-    };
-    let mrl = act_rows.len();
-    debug_assert!(mrl <= GEMM_MR && ys.len() == mrl);
-    let k = act_rows[0].qs.len();
-    let full = k / CHUNK;
-    unsafe {
-        let lo_mask = _mm256_set1_epi8(0x0F);
-        let eights = _mm512_set1_epi8(8);
-        let zero = _mm512_setzero_si512();
-        let mut acc = [_mm512_setzero_ps(); GEMM_MR];
-        for c in 0..full {
-            let wv = _mm256_loadu_si256(qs.as_ptr().add(c * GROUP).cast());
-            let lo = _mm256_and_si256(wv, lo_mask);
-            let hi = _mm256_and_si256(_mm256_srli_epi16(wv, 4), lo_mask);
-            let q = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-            for r in 0..mrl {
-                let xa = _mm512_loadu_si512(act_rows[r].qs.as_ptr().add(c * CHUNK).cast());
-                let dot = _mm512_sub_epi32(
-                    _mm512_dpbusd_epi32(zero, q, xa),
-                    _mm512_dpbusd_epi32(zero, eights, xa),
-                );
-                let cs = combined.as_ptr().add(r * groups + 2 * c);
-                let s0 = _mm256_set1_ps(*cs);
-                let s1 = _mm256_set1_ps(*cs.add(1));
-                let sc = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
-                acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, acc[r]);
-            }
+unsafe fn row_dot_vnni_mr(qs: &[u8], act_rows: &[Q8Acts], combined: &[f32], groups: usize, ys: &mut [f32]) {
+    use std::arch::x86_64::{_mm512_reduce_add_ps, _mm512_setzero_ps};
+    let mut acc = [_mm512_setzero_ps(); GEMM_MR];
+    for (c, packed) in qs.as_chunks::<GROUP>().0.iter().enumerate().take(act_rows[0].len() / CHUNK) {
+        let q = unpack_chunk(packed);
+        for (r, x) in act_rows.iter().enumerate() {
+            // SAFETY: as the caller says.
+            unsafe { acc[r] = add_chunk(acc[r], q, x, c, combined.as_ptr().add(r * groups)) };
         }
-        for r in 0..mrl {
-            let mut y = _mm512_reduce_add_ps(acc[r]);
-            if !k.is_multiple_of(CHUNK) {
-                let base = full * CHUNK;
-                let ob = full * GROUP;
-                let qx = &act_rows[r].qs;
-                let mut dot = 0i32;
-                for j in 0..GROUP / 2 {
-                    let b = *qs.get_unchecked(ob + j);
-                    dot += (i32::from(b & 0x0F) - 8) * i32::from(*qx.get_unchecked(base + j));
-                    dot += (i32::from(b >> 4) - 8)
-                        * i32::from(*qx.get_unchecked(base + GROUP / 2 + j));
-                }
-                // Two roundings on purpose: the same product-then-add the
-                // scalar reference performs.
-                let tail = *combined.get_unchecked(r * groups + 2 * full) * f32_from_i32(dot);
-                y += tail;
-            }
-            ys[r] = y;
-        }
+    }
+    for (r, x) in act_rows.iter().enumerate() {
+        ys[r] = _mm512_reduce_add_ps(acc[r]) + tail(qs, x, &combined[r * groups..(r + 1) * groups]);
     }
 }
 
@@ -1187,45 +1005,6 @@ pub fn gemm_q4n_scalar(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
     for (r, row_acts) in acts.rows.iter().enumerate() {
         gemv_q4n_scalar(w, row_acts, &mut out[r * w.n..(r + 1) * w.n]);
     }
-}
-
-/// The exact-in-f32 GEMM over the same packed bytes — the batch fallback.
-///
-/// Still weight-stream-once: each task unpacks its output row a single
-/// time and multiplies it against every activation row.
-///
-/// # Panics
-/// If `x.len() != m * w.k` or `out.len() != m * w.n`.
-pub fn gemm_q4n_f32(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
-    assert_eq!(x.len(), m * w.k, "activation batch shape");
-    assert_eq!(out.len(), m * w.n, "output batch shape");
-    let groups = w.groups();
-    let n = w.n;
-    let out_ptr = SendPtr(out.as_mut_ptr());
-    (0..n.div_ceil(16)).into_par_iter().for_each(|task| {
-        let _ = &out_ptr;
-        let col_start = task * 16;
-        let col_count = 16.min(n - col_start);
-        let mut row = vec![0u8; w.k];
-        let mut wf = vec![0.0f32; w.k];
-        for ci in 0..col_count {
-            let col = col_start + ci;
-            unpack_row(w.row_qs(col), &mut row);
-            let rs = w.row_scales(col);
-            for (grp, sg) in rs[..groups].iter().enumerate() {
-                let scale = sg.to_f32();
-                for lane in 0..GROUP {
-                    let kk = grp * GROUP + lane;
-                    wf[kk] = (f32::from(row[kk]) - 8.0) * scale;
-                }
-            }
-            dots(&wf, x, &mut |ri, y| {
-                // SAFETY: each (ri, col) is written exactly once by the one
-                // task owning `col`.
-                unsafe { *out_ptr.0.add(ri * n + col) = y };
-            });
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,16 +1121,17 @@ mod tests {
     /// The vpdpbusd overflow budget the module doc claims: max lane sum.
     #[test]
     fn overflow_budget_holds() {
-        // stored ∈ [1,15], |qx| ≤ 127, 4 products per lane, one group per
+        // stored ∈ [1,15], |qx| ≤ 127·254 + 127, 4 products per lane, one group per
         // lane per accumulate.
         let max_stored = 15i32;
-        let max_abs_qx = 127i32;
+        let max_abs_qx = 127 * PARTS + 127;
         let products_per_lane = 4i32;
         let worst_lane = products_per_lane * max_stored * max_abs_qx;
         assert!(
             worst_lane < i32::MAX / 1024,
             "vpdpbusd lane sum {worst_lane} exceeds the i32 headroom budget"
         );
+        assert!(GROUP as i32 * 8 * max_abs_qx < 1 << 24, "a group's sum is exact in f32");
     }
 
     /// Scalar integer path vs the exact f32 path: only activation ε apart,
@@ -1408,7 +1188,7 @@ mod tests {
 
     /// The portable integer loop is the scalar reference bit for bit, with
     /// and without a tail group, whole and chunk by chunk; the exact loop
-    /// matches a textbook sum and skips zero chunks without a trace.
+    /// matches a textbook sum.
     #[test]
     fn portable_rows_match_their_references() {
         for (k, n) in [(32, 3), (64, 5), (96, 4), (320, 7), (4096 + 32, 2)] {
@@ -1427,11 +1207,10 @@ mod tests {
                 combine_scales(w.row_scales(i), &acts.scales, None, &mut combined);
                 for chunks in [None, Some(&some[..])] {
                     let mut y = 0.0;
-                    row_int_loop(w.row_qs(i), &acts.qs, &combined, chunks, &mut y);
+                    row_int_loop(w.row_qs(i), &acts, &combined, chunks, &mut y);
                     assert_eq!(y.to_bits(), want[i].to_bits(), "[{k}x{n}] row {i}, {chunks:?}");
                 }
-                let whole = row_f32(w.row_qs(i), w.row_scales(i), &x, None);
-                assert_eq!(whole.to_bits(), row_f32(w.row_qs(i), w.row_scales(i), &x, Some(&some)).to_bits());
+                let whole = row_f32(w.row_qs(i), w.row_scales(i), &x);
                 let sum: f64 = (0..k).map(|j| f64::from(deq[j * n + i]) * f64::from(x[j])).sum();
                 assert!((f64::from(whole) - sum).abs() < 1e-4, "[{k}x{n}] row {i}: {whole} vs {sum}");
             }
@@ -1460,13 +1239,13 @@ mod tests {
                 .min();
             println!("{name}: {best:?} ns");
         };
-        time("integer, chosen", &mut || row_int(w.row_qs(0), &acts.qs, &combined, None));
+        time("integer, chosen", &mut || row_int(w.row_qs(0), &acts, &combined, None));
         time("integer, portable", &mut || {
             let mut y = 0.0;
-            row_int_loop(w.row_qs(0), &acts.qs, &combined, None, &mut y);
+            row_int_loop(w.row_qs(0), &acts, &combined, None, &mut y);
             y
         });
-        time("exact", &mut || row_f32(w.row_qs(0), w.row_scales(0), &x, None));
+        time("exact", &mut || row_f32(w.row_qs(0), w.row_scales(0), &x));
         let mut out = [0.0f32];
         time("scalar integer", &mut || {
             gemv_q4n_scalar(&w, &acts, &mut out);
@@ -1512,29 +1291,30 @@ mod tests {
         }
     }
 
-    /// Adversarial activation kurtosis must fall back to the exact path:
-    /// with one huge outlier per group, the auto path's answer must equal
-    /// the exact f32 path bit-for-bit (proof it dispatched).
+    /// One large value in each group leaves the values beside it what they
+    /// are. Rounded once they would all be 0, and what they add gone.
     #[test]
-    fn adversarial_activations_take_the_exact_path() {
-        let (k, n) = (128, 16);
-        let vals = wave(k * n, 0.19);
-        let w = PackedQ4::from_f32(&vals, k, n);
-        let mut x = vec![1e-4f32; k];
-        for g in 0..k / GROUP {
-            x[g * GROUP] = 1000.0; // one outlier owns each group
+    fn what_stands_beside_an_outlier_is_kept() {
+        let (k, n, m) = (160, 48, 3);
+        let w = PackedQ4::from_f32(&wave(k * n, 0.19), k, n);
+        let mut xs: Vec<f32> = wave(m * k, 0.7).iter().map(|v| v * 0.05).collect();
+        xs.iter_mut().step_by(GROUP).for_each(|v| *v = 14.0);
+        let mut batch = vec![0.0f32; m * n];
+        gemm_q4n_auto(&w, &xs, m, &mut batch);
+        for (x, batch) in xs.chunks_exact(k).zip(batch.chunks_exact(n)) {
+            let (mut one, mut exact) = (vec![0.0f32; n], vec![0.0f32; n]);
+            gemv_q4n_auto(&w, x, &mut one);
+            gemv_q4n_f32(&w, x, &mut exact);
+            let (mut small, mut whole) = (x.to_vec(), vec![0.0f32; n]);
+            small.iter_mut().step_by(GROUP).for_each(|v| *v = 0.0);
+            gemv_q4n_f32(&w, &small, &mut whole);
+            let size = whole.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for i in 0..n {
+                for got in [one[i], batch[i]] {
+                    assert!((got - exact[i]).abs() < 2e-2 * size, "row {i}: {got} for {}, the small values add {size}", exact[i]);
+                }
+            }
         }
-        let acts = Q8Acts::quantize(&x);
-        assert!(
-            acts.quality > quality_limit(),
-            "the adversarial vector must trip the quality gate ({})",
-            acts.quality
-        );
-        let mut auto = vec![0.0f32; n];
-        gemv_q4n_auto(&w, &x, &mut auto);
-        let mut exact = vec![0.0f32; n];
-        gemv_q4n_f32(&w, &x, &mut exact);
-        assert_eq!(auto, exact, "dispatch must have taken the exact path");
     }
 
     /// Requantizing from the device grid (blocks along N) stays close to the
@@ -1614,10 +1394,9 @@ mod tests {
     }
 
     /// The auto GEMM stays inside the per-row activation error bounds
-    /// against the dequantized reference (the same contract as the GEMV),
-    /// and a batch with one adversarial row takes the exact path wholesale.
+    /// against the dequantized reference (the same contract as the GEMV).
     #[test]
-    fn gemm_auto_bounds_and_dispatch() {
+    fn gemm_auto_stays_inside_the_bounds() {
         let (k, n, m) = (256, 48, 4);
         let vals = wave(k * n, 0.37);
         let packed = PackedQ4::from_f32(&vals, k, n);
@@ -1640,23 +1419,6 @@ mod tests {
                 );
             }
         }
-
-        // One outlier-dominated row must push the WHOLE batch to the exact
-        // f32 path: bitwise equality with gemm_q4n_f32 proves the dispatch.
-        let mut x_bad = xs;
-        for grp in 0..k / GROUP {
-            x_bad[k + grp * GROUP] = 1000.0; // row 1 becomes adversarial
-            for lane in 1..GROUP {
-                x_bad[k + grp * GROUP + lane] = 1e-4;
-            }
-        }
-        let acts_bad = Q8ActsBatch::quantize(&x_bad, m, k);
-        assert!(acts_bad.worst_quality > quality_limit());
-        let mut auto_out = vec![0.0f32; m * n];
-        gemm_q4n_auto(&packed, &x_bad, m, &mut auto_out);
-        let mut exact = vec![0.0f32; m * n];
-        gemm_q4n_f32(&packed, &x_bad, m, &mut exact);
-        assert_eq!(auto_out, exact, "dispatch must have taken the exact path");
     }
 
     /// `calibrate_split` returns a valid split and `gemv_q4n_split(s)` computes

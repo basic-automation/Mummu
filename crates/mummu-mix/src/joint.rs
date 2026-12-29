@@ -155,8 +155,8 @@ pub struct Device {
     /// execute. A level absent here is one the device cannot run.
     pub rate: Vec<(QuantPolicy, f64)>,
     /// Bytes resident per pack byte at each level (absent = 1.0). Not
-    /// cosmetic: the host keeps a Q4 weight as an i8 slab plus a packed twin
-    /// (3x the pack's nibbles), and the host and wgpu widen an f16 blob to
+    /// cosmetic: the host keeps a Q4 weight as an i8 slab (2x the pack's
+    /// nibbles), and the host and wgpu widen an f16 blob to
     /// f32 — so the same level costs different memory on different devices.
     pub resident: Vec<(QuantPolicy, f64)>,
 }

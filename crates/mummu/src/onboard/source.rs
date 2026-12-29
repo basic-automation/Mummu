@@ -124,9 +124,8 @@ impl Sources {
         let width = crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64;
         Some(match self.level(e, rank)? {
             Precision::F16 | Precision::F32 => n * width,
-            // A signed byte a weight and its scales; Q4 with its packed twin.
-            Precision::Q8 if crate::backend::is_flex(device) => n + n / 8,
-            Precision::Q4 if crate::backend::is_flex(device) => n + n / 8 + n / 16 * 9,
+            // A signed byte a weight and its scales.
+            Precision::Q8 | Precision::Q4 if crate::backend::is_flex(device) => n + n / 8,
             Precision::Q2 if crate::backend::is_flex(device) => n + n / 32,
             // What it is stored in, and what the allocator pads that by.
             p => e.precisions.get(&p).map_or(0, |b| (b.values_len + b.scales_len) / 20 * 21),
@@ -170,15 +169,17 @@ impl Sources {
     pub(crate) fn experts_at(&self, pool: &ExpertPool, rank: u16) -> Result<(), String> {
         let Some(x) = &self.experts else { return Ok(()) };
         for (l, e) in (0..pool.num_layers()).flat_map(|l| (0..pool.routed_len(l)).map(move |e| (l, e))) {
-            pool.swap(l, e, std::sync::Arc::new(self.expert(x, l, e, rank)?));
+            // The new one computes as the one it takes the place of.
+            let act = pool.home(l, e).act().ok_or_else(|| format!("expert ({l}, {e}) has no gate"))?;
+            pool.swap(l, e, std::sync::Arc::new(self.expert(x, l, e, act, rank)?));
         }
         Ok(())
     }
 
-    fn expert(&self, x: &Experts, row: usize, e: usize, rank: u16) -> Result<DeviceExpert, String> {
+    fn expert(&self, x: &Experts, row: usize, e: usize, act: crate::nn::Activation, rank: u16) -> Result<DeviceExpert, String> {
         let layer = x.layer(row).ok_or_else(|| format!("the pack has no row {row} of experts"))?;
         let precision = [self.floats, Precision::Q8, Precision::Q4][usize::from(rank.min(RANKS - 1))];
-        x.load(layer, e, Tier { device: 0, precision }, &crate::backend::cpu_device())
+        x.load(layer, e, act, Tier { device: 0, precision }, &crate::backend::cpu_device())
     }
 
     /// Does the pack store experts?

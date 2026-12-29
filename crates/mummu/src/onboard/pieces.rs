@@ -230,9 +230,12 @@ fn identity(g: &Graph) -> (usize, u64, usize) {
     (std::ptr::from_ref(g) as usize, moves, first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
 }
 
-/// Are the experts every token of `r` runs on `device`?
+/// Is all that every token of `r` runs on `device`: its experts with a gate
+/// and without one, and its bias?
 pub(super) fn always_on(r: &ExpertLayer, device: &Device) -> bool {
     r.pool.always(r.layer).iter().all(|a| a.on(device))
+        && r.pool.plain_always(r.layer).iter().all(|x| x.resident_on(device))
+        && r.pool.bias(r.layer).is_none_or(|b| b.device() == *device)
 }
 
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
@@ -255,11 +258,9 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
             }
             match &n.block {
                 Block::Experts(r)
-                    if r.routed.is_some()
-                        && r.way().route.plain().is_some()
+                    if r.way().chosen_on(device)
                         && n.device.as_ref().unwrap_or(device) == device
-                        && r.way().router.weight.val().device() == *device
-                        && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
+                        && r.pool.bank(r.layer).is_none_or(|b| b.launches() && b.device() == device)
                         && always_on(r, device) =>
                 {
                     Kind::Split
@@ -302,7 +303,7 @@ fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> 
         super::place::landed(device);
         drop(out);
     }
-    let mut r = burn::tensor::capture(device, f);
+    let mut r = crate::capture::record(device, f);
     // Nothing is replayed over memory the device could not give.
     super::place::landed(device);
     // SAFETY: everything the closure read a moment ago is still there.
@@ -657,15 +658,16 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
     let r = n.block.routed().expect("a split node routes");
     let x = slots[n.inputs[0]].clone().expect("slot written");
     let [b, t, e] = x.dims();
-    // A buffer of its own: a slot's may be written again by a later piece.
-    sent(r, x.reshape([b * t, e]).add_scalar(0.0), table)
+    // Buffers of their own: a slot's may be written again by a later piece.
+    let route = n.inputs.get(1).map(|&s| slots[s].clone().expect("slot written").flatten(0, 1).add_scalar(0.0));
+    sent(r, x.reshape([b * t, e]).add_scalar(0.0), route, table)
 }
 
-/// `x`, `r`'s input, routed; `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
-fn sent(r: &ExpertLayer, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
-    let k = r.pool.top_k(r.way().top_k);
-    let norm_topk_prob = r.way().route.plain().expect("checked by `kinds`");
-    let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.way().router, x.clone()), k, norm_topk_prob);
+/// `x`, `r`'s input, routed: as `route` says, the choice made for it, when
+/// `r` follows another layer. `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
+fn sent(r: &ExpertLayer, x: Tensor<2>, route: Option<Tensor<2>>, table: Option<&Tensor<2, Int>>) -> Sent {
+    let choice = r.way().choice(&r.pool, route.as_ref()).expect("checked by `kinds`");
+    let (k, route) = (choice.k(), choice.on_card(&x));
     let here = table.map(|table| {
         // The bank's own table, which an exchange of experts rewrites.
         let e = table.dims()[1];
@@ -684,7 +686,7 @@ fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex
         Some(y) => y.clone().add(home),
         None => home.add_scalar(0.0),
     };
-    super::run::with_always(r, x.clone(), Some(sum), true)
+    super::run::with_always(r, x.clone(), sum, true)
 }
 
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
@@ -695,17 +697,18 @@ fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex
 pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
     let device = xs.first()?.device();
     let bank = r.pool.bank(r.layer);
-    let there = r.way().route.plain().is_some()
+    let there = r.way().chosen_on(&device)
         && !crate::backend::is_flex(&device)
         && crate::nn::kquant::supported(&device)
-        && r.way().router.weight.val().device() == device
-        && bank.as_ref().is_none_or(|b| b.native().is_some() && *b.device() == device)
+        && bank.as_ref().is_none_or(|b| b.launches() && *b.device() == device)
         && always_on(r, &device);
     if !there {
         return None;
     }
     let r = Arc::new(r.clone());
     let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
+    // A choice for each, where another layer would have made it.
+    let made: Vec<Option<Tensor<2>>> = (0..xs.len()).map(|i| made_for(&r, 1, i, &device)).collect();
     let after = |x: &Tensor<2>, y: Tensor<2>| x.clone().add(y.cast(x.dtype()).mul_scalar(1e-12f32));
     let n = xs.len() as f64;
     let median = |mut pass: Box<dyn FnMut() + '_>| {
@@ -726,10 +729,10 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
             &device,
             Box::new(move || {
                 let mut y = xs[0].clone().zeros_like();
-                for x in &xs {
-                    let s = sent(&r, after(x, y), None);
+                for (x, made) in xs.iter().zip(&made) {
+                    let s = sent(&r, after(x, y), made.clone(), None);
                     let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.way().top_k));
-                    y = super::run::with_always(&r, s.x, Some(sum), true);
+                    y = super::run::with_always(&r, s.x, sum, true);
                 }
                 y
             }),
@@ -742,7 +745,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     let behind = |steps: &[(Recording<Sent>, Split)]| {
         steps.last().map(|(step, s)| (step.output().x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home)))
     };
-    for x in xs {
+    for (x, made) in xs.into_iter().zip(made) {
         let (last, r2, table) = (behind(&steps), Arc::clone(&r), table.clone());
         let step = settled(
             &device,
@@ -751,7 +754,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
                     Some((at, here, home)) => after(&x, joined(&r2, at, here.as_ref(), home)),
                     None => x.clone().add_scalar(0.0),
                 };
-                sent(&r2, x, table.as_ref())
+                sent(&r2, x, made.clone(), table.as_ref())
             }),
         );
         if !step.is_hardware() {
@@ -773,6 +776,13 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     })))
 }
 
+/// A choice for `rows` rows of a layer timed on its own, when it has no
+/// router to make one.
+pub(super) fn made_for(r: &ExpertLayer, rows: usize, seed: usize, device: &Device) -> Option<Tensor<2>> {
+    let way = r.way();
+    way.router().is_none().then(|| crate::nn::residency::made_up(rows, way.n_experts, r.pool.top_k(way.top_k), seed, device))
+}
+
 /// Wait for `y`: its values are looked at, a read alone may be put off.
 fn landed(y: &Tensor<2>) {
     let v = y.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("a row's output reads back");
@@ -781,8 +791,7 @@ fn landed(y: &Tensor<2>) {
 
 /// The experts of `bank` that `route` names, summed.
 fn residents(bank: &crate::nn::residency::RowBank, x: &Tensor<2>, route: &Tensor<2>, k: usize) -> Tensor<2> {
-    let [g, u, d] = bank.native().expect("checked by `kinds`");
-    crate::nn::kquant_gpu::moe_swiglu(g, u, d, x.clone(), route, k).expect("one row's shapes agree")
+    bank.launch(x.clone(), route, k).expect("checked by `kinds`")
 }
 
 impl Split {
@@ -962,5 +971,45 @@ mod tests {
         let last = calls.load(Ordering::Relaxed) as f32;
         let got = r.output().clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         assert!(got.iter().all(|v| *v == last), "{last} expected, {:?}", &got[..4]);
+    }
+
+    /// A step that fails while it is recorded, or while it is run before
+    /// that, takes only itself down: the device runs, reads back and records
+    /// what comes next.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_failed_recording_leaves_the_device_usable() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let device = crate::backend::cuda_device();
+        let read = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("reads back");
+        let x = Tensor::<1>::ones([1024], (&device, burn::tensor::DType::F32));
+        // Two runs settle it, three warm it up, the sixth is recorded.
+        for fails_at in [4u32, 6] {
+            for reads in [false, true] {
+                let (mut n, y) = (0u32, x.clone());
+                let made = catch_unwind(AssertUnwindSafe(|| {
+                    settled(&device, Box::new(move || {
+                        n += 1;
+                        let z = y.clone().mul_scalar(3.0);
+                        if n == fails_at {
+                            if reads {
+                                // What a host's part in the step does.
+                                let _ = z.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("read in a recording");
+                            }
+                            panic!("a step that fails");
+                        }
+                        z
+                    }))
+                }));
+                assert!(made.is_err(), "run {fails_at} failed");
+                let up = Tensor::<1>::from_data(burn::tensor::TensorData::new(vec![2f32; 1024], [1024]), (&device, burn::tensor::DType::F32));
+                assert!(read(up + x.clone()).iter().all(|v| *v == 3.0), "an ordinary step");
+                let y = x.clone();
+                let r = settled(&device, Box::new(move || y.clone().mul_scalar(5.0)));
+                assert!(r.is_hardware(), "recorded on the card");
+                assert!(read(r.output().clone()).iter().all(|v| *v == 5.0));
+            }
+        }
     }
 }

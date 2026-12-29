@@ -186,7 +186,7 @@ fn main() {
                     .expect("load");
             let tok = ob.tokenizer.expect("tokenizer");
             let g = ob.graph;
-            let think = if g.mtp.is_some() {
+            let think = if g.has_mtp() {
                 "<think>\n\n</think>\n\n"
             } else {
                 ""

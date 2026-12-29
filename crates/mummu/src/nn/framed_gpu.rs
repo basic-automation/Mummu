@@ -199,7 +199,7 @@ pub fn param(p: &Param<Tensor<2>>, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
 #[must_use]
 pub fn always_fits(a: &super::AlwaysOn, device: &Device) -> bool {
     let w = &a.weights;
-    a.folds.is_none() && gated(w.act) && all_fit(&[&w.gate, &w.up], device) && fits(&w.down, device) && a.gate.as_ref().is_none_or(|g| g.val().device() == *device)
+    gated(w.act) && all_fit(&[&w.gate, &w.up], device) && fits(&w.down, device) && a.gate.as_ref().is_none_or(|g| g.val().device() == *device)
 }
 
 /// `plus + s · expert(n)` for a decode row `x [1, in]` over `n = norm(x)`,
@@ -223,7 +223,7 @@ pub fn always(a: &super::AlwaysOn, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
         eps.unwrap_or(0.0),
         has | SIGMOID,
         1,
-        false,
+        super::Shares::Scores.code(),
     ));
     let bits = gate_bits(w.act).expect("always_fits");
     let [g, u, d] = [&w.gate, &w.up, &w.down].map(|p| blocks(p, &device).expect("always_fits"));
@@ -328,34 +328,40 @@ pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>, norm: &RmsNorm) -> Option<[Ten
 }
 
 /// A routed layer's experts on one card for a decode row `x [1, in]`:
-/// `plus + Σ weight · expert(n)` over the top `k` that `router` picks for
-/// `n = norm(x)` ([`super::kquant_gpu::moe_route`],
+/// `plus + Σ weight · expert(n)`, `act` on the experts' gates, over the ones
+/// `choice` names for `n = norm(x)` ([`super::kquant_gpu::moe_route`],
 /// [`super::kquant_gpu::moe_swiglu`]). `banks`: gate, up and down of every
-/// expert. `None` where the shapes do not fit.
+/// expert. `None` where the shapes do not fit or no kernel has `act`.
 #[must_use]
-pub fn experts(router: &Linear, banks: [&GpuBank; 3], x: Tensor<2>, k: usize, renorm: bool, around: Around<'_>) -> Option<Tensor<2>> {
+pub fn experts(choice: super::Choice<'_>, banks: [&GpuBank; 3], act: Activation, x: Tensor<2>, around: Around<'_>) -> Option<Tensor<2>> {
     let [g, u, d] = banks.map(GpuBank::parts);
     let inp = x.dims()[1];
     if !one_f32_row(&x) || (g.2, g.3) != (u.2, u.3) || d.3 != g.2 || g.3 != inp {
         return None;
     }
-    let w = router.weight.val();
-    let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+    let (bits, k) = (gate_bits(act)?, choice.k());
     let (gamma, eps) = gamma_of(around.norm, inp).unzip();
     let eps = eps.unwrap_or(0.0);
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
-    let route = if whole {
-        Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
-            x.clone().into_dispatch(),
-            w.into_dispatch(),
-            gamma.clone().into_dispatch(),
-            eps,
-            has,
-            k,
-            renorm,
-        ))
-    } else {
-        super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, renorm)
+    let route = match choice {
+        super::Choice::Made(route) => route.clone(),
+        super::Choice::Router { router, k, shares } => {
+            let w = router.weight.val();
+            let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+            if whole {
+                Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
+                    x.clone().into_dispatch(),
+                    w.into_dispatch(),
+                    gamma.clone().into_dispatch(),
+                    eps,
+                    has,
+                    k,
+                    shares.code(),
+                ))
+            } else {
+                super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, shares)
+            }
+        }
     };
     let acts = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_experts(
         x.clone().into_dispatch(),
@@ -365,7 +371,7 @@ pub fn experts(router: &Linear, banks: [&GpuBank; 3], x: Tensor<2>, k: usize, re
         gamma.into_dispatch(),
         eps,
         [g.1, u.1],
-        has | PAIR,
+        has | bits,
         g.2,
         k,
     ));
@@ -455,7 +461,7 @@ pub trait FramedGpuOps: Backend {
     /// [in, experts]` f32. With [`SIGMOID`], `k` and `experts` 1: the weight
     /// is the product's sigmoid.
     #[allow(clippy::too_many_arguments)]
-    fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self>;
+    fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self>;
     /// One product of the `k` experts in `route` over their stacked weights:
     /// with [`PAIR`] the gates of `x [1, in]` as `[k, n_out]` (`beside`:
     /// `gamma`), else their weighted sum over `x [k, in]` as `[1, n_out]`
@@ -491,7 +497,7 @@ pub trait FramedGpuOps: Backend {
 mod cube_impl {
     use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, SCALE, SIGMOID, TANH};
     use crate::nn::GELU_TANH;
-    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
+    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self, Cold, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -535,11 +541,11 @@ mod cube_impl {
             raw[at + 4] = w[blk + 21 + t];
             raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
         } else {
-            raw[at + 4] = w[blk + 1 + t];
+            raw[at + 4] = flat(w, blk, t, code);
         }
     }
 
-    /// Where a lane's two runs of 4 values start in a block (`Q8_0`: one).
+    /// Where a lane's two runs of 4 values start in a block (of 32: one).
     #[cube]
     fn starts(t: usize, #[comptime] code: u32) -> (usize, usize) {
         let mut a = 4 * t;
@@ -556,7 +562,7 @@ mod cube_impl {
 
     /// Whether two kinds hold the same values in the same lanes.
     const fn alike(a: u32, b: u32) -> bool {
-        a == b || (a < 2 && b < 2)
+        a == b || (a < 2 && b < 2) || (a >= 3 && b >= 3)
     }
 
     /// Bits `from..` of `q` moved to `to..`.
@@ -580,7 +586,7 @@ mod cube_impl {
     fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
         let d = f32::reinterpret(raw[at]);
         let q = raw[at + 4];
-        let runs = comptime!(if code == 3 { 1usize } else { 2usize });
+        let runs = comptime!(if code >= 3 { 1usize } else { 2usize });
         // Per run: what `Σ f x` and `Σ x` count.
         let mut by = Array::<f32>::new(2usize);
         let mut less = Array::<f32>::new(2usize);
@@ -614,8 +620,10 @@ mod cube_impl {
             }
             high = raw[at + 5] >> (2 * (u / 8));
         } else {
-            by[0usize] = d * 256.0f32;
-            less[0usize] = d * 384.0f32;
+            // Whole numbers from `-levels / 2` on.
+            let levels = comptime!(if code == 3 { 256.0f32 } else if code == 4 { 16.0f32 } else { 32.0f32 });
+            by[0usize] = d * levels;
+            less[0usize] = d * comptime!(if code == 3 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
         }
         let mut acc = 0.0f32;
         #[unroll]
@@ -633,6 +641,12 @@ mod cube_impl {
                 } else if comptime!(code == 2) {
                     bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17u32) & 0x001E_0000) | ONE;
                     bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21u32) & 0x0060_0000;
+                } else if comptime!(code == 4) {
+                    // `v + 8` in 4 bits.
+                    bits = (shifted(q ^ 0x0808_0808, comptime!((8 * i) as u32), 19u32) & 0x0078_0000) | ONE;
+                } else if comptime!(code == 5) {
+                    // `v + 16` in 5 bits.
+                    bits = (shifted(q ^ 0x1010_1010, comptime!((8 * i) as u32), 18u32) & 0x007C_0000) | ONE;
                 } else {
                     // `v + 128` in 8 bits.
                     bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15u32) & 0x007F_8000) | ONE;
@@ -711,14 +725,14 @@ mod cube_impl {
         #[comptime] tail: bool,
     ) {
         let bv = comptime!(block_values(codes[0]));
-        let nv = comptime!(if codes[0] == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if codes[0] >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let t = usize::cast_from(UNIT_POS_X) % lpb;
         let steps = comptime!(un as usize);
         // A second kind with its values elsewhere reads `x` for itself.
         let sets = comptime!(if two && !alike(codes[0], codes[1]) { 2usize } else { 1usize });
-        let all = comptime!(un as usize * if codes[0] == 3 { 4usize } else { 8usize });
+        let all = comptime!(un as usize * if codes[0] >= 3 { 4usize } else { 8usize });
         let mut raw = Array::<u32>::new(comptime!(2 * un as usize * RAW));
         let mut xs = Array::<f32>::new(comptime!(sets * all));
         let mut gs = Array::<f32>::new(comptime!(sets * all));
@@ -791,8 +805,8 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let un = comptime!(unroll as usize);
         let nb = usize::cast_from(inp) / comptime!(block_values(codes[0]));
         let rows_w = (row * usize::cast_from(pitch.0), row * usize::cast_from(pitch.1));
@@ -852,7 +866,7 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        if comptime!(!two || (codes[0] == 3) == (codes[1] == 3)) {
+        if comptime!(!two || (codes[0] >= 3) == (codes[1] >= 3)) {
             dots::<N>(w, w2, x, gamma, row, 0usize, inp, pitch, 1.0f32, acc, sq, codes, two, unroll, norm);
         } else {
             let mut other = Array::<f32>::new(1usize);
@@ -1216,7 +1230,7 @@ mod cube_impl {
     /// softmaxes the logits and takes the best `k`
     /// ([`KQuantGpuOps::kq_moe_route`]).
     #[cube(launch_unchecked)]
-    fn route_pick_kernel(part: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, inp: u32, of: u32, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] renorm: bool, #[comptime] has: u32) {
+    fn route_pick_kernel(part: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, inp: u32, of: u32, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] shares: u32, #[comptime] has: u32) {
         let lane = usize::cast_from(UNIT_POS_X);
         let plane = usize::cast_from(UNIT_POS_Y);
         let ne_u = comptime!(ne as usize);
@@ -1341,8 +1355,11 @@ mod cube_impl {
                 #[unroll]
                 for j in 0..kk {
                     let mut v = picked[j];
-                    if comptime!(renorm) {
+                    if comptime!(shares == 1) {
                         v /= kept;
+                    }
+                    if comptime!(shares == 2) {
+                        v = 1.0f32;
                     }
                     out[j] = v;
                 }
@@ -1402,7 +1419,7 @@ mod cube_impl {
         /// The route is `aux[0]`; `gamma` a norm's or the residual.
         Experts { k: u32 },
         /// The router is `w[0]`.
-        Route { k: u32, renorm: bool },
+        Route { k: u32, shares: u32 },
     }
 
     impl<R: CubeRuntime> Launch<R> {
@@ -1637,7 +1654,7 @@ mod cube_impl {
                         );
                     }
                 }
-                Kind::Route { k, renorm } => {
+                Kind::Route { k, shares } => {
                     let ne = w[0].meta.shape()[1];
                     let spread = spread(c);
                     let of = spread * c[0];
@@ -1670,7 +1687,7 @@ mod cube_impl {
                             of,
                             u(ne),
                             k,
-                            renorm,
+                            shares,
                             *has,
                         );
                     }
@@ -1867,10 +1884,10 @@ mod cube_impl {
             (q, k, v)
         }
 
-        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self> {
+        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self> {
             let [x, w, gamma] = [x, w, gamma].map(into_contiguous);
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, 2 * k]));
-            let kind = Kind::Route { k: k as u32, renorm };
+            let kind = Kind::Route { k: k as u32, shares };
             Launch { kind, x, gamma, w: vec![w], aux: vec![], outs: vec![out.clone()], eps, codes: [0; 3], has }.go();
             out
         }
@@ -1934,7 +1951,7 @@ mod fusion_impl {
         Row { eps: f32, codes: [u32; 2], has: u32, out: usize },
         Heads { eps: f32, codes: [u32; 3], has: u32, outs: [usize; 3] },
         Conv { eps: f32, code: u32, has: u32 },
-        Route { eps: f32, has: u32, k: usize, renorm: bool },
+        Route { eps: f32, has: u32, k: usize, shares: u32 },
         Experts { eps: f32, codes: [u32; 2], has: u32, out: usize, k: usize },
     }
 
@@ -1965,9 +1982,9 @@ mod fusion_impl {
                     let (y, window) = B1::framed_conv(x, w, gamma, window, taps, eps, code, has);
                     vec![y, window]
                 }
-                Kind::Route { eps, has, k, renorm } => {
+                Kind::Route { eps, has, k, shares } => {
                     let [x, w, gamma] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
-                    vec![B1::framed_route(x, w, gamma, eps, has, k, renorm)]
+                    vec![B1::framed_route(x, w, gamma, eps, has, k, shares)]
                 }
                 Kind::Experts { eps, codes, has, out, k } => {
                     let [x, route, beside] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
@@ -1996,10 +2013,10 @@ mod fusion_impl {
     }
 
     impl<B: FusionBackend + FramedGpuOps> FramedGpuOps for Fusion<B> {
-        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self> {
+        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self> {
             let client = x.client.clone();
             let ins = [x.into_ir(), w.into_ir(), gamma.into_ir()];
-            let [y] = register::<B, 1>(&client, "mummu_framed_route", Kind::Route { eps, has, k, renorm }, &ins, [Shape::new([1, 2 * k])]);
+            let [y] = register::<B, 1>(&client, "mummu_framed_route", Kind::Route { eps, has, k, shares }, &ins, [Shape::new([1, 2 * k])]);
             y
         }
 
@@ -2122,7 +2139,7 @@ mod tests {
         let mut norm = crate::nn::rms_norm(inp, 1e-5, &device);
         norm.gamma = Param::from_tensor(Tensor::<1>::from_data(TensorData::new(row(inp, 5).iter().map(|v| v + 1.5).collect::<Vec<_>>(), [inp]), &device));
         let (x, plus) = (two(&row(inp, 1), &device), two(&row(inp, 9), &device));
-        for (ne, k, renorm) in [(8usize, 2usize, true), (40, 8, false)] {
+        for (ne, k, shares) in [(8usize, 2usize, crate::nn::Shares::Renormalized), (40, 8, crate::nn::Shares::Scores), (16, 16, crate::nn::Shares::Ones)] {
             let bank = |out: usize, inp: usize, kind: Kind, seed: usize| {
                 let ws: Vec<_> = (0..ne).map(|e| random_weight(kind, out, inp, (seed + e) as u64)).collect();
                 GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).expect("lands")
@@ -2137,25 +2154,32 @@ mod tests {
                 // Summed in f64: a matmul on the card may round to f16.
                 let nh = host(nx.clone());
                 let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
-                let route = moe_route(two(&logits, &device), k, renorm);
-                let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
+                let route = moe_route(two(&logits, &device), k, shares);
+                // The norm ahead has nothing to do with the activation.
+                for act in if n.is_some() { &[Activation::Silu, Activation::GeluTanh][..] } else { &[Activation::GeluTanh] }.iter().copied() {
+                let choice = crate::nn::Choice::Router { router: &router, k, shares };
+                let want = host(moe_swiglu(&g, &u, &d, act, nx.clone(), &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
                 for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])).map(Some).chain([None]) {
                     // `None`: whichever wins the race.
                     *cube_impl::FORCE.lock().unwrap() = c;
-                    let got = experts(&router, [&g, &u, &d], x.clone(), k, renorm, Around { norm: n, plus: Some(plus.clone()) }).map(host);
+                    let got = experts(choice, [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host);
+                    // The same, chosen before.
+                    let made = experts(crate::nn::Choice::Made(&route), [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host).expect("shapes");
+                    assert!(made.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-4 * scale), "{ne} experts, chosen before");
                     *cube_impl::FORCE.lock().unwrap() = None;
                     for (i, (a, b)) in got.expect("shapes").iter().zip(&want).enumerate() {
-                        assert!((a - b).abs() <= 1e-4 * scale, "{ne} experts {c:?} [{i}]: {a} for {b}");
+                        assert!((a - b).abs() <= 1e-4 * scale, "{ne} experts {act:?} {c:?} [{i}]: {a} for {b}");
                     }
                 }
                 // Nothing is checked on the card: a choice over NaNs has to
                 // stay inside the banks.
                 let nan = two(&vec![f32::NAN; inp], &device);
                 *cube_impl::FORCE.lock().unwrap() = Some([4, 2, 1]);
-                let got = host(experts(&router, [&g, &u, &d], nan, k, renorm, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
+                let got = host(experts(choice, [&g, &u, &d], act, nan, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
                 *cube_impl::FORCE.lock().unwrap() = None;
                 assert!(got.iter().all(|v| v.is_nan()));
+                }
             }
         }
     }
@@ -2186,7 +2210,7 @@ mod tests {
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
         let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
-        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80].into_iter().enumerate() {
+        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
             let (l, w, b) = lin(kind, out, inp, 1 + s, true);

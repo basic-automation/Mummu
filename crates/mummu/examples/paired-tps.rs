@@ -1,0 +1,93 @@
+//! Prompt time and decode rate of files against each other, a turn each:
+//!
+//! `paired-tps <cpu|cuda> <rounds> <prompt tokens> <gen> [tuned] <gguf>...`
+//!
+//! Every file is loaded and warmed first; then the rounds go through them in
+//! order, forward and back, so that what else the machine does falls on all
+//! of them alike. Medians, and the median of each round's ratio to the first
+//! file. One file alone also says what memory the process holds.
+
+use std::time::Instant;
+
+use mummu::decode::{SamplerOptions, speculative_loop_with};
+
+fn held(key: &str) -> f64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let device = match a[0].as_str() {
+        #[cfg(feature = "cuda")]
+        "cuda" => mummu::backend::cuda_device(),
+        _ => mummu::backend::cpu_device(),
+    };
+    let [rounds, len, ngen] = [1, 2, 3].map(|i| a[i].parse::<usize>().expect("a number"));
+    let tuned = a[4] == "tuned";
+    let files = &a[if tuned { 5 } else { 4 }..];
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+    let graphs: Vec<_> = files
+        .iter()
+        .map(|f| {
+            let path = std::path::Path::new(f);
+            let ob = mummu::onboard::onboard_gguf(path, &device, mummu::onboard::Options::default()).expect("loads");
+            let tok = ob.tokenizer.expect("a tokenizer");
+            let ids = |t: &str| tok.encode(t, false).expect("encodes").get_ids().to_vec();
+            let mut g = ob.graph;
+            if tuned {
+                mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(path), ids(mummu::auto::LM_SAMPLE_TEXT), &device).expect("tunes");
+            }
+            let mut prompt = ids(&"The history of the printing press begins long before Gutenberg, with seals, stamps and carved blocks of wood. ".repeat(len / 16 + 1));
+            prompt.truncate(len);
+            (g, prompt)
+        })
+        .collect();
+    let run = |i: usize| {
+        let (g, prompt) = &graphs[i];
+        let (t, mut first) = (Instant::now(), None);
+        let out = rt
+            .block_on(speculative_loop_with(g, prompt, ngen, &SamplerOptions::greedy(), &device, |_| {
+                first.get_or_insert_with(|| t.elapsed().as_secs_f64());
+                std::ops::ControlFlow::Continue(())
+            }, mummu::spec::Mode::Off, None))
+            .expect("runs");
+        let (all, first) = (t.elapsed().as_secs_f64(), first.unwrap_or(0.0));
+        (first * 1e3, out.ids.len().saturating_sub(1) as f64 / (all - first))
+    };
+    for i in 0..graphs.len() {
+        (0..3).for_each(|_| drop(run(i)));
+    }
+    let load = || std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().next().unwrap_or("").to_string();
+    let from = load();
+    let mut seen = vec![Vec::new(); graphs.len()];
+    for r in 0..rounds {
+        for i in 0..graphs.len() {
+            let i = if r % 2 == 0 { i } else { graphs.len() - 1 - i };
+            seen[i].push(run(i));
+        }
+    }
+    println!("{}, {len} prompt tokens, {ngen} made, {rounds} rounds, load {from} to {}", a[0], load());
+    for (f, s) in files.iter().zip(&seen) {
+        let of = |k: &dyn Fn(&(f64, f64), &(f64, f64)) -> f64| median(s.iter().zip(&seen[0]).map(|(s, z)| k(s, z)).collect());
+        println!(
+            "  prompt {:.1} ms ({:.2}x), {:.1} tokens a second ({:.2}x)  {}",
+            of(&|s, _| s.0),
+            of(&|s, z| s.0 / z.0),
+            of(&|s, _| s.1),
+            of(&|s, z| s.1 / z.1),
+            std::path::Path::new(f).file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    if files.len() == 1 {
+        println!("  resident {:.0} MiB, of it {:.0} not the file's; most {:.0}", held("VmRSS:"), held("RssAnon:"), held("VmHWM:"));
+        if let Some(b) = mummu::backend::persistent_memory(&device) {
+            println!("  card: {:.0} MiB taken for good", b as f64 / 1048576.0);
+        }
+    }
+}

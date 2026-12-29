@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Caps, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams, Ungated};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -44,13 +44,13 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
     Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
 }
 
-const DENSE: FeedForward = FeedForward::Dense { width: 128, act: Activation::Silu };
-
-const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
+const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
-    FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: SOFTMAX, shared }
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared, ungated: None }
 }
+
+const EXPERTS: FeedForward = routed(None);
 
 const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
 
@@ -94,18 +94,20 @@ impl Toy {
             folded: None,
             eos: vec![0],
             max_positions: Some(512),
+            expert_widths: Vec::new(),
+            down_blocks: Vec::new(),
         };
         Self { name: "", arch, x }
     }
 
-    /// Attention with biases, dense layers.
+    /// Attention with biases.
     pub fn plain() -> Self {
-        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, k_bias: true, ..attention(None) }), DENSE); 2])
+        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, k_bias: true, ..attention(None) }), EXPERTS); 2])
     }
 
     /// Attention with per-head q/k norms, the table as the head.
     pub fn tied() -> Self {
-        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), DENSE); 2]);
+        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), EXPERTS); 2]);
         t.x.output = Output::Tied;
         t
     }
@@ -113,7 +115,7 @@ impl Toy {
     /// A short convolution, then attention.
     pub fn conv() -> Self {
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, DENSE)]);
+        let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, EXPERTS), layer(attn, EXPERTS)]);
         t.x.output = Output::Tied;
         t.x.out_norm = Some("token_embd_norm.weight");
         t
@@ -121,7 +123,7 @@ impl Toy {
 
     /// Routed experts, q/k norms over the projection.
     pub fn routed() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { renormalize: false, ..SOFTMAX }, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None, ungated: None };
         Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
     }
 
@@ -146,7 +148,7 @@ impl Toy {
 
     /// `DeltaNet`, then gated attention with partial rotation.
     pub fn delta() -> Self {
-        let mut t = Self::hybrid("qwen35", DENSE, GdnGate::Silu);
+        let mut t = Self::hybrid("qwen35", EXPERTS, GdnGate::Silu);
         t.x.output = Output::Tied;
         t
     }
@@ -177,22 +179,21 @@ impl Toy {
         t.drafting()
     }
 
-    /// Layers no one family mixes: short conv, `DeltaNet` and attention, dense
-    /// and routed, a shared expert without a gate.
+    /// Layers no one family mixes: short conv, `DeltaNet` and attention, with
+    /// and without a shared expert, which has no gate.
     pub fn mixture() -> Self {
-        let mut t = Self::hybrid("nobody", DENSE, GdnGate::Silu);
+        let mut t = Self::hybrid("nobody", EXPERTS, GdnGate::Silu);
         let shared = Some(SharedExpert { width: 32, gated: false });
         t.x.layers.insert(0, layer(Mixer::ShortConv { kernel: 3 }, routed(shared)));
         t.x.layers.push(layer(Mixer::Attention(attention(None)), routed(shared)));
         t
     }
 
-    /// A dense layer, then experts scored each on its own, with a bias on the
-    /// choice; the rotation's divisors in the file.
+    /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { score: Score::Sigmoid, renormalize: true, biased: true }, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, weighted: true, biased: true }), act: Activation::Silu, shared: None, ungated: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, ffn)]);
+        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
         t
     }
@@ -200,7 +201,7 @@ impl Toy {
     /// Constants on the table, the parts, the attention scores and the
     /// logits.
     pub fn scaled() -> Self {
-        let mut t = Self::new("somebody", vec![layer(Mixer::Attention(attention(None)), DENSE); 2]);
+        let mut t = Self::new("somebody", vec![layer(Mixer::Attention(attention(None)), EXPERTS); 2]);
         t.x.scales = Scales { table: 12.0, part: 0.25, logits: 8.0 };
         t.x.rope.gain = (SCORES * 32f32.sqrt()).sqrt();
         t.x.output = Output::Tied;
@@ -208,14 +209,13 @@ impl Toy {
     }
 
     /// Layers that see the last [`WINDOW`] tokens and turn at a base of their
-    /// own, every third the whole text; parts normed on both sides, a GELU
-    /// gate, scaled rows, capped logits, two key/value heads.
+    /// own, every third the whole text; parts normed on both sides,
+    /// scaled rows, capped logits, two key/value heads.
     pub fn windowed() -> Self {
-        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
         let mut attn = attention(Some(QkNorm::Head));
         attn.shape.num_kv_heads = 2;
         let near = Attention { window: Some(WINDOW), local: true, ..attn };
-        let mut t = Self::new("gemma3", [near, near, attn, near].map(|a| Layer { twice: true, ..layer(Mixer::Attention(a), ffn) }).to_vec());
+        let mut t = Self::new("gemma3", [near, near, attn, near].map(|a| Layer { twice: true, ..layer(Mixer::Attention(a), EXPERTS) }).to_vec());
         #[allow(clippy::cast_precision_loss)]
         let rows = (HIDDEN as f32).sqrt();
         t.x.scales.table = rows;
@@ -249,8 +249,7 @@ impl Toy {
         let mut t = Self { arch: "gemma4", ..Self::windowed() };
         let far = Attention { shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 }, window: None, local: false, normed_values: true, ..attention(Some(QkNorm::Head)) };
         let near = Attention { shape: HeadShape { head_dim: 16, ..far.shape }, window: Some(WINDOW), local: true, ..far };
-        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
-        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), ffn) };
+        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), EXPERTS) };
         t.x.layers = vec![of(near, None), of(far, None), of(near, None), of(near, Some(2)), of(far, Some(1)), of(near, Some(2))];
         #[allow(clippy::cast_precision_loss)]
         let root = |d: usize| (d as f32).sqrt().sqrt();
@@ -261,11 +260,9 @@ impl Toy {
         t
     }
 
-    /// Layers over learned positions: norms with a bias, plain feed-forward
-    /// parts.
+    /// Layers over learned positions: norms with a bias.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
-        let ffn = FeedForward::Plain { width: 128, act: Activation::Gelu, bias: true };
-        let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), ffn); 2]);
+        let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), EXPERTS); 2]);
         t.x.norm = NormKind::Layer;
         t.x.positions = Some(positions);
         t.x.max_positions = Some(positions.rows);
@@ -294,9 +291,25 @@ impl Toy {
         t.x.table = 16;
         t.x.layers.truncate(1);
         t.x.passes = 3;
-        for l in &mut t.x.layers {
-            l.ffn = FeedForward::Plain { width: 128, act: Activation::GeluTanh, bias: true };
-        }
+        t
+    }
+
+    /// [`Self::shared`] with experts without a gate (and an expert every
+    /// token runs) in its one layer: PL-BERT's feed-forward part as a voice
+    /// model's file holds it. One router chooses at every pass, from that
+    /// pass's input; `widths` add up to 64.
+    pub fn shared_ungated(top_k: usize, widths: &[usize]) -> Self {
+        let mut t = Self::shared();
+        t.x.layers[0].ffn = FeedForward::Routed {
+            width: widths.iter().sum(),
+            experts: widths.len(),
+            top_k,
+            by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
+            act: Activation::Gelu,
+            shared: Some(SharedExpert { width: 12, gated: false }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
+        };
+        t.x.expert_widths = vec![widths.to_vec()];
         t
     }
 
@@ -315,6 +328,101 @@ impl Toy {
         [enc, dec]
     }
 
+    /// Every `n` layers run the experts the first of them chooses.
+    fn blocks_of(mut self, n: usize) -> Self {
+        for (l, layer) in self.x.layers.iter_mut().chain(&mut self.x.draft).enumerate() {
+            if let FeedForward::Routed { by, .. } = &mut layer.ffn
+                && l % n != 0
+            {
+                *by = Chosen::Block { leader: l - l % n };
+            }
+        }
+        self
+    }
+
+    /// `GELU`'s tanh form on the gate of every expert.
+    fn gelu(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            if let FeedForward::Routed { act, .. } = &mut l.ffn {
+                *act = Activation::GeluTanh;
+            }
+        }
+        self
+    }
+
+    /// An expert without a gate beside every layer's routed ones.
+    fn sharing(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            if let FeedForward::Routed { shared, .. } = &mut l.ffn {
+                *shared = Some(SharedExpert { width: 64, gated: false });
+            }
+        }
+        self
+    }
+
+    /// Two blocks of two layers, `SiLU`.
+    pub fn pairs() -> Self {
+        let mut t = Self::tied();
+        t.x.layers.extend(t.x.layers.clone());
+        t.blocks_of(2)
+    }
+
+    /// One choice for the whole trunk, `SiLU`; the draft layer has a router
+    /// of its own.
+    pub fn one_choice() -> Self {
+        Self::hybrid("qwen35moe", routed(SHARED), GdnGate::Silu).drafting().blocks_of(2)
+    }
+
+    /// A router a layer, `GELU`.
+    pub fn gelu_routed() -> Self {
+        Self::tied().sharing().gelu()
+    }
+
+    /// Two layers a choice, `GELU`, over windows.
+    pub fn gelu_pairs() -> Self {
+        Self::windowed().gelu().blocks_of(2)
+    }
+
+    /// One choice for every layer, `GELU`, an always-on expert beside each:
+    /// what the converter writes.
+    pub fn converted() -> Self {
+        Self::windowed().sharing().gelu().blocks_of(4)
+    }
+
+    /// Two layers a choice where the last layers keep no keys: the choice is
+    /// made ahead of them, for more rows than they are given.
+    pub fn gelu_borrowing() -> Self {
+        Self::borrowing().gelu().blocks_of(2)
+    }
+
+    /// Experts without a gate, as Whisper's and ALBERT's feed-forward parts
+    /// split: exact `GELU` between two matrices with biases, the units of a
+    /// layer stored expert after expert at widths of their own, a bias on the
+    /// router and on the output, and an expert without a gate every token
+    /// runs (of another width in each layer). The router picks `top_k` of
+    /// four.
+    pub fn ungated(top_k: usize) -> Self {
+        let ffn = |width, shared| FeedForward::Routed {
+            width,
+            experts: 4,
+            top_k,
+            by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
+            act: Activation::Gelu,
+            shared: Some(SharedExpert { width: shared, gated: false }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
+        };
+        let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
+        let mut t = Self::new("qwen3", vec![layer(attn, ffn(64, 20)), layer(attn, ffn(48, 12))]);
+        t.x.output = Output::Tied;
+        t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 12]];
+        t
+    }
+
+    /// Layers that share a router or have another gate than `SiLU`.
+    pub fn shared_choices() -> Vec<Self> {
+        Self::all().into_iter().skip_while(|t| t.name != "pairs").collect()
+    }
+
     /// A draft layer shaped like the last one.
     fn drafting(mut self) -> Self {
         let last = *self.x.layers.last().expect("a layer");
@@ -325,7 +433,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 14] = [
+        let all: [(&str, fn() -> Self); 20] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -340,6 +448,12 @@ impl Toy {
             ("windowed", Self::windowed),
             ("capped", Self::capped),
             ("borrowing", Self::borrowing),
+            ("pairs", Self::pairs),
+            ("one_choice", Self::one_choice),
+            ("gelu_routed", Self::gelu_routed),
+            ("gelu_pairs", Self::gelu_pairs),
+            ("converted", Self::converted),
+            ("gelu_borrowing", Self::gelu_borrowing),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -358,8 +472,27 @@ impl Toy {
     pub fn wide(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             match &mut l.ffn {
-                FeedForward::Dense { width, .. } | FeedForward::Plain { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
+                FeedForward::Unrouted { width } | FeedForward::Tower { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
             }
+        }
+        self
+    }
+
+    /// The same model with the feed-forward part of a dense one in every
+    /// layer: what no loader may take.
+    #[cfg(test)]
+    pub fn dense(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            l.ffn = FeedForward::Unrouted { width: 128 };
+        }
+        self
+    }
+
+    /// [`Self::dense`] with two matrices a layer, as older encoders have.
+    #[cfg(test)]
+    pub fn plain_dense(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            l.ffn = FeedForward::Tower { width: 128, act: Activation::Gelu, bias: true };
         }
         self
     }
@@ -389,7 +522,7 @@ impl Toy {
             .kv_f32(&k(if x.norm == NormKind::Rms { "attention.layer_norm_rms_epsilon" } else { "attention.layer_norm_epsilon" }), x.eps as f32)
             .kv_f32(&k("rope.freq_base"), x.rope.theta)
             .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
-        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width, .. } = l.ffn { Some(width) } else { None }) {
+        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Unrouted { width } = l.ffn { Some(width) } else { None }) {
             g = g.kv_u32(&k("feed_forward_length"), n(width));
         }
         if let Some(&e) = x.eos.first() {
@@ -413,7 +546,26 @@ impl Toy {
             g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
             g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
         }
-        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { route: Route { score: Score::Sigmoid, .. }, .. })) {
+        // What the family has is not said again.
+        let act = x.layers.iter().find_map(|l| if let FeedForward::Routed { act, .. } = l.ffn { Some(act) } else { None }).unwrap_or(Activation::Silu);
+        let ungated = x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { ungated: Some(_), .. }));
+        if super::arch::facts(self.arch).gate != act || ungated {
+            g = g.kv_str(&k("feed_forward.activation"), match act {
+                Activation::Silu => "silu",
+                Activation::Gelu => "gelu",
+                _ => "gelu_pytorch_tanh",
+            });
+        }
+        if ungated {
+            let all: Vec<i32> = x.expert_widths.iter().flatten().map(|&w| i32::try_from(w).expect("small")).collect();
+            g = g.kv_i32_array(&k("expert_feed_forward_lengths"), &all);
+        }
+        let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
+        let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
+        if block > 1 {
+            g = g.kv_u32(&k("expert_route_block"), n(block));
+        }
+        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Router(Route { score: Score::Sigmoid, .. }), .. })) {
             g = g.kv_u32(&k("expert_gating_func"), 2);
         }
         if let Some(w) = x.layers.iter().find_map(|l| if let Mixer::Attention(a) = l.mixer { a.window } else { None }) {

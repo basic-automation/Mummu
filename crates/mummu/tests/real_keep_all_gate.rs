@@ -10,7 +10,7 @@
 //! argmax agreement with the f32 logits (not gated).
 //!
 //! ```text
-//! MUMMU_OLMOE_GGUF=… MUMMU_QWEN35_GGUF=… MUMMU_LFM2_GGUF=… \
+//! MUMMU_OLMOE_GGUF=… \
 //! MUMMU_GATE_OUT=dir [MUMMU_GATE_REF=dir] \
 //!   cargo test --release -p mummu --test real_keep_all_gate -- --ignored --nocapture --test-threads 1
 //! ```
@@ -86,20 +86,6 @@ fn path(var: &str) -> Option<PathBuf> {
 #[ignore = "needs real weights"]
 fn keep_all_on_real_weights() {
     let device = mummu::backend::cpu_device();
-    if let Some(p) = path("MUMMU_LFM2_GGUF") {
-        let load = || mummu::onboard::open(&p, &device).expect("lfm2");
-        let f = run(&mummu::import::with_float_load(load));
-        gate("lfm2", &f);
-        let m = load();
-        agreement("lfm2", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
-    }
-    if let Some(p) = path("MUMMU_QWEN35_GGUF") {
-        let load = || mummu::onboard::open(&p, &device).expect("qwen35");
-        let f = run(&mummu::import::with_float_load(load));
-        gate("qwen35", &f);
-        let m = load();
-        agreement("qwen35", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
-    }
     if let Some(p) = path("MUMMU_OLMOE_GGUF") {
         let load = || mummu::onboard::open(&p, &device).expect("olmoe");
         let f = run(&mummu::import::with_float_load(load));

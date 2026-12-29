@@ -510,7 +510,7 @@ fn race(m: &mut Loaded) {
             // What was recorded launches as before; what the model computed
             // still holds.
             super::decoder::release();
-            mummu::home::HOME.run(|| m.lm.graph.decode_session.clear());
+            mummu::home::HOME.run(|| m.lm.graph.forget_recorded());
         }
         if !s.done {
             return;
@@ -528,7 +528,7 @@ fn race(m: &mut Loaded) {
         // What was recorded ran the settings of then.
         super::decoder::release();
         let done = mummu::home::HOME.run(|| {
-            m.lm.graph.decode_session.clear();
+            m.lm.graph.forget_recorded();
             knobs.run(&mut m.lm.graph, give_way)
         });
         match done {

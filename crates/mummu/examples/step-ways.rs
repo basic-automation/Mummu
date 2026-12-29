@@ -18,9 +18,9 @@ fn main() {
     let sample = ob.tokenizer.expect("tokenizer").encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
     let id = mummu::auto::file_id(&path);
     mummu::auto::tune_graph(&mut g, &id, sample.clone(), &dev).expect("tune");
-    let picked = g.pool.read().unwrap().as_ref().map(|p| p.current_num_threads());
-    println!("weights {id}: picked {picked:?} threads, team {}", g.host.team());
-    g.host.set_ways(None);
+    let picked = g.threads().read().unwrap().as_ref().map(|p| p.current_num_threads());
+    println!("weights {id}: picked {picked:?} threads, team {}", g.host().team());
+    g.host().set_ways(None);
     let ranked = mummu::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let mut arms = Vec::new();
@@ -39,9 +39,9 @@ fn main() {
         for i in 0..arms.len() {
             let i = if round % 2 == 0 { i } else { arms.len() - 1 - i };
             let (_, team, _, pool) = &arms[i];
-            *g.pool.write().unwrap() = Some(Arc::clone(pool));
-            g.host.set_team(*team);
-            g.host.set_draft_team(*team);
+            *g.threads().write().unwrap() = Some(Arc::clone(pool));
+            g.host().set_team(*team);
+            g.host().set_draft_team(*team);
             for (r, &rows) in ROWS.iter().enumerate() {
                 let mut cache = base.snapshot();
                 for k in 0..4 {

@@ -124,6 +124,9 @@ pub struct MoeLayer<L> {
     pool: Arc<ExpertPool>,
     layout: SeqLayout,
     out_dim: usize,
+    /// The experts' channels as a file cut them ([`conv_ranges`]), kept
+    /// through a rebuild of float experts.
+    cut: Option<Vec<Range<usize>>>,
 }
 
 impl<L: Dense> MoeLayer<L> {
@@ -153,7 +156,7 @@ impl<L> MoeLayer<L> {
     }
 
     fn new(dense: L, experts: Vec<Arc<dyn ExpertExec>>, layout: SeqLayout, out_dim: usize) -> Self {
-        Self { dense, pool: Arc::new(ExpertPool::new(vec![experts])), layout, out_dim }
+        Self { dense, pool: Arc::new(ExpertPool::new(vec![experts])), layout, out_dim, cut: None }
     }
 }
 
@@ -298,6 +301,29 @@ fn conv_experts(c: &Conv, experts: usize) -> Vec<Arc<dyn ExpertExec>> {
         .collect()
 }
 
+fn cut_experts(c: &Conv, ranges: &[Range<usize>]) -> Vec<Arc<dyn ExpertExec>> {
+    let halo = c.spec().pads();
+    ranges.iter().map(|r| Arc::new(ConvExpert { conv: c.shallow(), out: r.clone().collect(), halo }) as Arc<dyn ExpertExec>).collect()
+}
+
+/// A conv on the expert path whose experts are the output channels
+/// `ranges` (contiguous, in order, covering every channel): a file's cut.
+///
+/// # Panics
+/// `ranges` do not cover the channels one after another, or the conv is
+/// grouped or int8.
+#[must_use]
+pub fn conv_ranges(c: Conv, ranges: &[Range<usize>]) -> MoeLayer<Conv> {
+    let co = c.channels().1;
+    let spec = *c.spec();
+    assert!(spec.groups == 1 && c.int8_shared().is_none(), "a file's experts: an ungrouped float conv");
+    assert!(ranges.first().is_some_and(|r| r.start == 0) && ranges.last().is_some_and(|r| r.end == co) && ranges.windows(2).all(|w| w[0].end == w[1].start), "experts {ranges:?} of {co} channels");
+    let e = cut_experts(&c, ranges);
+    let mut m = MoeLayer::new(c, e, SeqLayout::Channels, co);
+    m.cut = Some(ranges.to_vec());
+    m
+}
+
 /// A conv on the expert path.
 #[must_use]
 pub fn conv(c: Conv, experts: usize) -> MoeLayer<Conv> {
@@ -318,7 +344,10 @@ impl MoeLayer<Conv> {
     /// (its knobs, placement) keeps it.
     fn rebuild(&mut self) {
         let n = self.pool.row_len(0);
-        let experts = conv_experts(&self.dense, n);
+        let experts = match &self.cut {
+            Some(cut) if self.dense.int8_shared().is_none() => cut_experts(&self.dense, cut),
+            _ => conv_experts(&self.dense, n),
+        };
         if experts.len() == n {
             for (e, x) in experts.into_iter().enumerate() {
                 drop(self.pool.swap(0, e, x));
