@@ -193,26 +193,27 @@ fn gpu() -> Option<&'static Gpu> {
 
 impl Gpu {
     fn pipe(&self, kind: Kind) -> wgpu::ComputePipeline {
-        let mut pipes = self.pipes.lock().unwrap_or_else(PoisonError::into_inner);
-        pipes
-            .entry(kind)
-            .or_insert_with(|| {
-                let desc = wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader(kind).into()) };
-                // SAFETY: every index is below what [`Held::start`] binds:
-                // rows below `out`, blocks below `nb`, activation rows at
-                // most `m - 1`; the one word read past an unaligned block is
-                // covered by the spare word [`Held::new`] adds.
-                let module = unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) };
-                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: None,
-                    layout: None,
-                    module: &module,
-                    entry_point: None,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                })
-            })
-            .clone()
+        if let Some(p) = self.pipes.lock().unwrap_or_else(PoisonError::into_inner).get(&kind) {
+            return p.clone();
+        }
+        // Compiled outside the lock: a product task that finds it held
+        // waits instead of working, and the compiler may want threads of
+        // its own. Two that compile at once waste the work, no more.
+        let desc = wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader(kind).into()) };
+        // SAFETY: every index is below what [`Held::start`] binds:
+        // rows below `out`, blocks below `nb`, activation rows at
+        // most `m - 1`; the one word read past an unaligned block is
+        // covered by the spare word [`Held::new`] adds.
+        let module = unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) };
+        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: None,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        self.pipes.lock().unwrap_or_else(PoisonError::into_inner).entry(kind).or_insert(pipe).clone()
     }
 }
 

@@ -407,7 +407,9 @@ pub type Reload = std::sync::Arc<dyn Fn() -> Result<Tensor<3>, String> + Send + 
 /// runs in int8 nothing reads them, so they can be let go
 /// ([`crate::auto::QuantSite::settle`]) if their file can give them back.
 struct Floats {
-    kept: std::sync::RwLock<Option<std::sync::Arc<Taps>>>,
+    /// The taps, and how many times they were let go: a load that started
+    /// before a `let_go` must not put them back after it.
+    kept: std::sync::RwLock<(u64, Option<std::sync::Arc<Taps>>)>,
     reload: Option<Reload>,
     groups: usize,
     depthwise: bool,
@@ -417,16 +419,16 @@ impl Floats {
     fn new(w: &Tensor<3>, groups: usize, reload: Option<Reload>) -> std::sync::Arc<Self> {
         let taps = Taps::of(w, groups).materialised();
         let depthwise = matches!(taps, Taps::Depthwise { .. });
-        std::sync::Arc::new(Self { kept: std::sync::RwLock::new(Some(std::sync::Arc::new(taps))), reload, groups, depthwise })
+        std::sync::Arc::new(Self { kept: std::sync::RwLock::new((0, Some(std::sync::Arc::new(taps)))), reload, groups, depthwise })
     }
 
     /// Not read before something asks.
     fn unread(cig: usize, groups: usize, reload: Reload) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { kept: std::sync::RwLock::new(None), reload: Some(reload), groups, depthwise: cig == 1 })
+        std::sync::Arc::new(Self { kept: std::sync::RwLock::new((0, None)), reload: Some(reload), groups, depthwise: cig == 1 })
     }
 
     fn held(&self) -> Option<std::sync::Arc<Taps>> {
-        self.kept.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.kept.read().unwrap_or_else(std::sync::PoisonError::into_inner).1.clone()
     }
 
     fn from_file(&self) -> Tensor<3> {
@@ -443,18 +445,33 @@ impl Floats {
         self.held().unwrap_or_else(|| self.load())
     }
 
-    /// The taps, to run with: once read they stay.
+    /// The taps, to run with: once read they stay. Read outside the lock:
+    /// reading them back dequantizes, which is split among the pool's
+    /// threads, and one that waits there may take up a chunk that needs
+    /// these same taps — held across that, the lock is the freeze of
+    /// 2026-12-25 (`Site::materialized`). Two that read at once waste the
+    /// work, no more; a `let_go` during the read still wins.
     fn get(&self) -> std::sync::Arc<Taps> {
-        if let Some(t) = self.held() {
+        let (epoch, held) = {
+            let kept = self.kept.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (kept.0, kept.1.clone())
+        };
+        if let Some(t) = held {
             return t;
         }
+        let taps = self.load();
         let mut kept = self.kept.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::sync::Arc::clone(kept.get_or_insert_with(|| self.load()))
+        if kept.0 == epoch && kept.1.is_none() {
+            kept.1 = Some(std::sync::Arc::clone(&taps));
+        }
+        kept.1.clone().unwrap_or(taps)
     }
 
     fn let_go(&self) {
         if self.reload.is_some() {
-            *self.kept.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let mut kept = self.kept.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.0 += 1;
+            kept.1 = None;
         }
     }
 }
@@ -1525,6 +1542,35 @@ mod general_tests {
         c.quantise(None).unwrap();
         c.settle();
         assert!(c.holds_floats());
+    }
+
+    /// Reading the taps back happens outside their lock: while one thread
+    /// is stuck in the reload, `let_go` still answers, and the late load
+    /// does not put the taps back after it (the lock-across-the-pool
+    /// freeze shape, 2026-12-25).
+    #[test]
+    fn a_slow_reload_neither_blocks_nor_undoes_let_go() {
+        let w = t3(&rand(8 * 8 * 3, 5), [8, 8, 3]);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release = std::sync::Mutex::new(release_rx);
+        let floats = Floats::unread(8, 1, std::sync::Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release.lock().expect("release").recv();
+            Ok(w.clone())
+        }));
+        let getting = {
+            let floats = std::sync::Arc::clone(&floats);
+            std::thread::spawn(move || floats.get())
+        };
+        entered_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the reload starts");
+        // Neither waits for the reload.
+        assert!(floats.held().is_none());
+        floats.let_go();
+        let _ = release_tx.send(());
+        let taps = getting.join().expect("the load finishes");
+        assert!(floats.held().is_none(), "let_go during the load wins");
+        drop(taps);
     }
 
     #[test]

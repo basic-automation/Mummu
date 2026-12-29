@@ -239,7 +239,10 @@ impl<W: AsRef<KQuantWeight> + Send + Sync + 'static> Laid<W> {
     }
 
     fn words(&self) -> &Vec<u32> {
-        self.words.get_or_init(|| layout_words(&self.weights()).0)
+        // Laid out on the pool (`layout_into` is parallel): made outside the
+        // cell's lock, as `init::once` says and why — a worker waiting in
+        // the layout may take up work that reads these same words.
+        crate::init::once(&self.words, || layout_words(&self.weights()).0)
     }
 }
 

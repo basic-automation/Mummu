@@ -316,7 +316,8 @@ impl<'a> RowInput<'a> {
     }
 
     fn acts(&self, kind: Kind) -> &Acts {
-        self.acts[usize::from(kind.is_flat())].get_or_init(|| kquant::acts_row(kind, self.x))
+        // As `kquant_group::Shared::of`: outside the cell's lock.
+        crate::init::once(&self.acts[usize::from(kind.is_flat())], || kquant::acts_row(kind, self.x))
     }
 
     /// Quantize for `w` now, so that no task waits for one that does.
