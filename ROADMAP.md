@@ -8271,6 +8271,8 @@
     through the same per-shape race as single rows, or split 1 when the work fills the device (rows
     times columns at least 4 x the number of units x the workgroup size) and 4 otherwise. Batches
     still take a fixed default of 4. Left to the speed work; `MUMMU_KSPLIT` was also re-read from
+    the environment at every launch, a small cost that a one-time read fixes.
+  - [x] **Chunk sizes of the gated delta network.** `nn/gdn.rs` picks chunked or one-at-a-time per
     the environment at every launch, a small cost that a one-time read fixes. Done 2026-12-29 by
     the race route (the occupancy formula is the arithmetic this file already records the card
     refusing): `kblock_rows` derives rows from the batch, a batch races through `gemv_split_for`
@@ -8283,7 +8285,16 @@
     backend (`chunk_plan`), from a measurement on one machine: on a busy PC chunks were about 3x
     faster at 3 to 6 tokens and 2x at 64, with noisy reversals at 8 and 16, so the processor's
     threshold stayed at 4. On cards launch cost dominates: chunk 64 and at most about 4 steps one by
-    one. It should be a timed race like the others.
+    one. It should be a timed race like the others. Done 2026-12-29: `recurrence_raced` races the
+    sequential loop against chunk lengths 2 to 128 per machine, device, dtype and shape (batch,
+    heads, head width, span bucket) through the launch-race machinery, persisted like the kernel
+    picks; an unraced shape runs the old threshold (sequential to 4, then chunk 64) and the race
+    waits for idle time where offered. Bounds of the race itself: the sequential loop is not timed
+    past a 64-token bucket (its ~9 launches a token against a chunk's ~56 per 64 tokens is not
+    worth the timing cost there) and chunk lengths cap at 128 (the per-head `c x c` matrices).
+    Reference arithmetic keeps the default plan unraced. The `MUMMU_GDN_CHUNK`/`MUMMU_GDN_SEQ_MAX`
+    overrides are gone with it. Untested until release testing: which plan wins on which machine
+    is exactly what the race now measures there.
   - [ ] **Bounded output layer switched on without a race.** `flex/head.rs` with `MUMMU_HEAD_BOUND`
     and `MUMMU_HEAD_TOPK` (1,024) applies to a whole process and changes the probabilities of the
     full vocabulary; its own comment records a case where it lost badly (469 ms against 68 ms). It
