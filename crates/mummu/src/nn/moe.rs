@@ -926,7 +926,13 @@ where
     }
 
     fn tier(&self) -> crate::tier::Tier {
-        self.tier
+        // Shown precision is read live, not frozen at construction: a
+        // native expert's placeholder tensor is F32 whatever its blocks
+        // are (roadmap M-590), the weights-precision knob can move its
+        // site between native, f32 and Q8, and a device copy holds the
+        // materialized float its tier was not made for. The gate names
+        // the expert's precision, as at construction ([`super::kquant::precision_of`]).
+        crate::tier::Tier { device: self.tier.device, precision: super::kquant::precision_of(&self.weights.gate) }
     }
 
     fn device_bytes(&self) -> u64 {
@@ -1060,7 +1066,9 @@ impl ExpertExec for PlainExpert {
     }
 
     fn tier(&self) -> crate::tier::Tier {
-        self.tier
+        // Live, like `DeviceExpert`'s: the up tensor's own precision
+        // (half on a card), not the tier it was handed (roadmap M-590).
+        crate::tier::Tier { device: self.tier.device, precision: super::kquant::precision_of(&self.up) }
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -2447,6 +2455,39 @@ mod tests {
     use super::*;
     use burn::tensor::TensorData;
     use mummu_num::f32_from_usize;
+
+    /// Shown precision of a native expert is its blocks', not its
+    /// placeholder tensor's F32 (roadmap M-590); it follows the
+    /// weights-precision knob, and a half expert is F16, not F32.
+    #[test]
+    fn a_native_experts_shown_precision_is_its_blocks_not_its_placeholder() {
+        use crate::nn::kquant::{Kind, KQuantWeight, bank_params, site};
+        use crate::pack::Precision;
+        let host = crate::backend::cpu_device();
+        let (hidden, mid) = (256usize, 32usize);
+        let bank = |kind: Kind, out: usize, inp: usize| {
+            let w = KQuantWeight::new(kind, out, inp, crate::nn::kquant::tests::blocks(kind, out, inp)).unwrap();
+            bank_params(&w, 1, "shown-precision-test").into_iter().next().unwrap()
+        };
+        let weights = ExpertWeights { gate: bank(Kind::Q5K, mid, hidden), up: bank(Kind::Q5K, mid, hidden), down: bank(Kind::Q6K, hidden, mid), act: crate::nn::Activation::Silu };
+        // The placeholder really is F32; the label must not read it. Even
+        // a tier frozen wrong at construction is corrected live.
+        assert_eq!(weights.gate.val().dtype(), DType::F32);
+        let wrong = crate::tier::Tier { device: 0, precision: Precision::F32 };
+        let x = DeviceExpert::new(weights, host.clone(), wrong, 0);
+        assert_eq!(x.tier().precision, Precision::Q4, "native Q5_K blocks, not the placeholder");
+        // The knob moving the site to f32 moves the label with it.
+        let gate_site = site(&x.weights.gate.id).expect("a native site");
+        gate_site.set_mode(crate::nn::kquant::F32);
+        assert_eq!(x.tier().precision, Precision::F32);
+        gate_site.set_mode(crate::nn::kquant::NATIVE);
+        assert_eq!(x.tier().precision, Precision::Q4);
+        // Half weights are shown as F16.
+        let half = |dims: [usize; 2]| Param::from_tensor(Tensor::<2>::zeros(dims, (&host, DType::F16)));
+        let weights = ExpertWeights { gate: half([hidden, mid]), up: half([hidden, mid]), down: half([mid, hidden]), act: crate::nn::Activation::Silu };
+        let x = DeviceExpert::new(weights, host, wrong, 0);
+        assert_eq!(x.tier().precision, Precision::F16);
+    }
 
     #[test]
     fn the_hot_set_is_hottest_first_bounded_and_skips_residents() {

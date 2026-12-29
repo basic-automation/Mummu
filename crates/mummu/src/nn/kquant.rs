@@ -3078,7 +3078,9 @@ impl Site {
 
 /// The storage tier of weight `p`: its native site's
 /// ([`Site::precision`]), else from its dtype (Q8S → Q8, any other packed
-/// → Q4, float → F32).
+/// → Q4, half → F16, float → F32). A native param's own tensor is only a
+/// placeholder in the device's float type, so reading its dtype would
+/// label every native weight F32 (roadmap M-590).
 #[must_use]
 pub fn precision_of(p: &Param<Tensor<2>>) -> crate::pack::Precision {
     use burn::tensor::{DType, quantization::QuantValue};
@@ -3088,6 +3090,7 @@ pub fn precision_of(p: &Param<Tensor<2>>) -> crate::pack::Precision {
     match p.val().dtype() {
         DType::QFloat(s) if s.value == QuantValue::Q8S => crate::pack::Precision::Q8,
         DType::QFloat(_) => crate::pack::Precision::Q4,
+        DType::F16 | DType::BF16 => crate::pack::Precision::F16,
         _ => crate::pack::Precision::F32,
     }
 }
