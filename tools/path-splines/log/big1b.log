@@ -1,0 +1,60 @@
+[mac-run] job 1228-002227-spline-moe-1802142; it runs on if this is stopped (--stop, --wait)
+== check 00:22:27
+against the converter's numbers: same top token 128 of 128, log-probabilities 0.0025 apart on average, 0.0546 at most
+== patterns 00:22:36
+patterns are there
+== per-layer 00:22:37
+== rule 00:22:37
+3953 have no curve and stay; the middle original curve holds 21.5% of its neuron
+cpx5: 45595 gone, 25.37%; 0.0% of the always-on part, 29.8% of the experts; by layer 24 23 24 23 24 24 26 27 27 27 26 25 25 24 26 27 23 25 25 26 26 26 25 26 28 26; 0 by no curve; nothing more fits; the furthest is 5% off; the middle curve holds 25.1% of its neuron; 4243s
+cpx10: 70642 gone, 39.31%; 0.0% of the always-on part, 46.1% of the experts; by layer 37 37 36 35 38 37 40 43 42 43 41 36 40 39 42 41 36 37 39 40 40 41 39 41 43 37; 0 by no curve; nothing more fits; the furthest is 10% off; the middle curve holds 23.6% of its neuron; 6373s
+cpx20: 101103 gone, 56.26%; 0.0% of the always-on part, 66.0% of the experts; by layer 51 55 52 51 55 55 56 61 60 61 60 53 58 56 60 59 52 54 56 58 56 58 57 58 60 53; 0 by no curve; nothing more fits; the furthest is 20% off; the middle curve holds 22.8% of its neuron; 8785s
+random-g20: 16124 gone, 8.97%; 9.0% of the always-on part, 9.0% of the experts; by layer 9 9 10 9 9 9 9 9 8 9 9 9 8 9 9 9 9 9 10 10 8 9 9 9 9 9; 16124 by no curve
+cpx5 {'ARC-Easy': 104, 'ARC-Challenge': 101, 'MMLU': 78, 'MMLU-stop': 153, 'MMLU-fresh': 153} 740s
+cpx10 {'ARC-Easy': 77, 'ARC-Challenge': 80, 'MMLU': 76, 'MMLU-stop': 151, 'MMLU-fresh': 133} 680s
+cpx20 {'ARC-Easy': 71, 'ARC-Challenge': 73, 'MMLU': 57, 'MMLU-stop': 141, 'MMLU-fresh': 146} 579s
+layer-g20 {'ARC-Easy': 180, 'ARC-Challenge': 127, 'MMLU': 98, 'MMLU-stop': 227, 'MMLU-fresh': 193} 839s
+random-g20 {'ARC-Easy': 65, 'ARC-Challenge': 59, 'MMLU': 73, 'MMLU-stop': 167, 'MMLU-fresh': 167} 854s
+== training 03:51:00
+cpx10: 109070 neurons stay; before training: held-out KL 1.7926, same top token 55.5%; 29s
+cpx10 step 1/300: KL 1.6551, layers' state 0.0607, 59.4s a step
+cpx10 step 25/300: KL 0.6750, layers' state 0.0645, 19.5s a step
+cpx10 step 50/300: KL 0.7496, layers' state 0.0572, 17.7s a step
+cpx10 step 75/300: KL 0.6807, layers' state 0.0395, 17.7s a step
+cpx10 step 100/300: KL 0.5359, layers' state 0.0484, 17.2s a step
+cpx10 step 125/300: KL 0.7487, layers' state 0.0428, 16.8s a step
+cpx10 step 150/300: KL 0.9637, layers' state 0.0515, 16.6s a step
+cpx10 step 175/300: KL 0.5287, layers' state 0.0393, 16.5s a step
+cpx10 step 200/300: KL 0.5326, layers' state 0.0433, 16.7s a step
+cpx10 step 225/300: KL 0.4623, layers' state 0.0379, 16.5s a step
+cpx10 step 250/300: KL 0.4171, layers' state 0.0350, 16.4s a step
+cpx10 step 275/300: KL 0.5959, layers' state 0.0385, 16.3s a step
+cpx10 step 300/300: KL 0.3188, layers' state 0.0302, 16.3s a step
+cpx10: after 300 steps: held-out KL 0.8083, same top token 68.3%; 4922s
+cpx10-trained {'ARC-Easy': 142, 'ARC-Challenge': 86, 'MMLU': 84, 'MMLU-stop': 176, 'MMLU-fresh': 160} 780s
+layer-g20: 163588 neurons stay; before training: held-out KL 0.5102, same top token 77.2%; 33s
+layer-g20 step 1/300: KL 0.5343, layers' state 0.0187, 51.1s a step
+layer-g20 step 25/300: KL 0.3345, layers' state 0.0353, 19.2s a step
+layer-g20 step 50/300: KL 0.3026, layers' state 0.0255, 19.7s a step
+layer-g20 step 75/300: KL 0.2737, layers' state 0.0184, 19.2s a step
+layer-g20 step 100/300: KL 0.2914, layers' state 0.0302, 19.1s a step
+layer-g20 step 125/300: KL 0.3722, layers' state 0.0226, 19.3s a step
+layer-g20 step 150/300: KL 0.4295, layers' state 0.0273, 18.9s a step
+layer-g20 step 175/300: KL 0.2422, layers' state 0.0232, 18.8s a step
+layer-g20 step 200/300: KL 0.2210, layers' state 0.0239, 18.7s a step
+layer-g20 step 225/300: KL 0.2534, layers' state 0.0199, 18.7s a step
+layer-g20 step 250/300: KL 0.1641, layers' state 0.0175, 18.5s a step
+layer-g20 step 275/300: KL 0.2590, layers' state 0.0194, 18.7s a step
+layer-g20 step 300/300: KL 0.1228, layers' state 0.0153, 18.7s a step
+layer-g20: after 300 steps: held-out KL 0.3105, same top token 81.4%; 5626s
+layer-g20-trained {'ARC-Easy': 188, 'ARC-Challenge': 132, 'MMLU': 94, 'MMLU-stop': 232, 'MMLU-fresh': 208} 981s
+random-g20: 163588 neurons stay; before training: held-out KL 0.8895, same top token 67.0%; 37s
+random-g20 step 1/300: KL 0.9900, layers' state 0.0321, 53.6s a step
+random-g20 step 25/300: KL 0.4591, layers' state 0.0394, 21.1s a step
+random-g20 step 50/300: KL 0.4235, layers' state 0.0341, 19.4s a step
+random-g20 step 75/300: KL 0.3740, layers' state 0.0266, 18.8s a step
+random-g20 step 100/300: KL 0.3347, layers' state 0.0354, 18.4s a step
+random-g20 step 125/300: KL 0.3728, layers' state 0.0279, 18.3s a step
+random-g20 step 150/300: KL 0.4961, layers' state 0.0335, 18.7s a step
+random-g20 step 175/300: KL 0.2924, layers' state 0.0281, 18.6s a step
+random-g20 step 200/300: KL 0.2945, layers' state 0.0296, 18.4s a step

@@ -1,0 +1,6 @@
+[mac-run] job 1228-100803-spline-moe-1045181; it runs on if this is stopped (--stop, --wait)
+paths test passes: 2e-08 0.246
+133864 splines through 26 layers; a neuron is a point on 2 of them in the middle, at most 18741; 10s
+/Users/physics515/mummu-test/work/spline-moe/kit/paths.py:98: UserWarning: index_reduce() is in beta and the API may change at any time. (Triggered internally at /Users/runner/work/pytorch/pytorch/pytorch/aten/src/ATen/native/TensorAdvancedIndexing.cpp:1518.)
+  w = torch.zeros(n).index_reduce_(0, paths[:, l], e, "amax", include_self=False); w[torch.bincount(paths[:, l], minlength=n) == 0] = 0
+path5: 10192 gone, 5.67%; 0.0% of the always-on part, 6.7% of the experts; by layer 41 6 2 3 9 1 0 1 9 0 2 1 4 2 1 0 1 1 5 3 1 2 0 1 5 47; 10192 by no curve; the user's splines at x = 5%; the middle point's worst miss 17.56%; 10192 taken this pass; 1934s
