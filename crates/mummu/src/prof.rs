@@ -35,14 +35,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-
 /// Waits for queued device work; see [`set_sync`].
-static SYNC: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static SYNC: OnceLock<fn()> = OnceLock::new();
 
 /// Make every scope boundary wait for the device (once per process).
 ///
@@ -59,56 +57,159 @@ fn wait_for_device() {
     }
 }
 
-/// Path → (inclusive nanoseconds, times entered). `BTreeMap` for a
-/// deterministic report; `const`-constructible, unlike `HashMap`.
-static TOTALS: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
+/// One profiler's state: its own on/off flag and its own totals.
+///
+/// The process-wide profiler behind [`scope`]/[`record`]/[`folded`] is one
+/// instance; tests make their own, so a test toggling its profiler neither
+/// records other tests' scopes nor is recorded by them — the global flag
+/// made `a_guard_created_while_off_never_touches_the_stack` flake under
+/// load, seeing stacks from whatever else the suite was running.
+pub struct Profiler {
+    /// Distinguishes this instance's frames on the shared thread-local stack.
+    id: usize,
+    enabled: AtomicBool,
+    /// Path → (inclusive nanoseconds, times entered). `BTreeMap` for a
+    /// deterministic report; `const`-constructible, unlike `HashMap`.
+    totals: Mutex<BTreeMap<String, (u64, u64)>>,
+    /// Scope boundaries wait for the device. Only the process profiler:
+    /// a test instance must not inherit serving's sync hook.
+    sync: bool,
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+impl Profiler {
+    /// A fresh, disabled profiler with empty totals, independent of the
+    /// process-wide one and of every other instance.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), enabled: AtomicBool::new(false), totals: Mutex::new(BTreeMap::new()), sync: false })
+    }
+
+    /// Turn collection on or off for this instance only.
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Drop everything this instance collected so far.
+    pub fn reset(&self) {
+        self.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    /// Enter a scope on this instance; see [`scope`].
+    #[must_use]
+    pub fn scope(self: &Arc<Self>, name: impl Into<String>) -> ScopeGuard {
+        if !self.enabled() {
+            return ScopeGuard { profiler: None, start: None };
+        }
+        if self.sync {
+            wait_for_device();
+        }
+        STACK.with(|s| s.borrow_mut().push((self.id, name.into())));
+        ScopeGuard { profiler: Some(Arc::clone(self)), start: Some(Instant::now()) }
+    }
+
+    /// Record a span directly under `path` on this instance; see [`record`].
+    pub fn record(&self, path: &str, elapsed: Duration) {
+        if !self.enabled() {
+            return;
+        }
+        self.add_sample(path.to_string(), nanos(elapsed));
+    }
+
+    /// Fold one span into `path`'s inclusive total and entry count. One
+    /// statement, so the totals lock is released before anything else runs.
+    fn add_sample(&self, path: String, ns: u64) {
+        self.totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(path)
+            .and_modify(|e| {
+                e.0 += ns;
+                e.1 += 1;
+            })
+            .or_insert((ns, 1));
+    }
+
+    /// This instance's profile in folded-stack form; see [`folded`].
+    #[must_use]
+    pub fn folded(&self) -> String {
+        let totals = self.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Sum each path's direct children so self time can be derived. A direct
+        // child of `a;b` is `a;b;c` — one more segment, no deeper.
+        let mut child_sum: BTreeMap<&str, u64> = BTreeMap::new();
+        for (path, &(ns, _)) in totals.iter() {
+            if let Some(cut) = path.rfind(';') {
+                *child_sum.entry(&path[..cut]).or_insert(0) += ns;
+            }
+        }
+        let mut out = String::new();
+        for (path, &(ns, count)) in totals.iter() {
+            let children = child_sum.get(path.as_str()).copied().unwrap_or(0);
+            // A parent can measure marginally less than its children (clock
+            // granularity); clamp rather than emit negative bars.
+            let self_us = ns.saturating_sub(children) / 1_000;
+            if self_us == 0 {
+                continue;
+            }
+            // The entry count rides along as a suffix on the leaf name so the
+            // rendered frame reads `mlp.down (64x)` — dispatch-count questions
+            // ("is this called once or 2048 times?") answer themselves.
+            out.push_str(path);
+            let _ = writeln!(out, " ({count}x) {self_us}");
+        }
+        drop(totals);
+        out
+    }
+}
+
+/// The process-wide profiler the free functions delegate to.
+fn global() -> &'static Arc<Profiler> {
+    static GLOBAL: OnceLock<Arc<Profiler>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Arc::new(Profiler { id: 0, enabled: AtomicBool::new(false), totals: Mutex::new(BTreeMap::new()), sync: true }))
+}
 
 thread_local! {
-    static STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Frames of every profiler instance on this thread, tagged by instance
+    /// id: interleaved instances nest independently, each path built from
+    /// its own frames only.
+    static STACK: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Turn collection on or off. Serving flips this per profiled request;
 /// `MUMMU_PROFILE` in the environment forces it on for every request.
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+    global().set_enabled(on);
 }
 
 #[must_use]
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    global().enabled()
 }
 
 /// Drop everything collected so far — the start of a profiled request, so
 /// one flame graph describes one generation rather than a process lifetime.
 pub fn reset() {
-    TOTALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    global().reset();
 }
 
 /// Enter a scope. The returned guard records on drop; hold it for exactly
 /// the region being measured, and never across an `.await` (see module docs).
 #[must_use]
 pub fn scope(name: impl Into<String>) -> ScopeGuard {
-    if !enabled() {
-        return ScopeGuard { start: None };
-    }
-    wait_for_device();
-    STACK.with(|s| s.borrow_mut().push(name.into()));
-    ScopeGuard {
-        start: Some(Instant::now()),
-    }
+    global().scope(name)
 }
 
 /// Record a span directly under `path` (semicolon-separated), bypassing the
 /// thread-local stack. The async-safe escape hatch: measure with `Instant`
 /// across the `.await`, then attribute it here.
 pub fn record(path: &str, elapsed: Duration) {
-    if !enabled() {
-        return;
-    }
-    add_sample(path.to_string(), nanos(elapsed));
+    global().record(path, elapsed);
 }
 
 /// Whole nanoseconds of a span, saturating: a span past 584 years is not a
@@ -117,39 +218,31 @@ fn nanos(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Fold one span into `path`'s inclusive total and entry count. One
-/// statement, so the totals lock is released before anything else runs.
-fn add_sample(path: String, ns: u64) {
-    TOTALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(path)
-        .and_modify(|e| {
-            e.0 += ns;
-            e.1 += 1;
-        })
-        .or_insert((ns, 1));
-}
-
 pub struct ScopeGuard {
     /// `None` when profiling was off at creation — then the guard also never
     /// pushed, so it must not pop. Enabled-state changes mid-scope are
     /// handled by trusting the guard's own record, not the global flag.
+    profiler: Option<Arc<Profiler>>,
     start: Option<Instant>,
 }
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        let Some(start) = self.start else { return };
-        wait_for_device();
+        let (Some(profiler), Some(start)) = (self.profiler.take(), self.start) else { return };
+        if profiler.sync {
+            wait_for_device();
+        }
         let elapsed = nanos(start.elapsed());
         let path = STACK.with(|s| {
             let mut stack = s.borrow_mut();
-            let path = stack.join(";");
-            stack.pop();
+            // This instance's frames only, root first; pop its innermost.
+            let path = stack.iter().filter(|(id, _)| *id == profiler.id).map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(";");
+            if let Some(at) = stack.iter().rposition(|(id, _)| *id == profiler.id) {
+                stack.remove(at);
+            }
             path
         });
-        add_sample(path, elapsed);
+        profiler.add_sample(path, elapsed);
     }
 }
 
@@ -161,34 +254,7 @@ impl Drop for ScopeGuard {
 /// enough to eyeball sorted.
 #[must_use]
 pub fn folded() -> String {
-    let totals = TOTALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Sum each path's direct children so self time can be derived. A direct
-    // child of `a;b` is `a;b;c` — one more segment, no deeper.
-    let mut child_sum: BTreeMap<&str, u64> = BTreeMap::new();
-    for (path, &(ns, _)) in totals.iter() {
-        if let Some(cut) = path.rfind(';') {
-            *child_sum.entry(&path[..cut]).or_insert(0) += ns;
-        }
-    }
-    let mut out = String::new();
-    for (path, &(ns, count)) in totals.iter() {
-        let children = child_sum.get(path.as_str()).copied().unwrap_or(0);
-        // A parent can measure marginally less than its children (clock
-        // granularity); clamp rather than emit negative bars.
-        let self_us = ns.saturating_sub(children) / 1_000;
-        if self_us == 0 {
-            continue;
-        }
-        // The entry count rides along as a suffix on the leaf name so the
-        // rendered frame reads `mlp.down (64x)` — dispatch-count questions
-        // ("is this called once or 2048 times?") answer themselves.
-        out.push_str(path);
-        let _ = writeln!(out, " ({count}x) {self_us}");
-    }
-    drop(totals);
-    out
+    global().folded()
 }
 
 /// Render folded lines to a self-contained flame-graph SVG.
@@ -215,18 +281,13 @@ pub fn flamegraph_svg(folded: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// Serialize: every test toggles the one global profiler.
-    static GATE: Mutex<()> = Mutex::new(());
-
-    fn run_isolated(f: impl FnOnce()) {
-        let _g = GATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset();
-        set_enabled(true);
-        f();
-        set_enabled(false);
-        reset();
+    /// Every test gets its own profiler: no gate, no toggling the process
+    /// flag, nothing recorded from — or leaked into — the rest of the suite
+    /// running beside it.
+    fn own() -> Arc<Profiler> {
+        let p = Profiler::new();
+        p.set_enabled(true);
+        p
     }
 
     /// Nested guards must produce nested paths, and the folded output must
@@ -241,81 +302,83 @@ mod tests {
     /// to 59 ms observed.
     #[test]
     fn nested_scopes_fold_into_self_time() {
-        run_isolated(|| {
+        let p = own();
+        {
+            let _outer = p.scope("outer");
             {
-                let _outer = scope("outer");
-                {
-                    let _inner = scope("inner");
-                    std::thread::sleep(Duration::from_millis(60));
-                }
+                let _inner = p.scope("inner");
+                std::thread::sleep(Duration::from_millis(60));
             }
-            let folded = folded();
-            let get = |needle: &str| -> Option<u64> {
-                folded
-                    .lines()
-                    .find(|l| l.starts_with(needle))
-                    .and_then(|l| l.rsplit(' ').next())
-                    .and_then(|v| v.parse().ok())
-            };
-            let inner = get("outer;inner (").expect("inner line present");
-            // Sleeps never return early; only overshoot is possible.
-            assert!(inner >= 50_000, "inner slept 60ms, got {inner}µs");
-            // A sub-µs outer self is dropped from the report entirely — that
-            // is the ideal outcome, not an error.
-            let outer = get("outer (").unwrap_or(0);
-            assert!(
-                outer < inner,
-                "outer ({outer}µs) credited its child's time ({inner}µs) — double-counted"
-            );
-        });
+        }
+        let folded = p.folded();
+        let get = |needle: &str| -> Option<u64> {
+            folded.lines().find(|l| l.starts_with(needle)).and_then(|l| l.rsplit(' ').next()).and_then(|v| v.parse().ok())
+        };
+        let inner = get("outer;inner (").expect("inner line present");
+        // Sleeps never return early; only overshoot is possible.
+        assert!(inner >= 50_000, "inner slept 60ms, got {inner}µs");
+        // A sub-µs outer self is dropped from the report entirely — that
+        // is the ideal outcome, not an error.
+        let outer = get("outer (").unwrap_or(0);
+        assert!(outer < inner, "outer ({outer}µs) credited its child's time ({inner}µs) — double-counted");
     }
 
     /// Disabled must mean disabled: no entries, and — the part that broke a
     /// naive design — a guard created while off must not pop a stack it
     /// never pushed, even if profiling turns on before it drops.
+    ///
+    /// On its own profiler, so the totals asserted are exactly this test's:
+    /// the global version saw other tests' stacks under load and flaked.
     #[test]
     fn a_guard_created_while_off_never_touches_the_stack() {
-        run_isolated(|| {
-            set_enabled(false);
-            let dead = scope("phantom");
-            set_enabled(true);
-            let live = scope("real");
-            drop(dead); // must NOT pop "real"
-            drop(live);
-            // By name: the profiler is the process's, and other tests' threads
-            // run code with scopes of its own meanwhile.
-            let totals = TOTALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(totals.contains_key("real"), "{totals:?}");
-            assert!(!totals.keys().any(|k| k.contains("phantom")), "{totals:?}");
-        });
+        let p = Profiler::new();
+        let dead = p.scope("phantom");
+        p.set_enabled(true);
+        let live = p.scope("real");
+        drop(dead); // must NOT pop "real"
+        drop(live);
+        let totals = p.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(totals.keys().collect::<Vec<_>>(), ["real"], "{totals:?}");
+    }
+
+    /// Two instances interleaved on one thread nest independently: each
+    /// path is built from its own frames, and neither totals see the other.
+    /// This is what lets a test run beside a suite that profiles globally.
+    #[test]
+    fn instances_do_not_see_each_other() {
+        let (a, b) = (own(), own());
+        let outer_a = a.scope("a-outer");
+        let outer_b = b.scope("b-outer");
+        let inner_a = a.scope("a-inner");
+        drop(inner_a);
+        drop(outer_b);
+        drop(outer_a);
+        let keys = |p: &Profiler| p.totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&a), ["a-outer", "a-outer;a-inner"]);
+        assert_eq!(keys(&b), ["b-outer"]);
     }
 
     /// `record` attributes across threads and awaits without a stack; its
     /// counts accumulate.
     #[test]
     fn record_is_stackless_and_accumulates() {
-        run_isolated(|| {
-            record("token;readback", Duration::from_micros(500));
-            record("token;readback", Duration::from_micros(500));
-            let folded = folded();
-            assert!(folded.contains("token;readback (2x) 1000"), "{folded:?}");
-        });
+        let p = own();
+        p.record("token;readback", Duration::from_micros(500));
+        p.record("token;readback", Duration::from_micros(500));
+        let folded = p.folded();
+        assert!(folded.contains("token;readback (2x) 1000"), "{folded:?}");
     }
 
     /// Repeated siblings aggregate into one line — 64 layers, one bar.
     #[test]
     fn repeated_scopes_aggregate() {
-        run_isolated(|| {
-            for _ in 0..64 {
-                let _l = scope("layer");
-                std::thread::sleep(Duration::from_micros(300));
-            }
-            let folded = folded();
-            let line = folded
-                .lines()
-                .find(|l| l.starts_with("layer ("))
-                .expect("layer line");
-            assert!(line.contains("(64x)"), "{line}");
-        });
+        let p = own();
+        for _ in 0..64 {
+            let _l = p.scope("layer");
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        let folded = p.folded();
+        let line = folded.lines().find(|l| l.starts_with("layer (")).expect("layer line");
+        assert!(line.contains("(64x)"), "{line}");
     }
 }
