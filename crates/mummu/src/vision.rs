@@ -852,15 +852,36 @@ impl Patches {
 // Splicing images into a prompt
 // ---------------------------------------------------------------------------
 
-/// Qwen3-VL's placeholder tokens, as the 27B's tokenizer spells them.
+/// How a family spells its image placeholders: a start token, one pad
+/// token per merged image row, an end token. The spelling is the model's
+/// own, read from its tokenizer — Qwen-VL's was once used for every model,
+/// which spliced nothing (or the wrong tokens) for any other family.
 ///
 /// The ids are looked up by name at load time rather than hardcoded: they
 /// are tokenizer facts, not architecture facts, and a checkpoint that
 /// renumbers them would otherwise splice image rows over whatever text
 /// happened to land on the old id.
-pub const VISION_START: &str = "<|vision_start|>";
-pub const VISION_END: &str = "<|vision_end|>";
-pub const IMAGE_PAD: &str = "<|image_pad|>";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placeholder {
+    pub start: &'static str,
+    pub pad: &'static str,
+    pub end: &'static str,
+}
+
+/// The spellings in use, in the order they are tried. A model takes images
+/// only when its tokenizer holds one whole set; a partial set is another
+/// family's tokens, not this model's.
+pub const PLACEHOLDERS: &[Placeholder] = &[
+    Placeholder { start: "<|vision_start|>", pad: "<|image_pad|>", end: "<|vision_end|>" },
+    Placeholder { start: "<img>", pad: "<IMG_CONTEXT>", end: "</img>" },
+    Placeholder { start: "<start_of_image>", pad: "<image_soft_token>", end: "<end_of_image>" },
+];
+
+/// The spelling whose whole set `has` answers for, if any.
+#[must_use]
+pub fn spelling(has: impl Fn(&str) -> bool) -> Option<Placeholder> {
+    PLACEHOLDERS.iter().copied().find(|p| has(p.start) && has(p.pad) && has(p.end))
+}
 
 /// The placeholder ids this tokenizer uses.
 #[derive(Debug, Clone, Copy)]
@@ -868,42 +889,38 @@ pub struct VisionTokens {
     pub start: u32,
     pub end: u32,
     pub pad: u32,
+    pub spelling: Placeholder,
 }
 
 impl VisionTokens {
-    /// Resolve the ids, or say which one is missing.
+    /// Resolve the ids of the spelling this tokenizer holds whole.
     ///
     /// # Errors
     ///
-    /// Returns a message naming the first of [`VISION_START`],
-    /// [`VISION_END`] and [`IMAGE_PAD`] that the tokenizer has no id for.
+    /// Returns a message when no known spelling is whole in it.
     pub fn resolve(tok: &tokenizers::Tokenizer) -> Result<Self, String> {
-        let id = |s: &str| {
-            tok.token_to_id(s)
-                .ok_or_else(|| format!("this tokenizer has no {s} token, so it cannot take images"))
-        };
-        Ok(Self {
-            start: id(VISION_START)?,
-            end: id(VISION_END)?,
-            pad: id(IMAGE_PAD)?,
-        })
+        let spelling = spelling(|s| tok.token_to_id(s).is_some())
+            .ok_or("this tokenizer holds no whole set of image placeholder tokens, so it cannot take images")?;
+        let id = |s: &str| tok.token_to_id(s).ok_or_else(|| format!("this tokenizer has no {s} token, so it cannot take images"));
+        Ok(Self { start: id(spelling.start)?, end: id(spelling.end)?, pad: id(spelling.pad)?, spelling })
     }
 }
 
-/// The text that reserves `count` positions for one image.
+/// The text that reserves `count` positions for one image, in `spelling`.
 ///
 /// Free rather than a method on [`VisionTokens`] because it is needed
 /// *before* the model (and so the tokenizer) is loaded: the number of
 /// placeholders depends on the image's patch grid, and the prompt has to
-/// carry them before it can be rendered and tokenized.
+/// carry them before it can be rendered and tokenized. The caller reads
+/// the spelling from the model's own token list (see [`spelling`]).
 #[must_use]
-pub fn placeholder_text(count: usize) -> String {
-    let mut s = String::with_capacity((count + 2) * IMAGE_PAD.len());
-    s.push_str(VISION_START);
+pub fn placeholder_text(count: usize, spelling: Placeholder) -> String {
+    let mut s = String::with_capacity(spelling.start.len() + count * spelling.pad.len() + spelling.end.len());
+    s.push_str(spelling.start);
     for _ in 0..count {
-        s.push_str(IMAGE_PAD);
+        s.push_str(spelling.pad);
     }
-    s.push_str(VISION_END);
+    s.push_str(spelling.end);
     s
 }
 
@@ -1072,5 +1089,17 @@ mod tests {
             assert!(kind != 1 || reserved == 2 * stored, "{name}: f16 values become f32: {reserved} of {stored}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn placeholders_are_spelled_as_the_models_own_tokenizer_spells_them() {
+        let qwen = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"];
+        assert_eq!(spelling(|t| qwen.contains(&t)).unwrap().pad, "<|image_pad|>");
+        let intern = ["<img>", "<IMG_CONTEXT>", "</img>"];
+        let found = spelling(|t| intern.contains(&t)).unwrap();
+        assert_eq!(placeholder_text(2, found), "<img><IMG_CONTEXT><IMG_CONTEXT></img>");
+        // A partial set is no set: two of Qwen's and one of another's.
+        assert_eq!(spelling(|t| ["<|vision_start|>", "<|image_pad|>", "</img>"].contains(&t)), None);
+        assert_eq!(spelling(|_| false), None);
     }
 }

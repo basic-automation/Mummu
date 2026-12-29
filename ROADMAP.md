@@ -6680,12 +6680,23 @@
   related idea is to serve the OpenAI routes on the main port too (merge `openai::router()` in the
   server's `lib.rs`; `/api/requests` and `/api/stats` would come along). Done means each surface can
   be switched off alone, with a test.
-- [ ] **What #212 (any supported model in the folder) left out.** Loose GGUF files directly in the
+- [x] **What #212 (any supported model in the folder) left out.** Loose GGUF files directly in the
   models root, GGUF rerankers, `pytorch_model.bin` (all refused with a reason at that time); models
   of the built-in list still took their template, tools and thinking from the architecture name;
   image placeholders were still Qwen-VL's for every model. Since the experts-only change dense files
   are refused as well and single-file rerankers load, so check each of these again and close what no
   longer applies.
+  *(2026-12-29, done: each checked again. Loose GGUFs in the root are still refused, with the
+  move-it-into-a-folder reason, and that stands. GGUF rerankers load when the file says rank
+  (`pooling_type` 4 with `cls.output.weight`) and are refused by name when it only asks a
+  reranker's question. A single `pytorch_model.bin` now loads — the checkpoint reader reads the
+  state dict — so discovery takes it (and `is_installed`/source identity count it); the sharded
+  form is refused by name. Template, tools and thinking come from the model's own file where it
+  has one (`voice`/`own_voice`), the family's only where the two write the same prompt or the file
+  has none. Image placeholders are spelled as the model's own tokenizer spells them — Qwen-VL,
+  InternVL and Gemma sets, chosen whole from its token list before load; a model whose tokenizer
+  holds no whole set is no longer advertised as taking images. Dense files remain refused as
+  experts-only.)*
 - [ ] **Take up the ideas of the VectorWare post "Beating CUDA with ordinary Rust" as far as they
   fit measured gaps.** The maintainer shared it on 23 December; its example is a protein-matching
   program, it claims 18%, offers no download and has no language-model results. Four ideas match our
