@@ -11,8 +11,14 @@
 //!   `merge_and_unload` export up to the export's own rounding.
 //! - **Unmerged** ([`LoraLinear`]): A and B kept beside the base matmul, a
 //!   small per-token cost that buys instant swap — the representation the
-//!   fine-tune loop trains in and adapter hot-swap exchanges. Wiring it
-//!   through the graph is the hot-swap item; this is the type it swaps.
+//!   fine-tune loop trains in and adapter hot-swap exchanges.
+//! - **Hot-swap** ([`Adapters`] + [`AdaptedLinear`]): named adapters loaded
+//!   and unloaded at runtime beside a resident base; activating one swaps
+//!   only the delta tensors on every bound projection, the base weights
+//!   never move. A library call ([`Adapters::with_adapter`]), not a server
+//!   route — per-request serving stays consumer glue. Embedding deltas and
+//!   `modules_to_save` replacements are refused for unmerged swap by name:
+//!   they have no beside-the-matmul form here and pay a re-merge instead.
 //!
 //! Refused by name rather than half-applied: DoRA (its magnitude vector is
 //! a different merge), non-LoRA PEFT types, adapters whose target has no
@@ -341,6 +347,229 @@ impl LoraLinear {
     }
 }
 
+/// The delta currently swapped onto an [`AdaptedLinear`]: A/B tensors on
+/// the base's device plus scaling, replaced whole on every swap.
+struct Active {
+    adapter: String,
+    a: Tensor<2>,
+    b: Tensor<2>,
+    scaling: f32,
+}
+
+/// A base projection that stays resident while adapters swap beside it:
+/// the hot-swap unit. Clones share the one slot, so a registry holding a
+/// clone swaps the projection the graph holds. A forward snapshots the
+/// slot, so a swap mid-token lands on the next token, never inside one.
+pub struct AdaptedLinear {
+    /// The base projection, never replaced by a swap.
+    pub base: Linear,
+    slot: std::sync::RwLock<Option<Active>>,
+}
+
+impl AdaptedLinear {
+    /// `base` with no adapter on it.
+    #[must_use]
+    pub fn new(base: Linear) -> Self {
+        Self { base, slot: std::sync::RwLock::new(None) }
+    }
+
+    /// The name of the adapter currently on it, if any.
+    #[must_use]
+    pub fn adapter(&self) -> Option<String> {
+        self.slot.read().expect("adapter slot").as_ref().map(|a| a.adapter.clone())
+    }
+
+    /// Swap `delta` (of adapter `name`) onto the base, or clear it with
+    /// `None`. Only the delta tensors are replaced; the base is untouched.
+    ///
+    /// # Errors
+    /// The delta's shape disagrees with the base, or it is an embedding
+    /// delta (no beside-the-matmul form; merge it instead).
+    pub fn with_adapter(&self, name: Option<(&str, &Delta)>) -> Result<Option<String>, String> {
+        let next = match name {
+            None => None,
+            Some((name, delta)) => {
+                if delta.embedding {
+                    return Err(format!("adapter '{name}': '{}' is an embedding delta, which swaps by re-merge, not beside the matmul", delta.module));
+                }
+                let [d_in, d_out] = self.base.weight.val().dims();
+                if delta.input != d_in || delta.output != d_out {
+                    return Err(format!("adapter '{name}': '{}' is {}→{}, the base projection is {d_in}→{d_out}", delta.module, delta.input, delta.output));
+                }
+                let device = self.base.weight.val().device();
+                Some(Active {
+                    adapter: name.to_string(),
+                    a: Tensor::from_data(TensorData::new(delta.a.clone(), [delta.r, delta.input]), &device),
+                    b: Tensor::from_data(TensorData::new(delta.b.clone(), [delta.output, delta.r]), &device),
+                    scaling: delta.scaling,
+                })
+            }
+        };
+        let prev = std::mem::replace(&mut *self.slot.write().expect("adapter slot"), next);
+        Ok(prev.map(|a| a.adapter))
+    }
+
+    /// `[rows, in]` → `[rows, out]`: the base, plus the swapped delta when
+    /// one is on. With none on, exactly the base projection.
+    #[must_use]
+    pub fn forward2(&self, x: Tensor<2>) -> Tensor<2> {
+        let y = super::super::nn::linear::linear2(&self.base, x.clone());
+        // Snapshot under the read lock, compute outside it: a swap waits
+        // for the snapshot, never for a forward.
+        let active = {
+            let slot = self.slot.read().expect("adapter slot");
+            slot.as_ref().map(|a| (a.a.clone(), a.b.clone(), a.scaling))
+        };
+        match active {
+            None => y,
+            Some((a, b, scaling)) => {
+                let delta = super::super::nn::linear::project(super::super::nn::linear::project(x, a.transpose()), b.transpose());
+                y + delta * scaling
+            }
+        }
+    }
+
+    /// `[b, t, in]` → `[b, t, out]`.
+    #[must_use]
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let [b, t, d_in] = x.dims();
+        let y = self.forward2(x.reshape([b * t, d_in]));
+        let d_out = y.dims()[1];
+        y.reshape([b, t, d_out])
+    }
+}
+
+/// Named adapters beside one resident base model: load and unload them at
+/// runtime, activate one (or none) by swapping deltas on every bound
+/// projection. The base weights are never dropped, moved or re-merged.
+#[derive(Default)]
+pub struct Adapters {
+    loaded: HashMap<String, Adapter>,
+    active: Option<String>,
+    /// Module path → the projection a swap writes to.
+    bound: HashMap<String, Arc<AdaptedLinear>>,
+}
+
+impl Adapters {
+    /// No adapters loaded, none active.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind `module`'s projection, so activating an adapter swaps its
+    /// delta there. Bind every projection an adapter may target before
+    /// activating it; an unbound target is refused at activation, by name.
+    pub fn bind(&mut self, module: impl Into<String>, linear: Arc<AdaptedLinear>) {
+        self.bound.insert(module.into(), linear);
+    }
+
+    /// Load the adapter in `dir` under `name`, replacing any adapter of
+    /// that name (the active one is re-swapped from the new tensors).
+    ///
+    /// # Errors
+    /// The adapter does not open, or it carries an embedding delta or a
+    /// `modules_to_save` replacement — neither swaps unmerged.
+    pub fn load(&mut self, name: &str, dir: &Path) -> Result<(), String> {
+        let adapter = Adapter::open(dir)?;
+        self.insert(name, adapter)
+    }
+
+    /// [`Self::load`] for an adapter already read.
+    ///
+    /// # Errors
+    /// As [`Self::load`], minus opening.
+    pub fn insert(&mut self, name: &str, adapter: Adapter) -> Result<(), String> {
+        if let Some(d) = adapter.deltas.iter().find(|d| d.embedding) {
+            return Err(format!("adapter '{name}': '{}' is an embedding delta, which swaps by re-merge, not beside the matmul", d.module));
+        }
+        if let Some((tensor, _, _)) = adapter.saved.first() {
+            return Err(format!("adapter '{name}': saved tensor '{tensor}' replaces a base tensor whole, which swaps by re-merge, not beside the matmul"));
+        }
+        let was_active = self.active.as_deref() == Some(name);
+        self.loaded.insert(name.to_string(), adapter);
+        if was_active {
+            self.swap(name)?;
+        }
+        Ok(())
+    }
+
+    /// Unload `name`; unloading the active adapter clears its deltas from
+    /// every bound projection first. Returns whether it was loaded.
+    pub fn unload(&mut self, name: &str) -> bool {
+        if self.active.as_deref() == Some(name) {
+            self.clear();
+            self.active = None;
+        }
+        self.loaded.remove(name).is_some()
+    }
+
+    /// The loaded adapter names, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.loaded.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The active adapter's name, if one is on.
+    #[must_use]
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    /// Put adapter `name` on the base, or take every adapter off with
+    /// `None`: the library call. Every bound projection's delta is
+    /// replaced (a module the adapter does not target is cleared); the
+    /// base stays resident throughout. Returns the adapter replaced.
+    ///
+    /// # Errors
+    /// `name` is not loaded, a delta targets a module with no bound
+    /// projection, or a delta's shape disagrees with its base. On error
+    /// nothing is swapped — the previous adapter stays on whole.
+    pub fn with_adapter(&mut self, name: Option<&str>) -> Result<Option<String>, String> {
+        let prev = self.active.clone();
+        match name {
+            None => {
+                self.clear();
+                self.active = None;
+            }
+            Some(name) => {
+                if !self.loaded.contains_key(name) {
+                    return Err(format!("adapter '{name}' is not loaded; loaded: {:?}", self.names()));
+                }
+                self.swap(name)?;
+                self.active = Some(name.to_string());
+            }
+        }
+        Ok(prev)
+    }
+
+    /// Swap `name`'s deltas onto the bound projections, all or nothing:
+    /// every target and shape is checked before the first tensor moves.
+    fn swap(&self, name: &str) -> Result<(), String> {
+        let adapter = &self.loaded[name];
+        for d in &adapter.deltas {
+            let linear = self.bound.get(&d.module).ok_or_else(|| format!("adapter '{name}': no bound projection for '{}'", d.module))?;
+            let [d_in, d_out] = linear.base.weight.val().dims();
+            if d.input != d_in || d.output != d_out {
+                return Err(format!("adapter '{name}': '{}' is {}→{}, the base projection is {d_in}→{d_out}", d.module, d.input, d.output));
+            }
+        }
+        for (module, linear) in &self.bound {
+            let delta = adapter.deltas.iter().find(|d| &d.module == module);
+            linear.with_adapter(delta.map(|d| (name, d)))?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self) {
+        for linear in self.bound.values() {
+            let _ = linear.with_adapter(None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +671,73 @@ mod tests {
         let y: Vec<f32> = lora.forward2(x).into_data().try_into_vec().unwrap();
         // x·Wᵀ = [1+3, 2+3] = [4, 5]; x·deltaᵀ = [2+8+24, 6+36] = [34, 42].
         assert_eq!(y, vec![38.0, 47.0]);
+    }
+
+    fn toy_adapter(scaling: f32) -> Adapter {
+        let mut d = delta();
+        d.scaling = scaling;
+        Adapter { dir: PathBuf::from("toy"), deltas: vec![d], saved: Vec::new() }
+    }
+
+    fn toy_linear() -> Arc<AdaptedLinear> {
+        let device = Device::flex();
+        let base_w = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let base = super::super::nn::linear::linear_from(Tensor::from_data(TensorData::new(base_w, [3, 2]), &device), None);
+        Arc::new(AdaptedLinear::new(base))
+    }
+
+    fn run(linear: &AdaptedLinear) -> Vec<f32> {
+        let device = Device::flex();
+        let x = Tensor::from_data(TensorData::new(vec![1.0, 2.0, 3.0], [1, 3]), &device);
+        linear.forward2(x).into_data().try_into_vec().unwrap()
+    }
+
+    #[test]
+    fn hot_swap_exchanges_only_the_delta() {
+        let linear = toy_linear();
+        let base_id = linear.base.weight.id.clone();
+        assert_eq!(run(&linear), vec![4.0, 5.0]);
+        let mut adapters = Adapters::new();
+        adapters.bind("model.layers.0.self_attn.q_proj", Arc::clone(&linear));
+        adapters.insert("a", toy_adapter(2.0)).unwrap();
+        adapters.insert("b", toy_adapter(1.0)).unwrap();
+        assert_eq!(adapters.names(), vec!["a", "b"]);
+        assert_eq!(adapters.with_adapter(Some("a")).unwrap(), None);
+        assert_eq!(linear.adapter().as_deref(), Some("a"));
+        assert_eq!(run(&linear), vec![38.0, 47.0]);
+        // Swap straight to b: half the delta, same resident base.
+        assert_eq!(adapters.with_adapter(Some("b")).unwrap().as_deref(), Some("a"));
+        assert_eq!(run(&linear), vec![21.0, 26.0]);
+        assert_eq!(linear.base.weight.id, base_id);
+        // Unloading the active adapter takes it off.
+        assert!(adapters.unload("b"));
+        assert_eq!(adapters.active(), None);
+        assert_eq!(run(&linear), vec![4.0, 5.0]);
+        assert!(!adapters.unload("b"));
+    }
+
+    #[test]
+    fn a_refused_swap_leaves_the_previous_adapter_on() {
+        let linear = toy_linear();
+        let mut adapters = Adapters::new();
+        adapters.bind("model.layers.0.self_attn.q_proj", Arc::clone(&linear));
+        adapters.insert("a", toy_adapter(2.0)).unwrap();
+        adapters.with_adapter(Some("a")).unwrap();
+        // An adapter targeting an unbound module, and one never loaded.
+        let mut stray = toy_adapter(1.0);
+        stray.deltas[0].module = "model.layers.0.self_attn.v_proj".into();
+        adapters.insert("stray", stray).unwrap();
+        let err = adapters.with_adapter(Some("stray")).unwrap_err();
+        assert!(err.contains("v_proj"), "{err}");
+        assert!(adapters.with_adapter(Some("missing")).is_err());
+        assert_eq!(adapters.active(), Some("a"));
+        assert_eq!(run(&linear), vec![38.0, 47.0]);
+        // Embedding and saved legs refuse at load, by name.
+        let mut emb = toy_adapter(1.0);
+        emb.deltas[0].embedding = true;
+        assert!(adapters.insert("emb", emb).unwrap_err().contains("embedding"));
+        let mut saved = toy_adapter(1.0);
+        saved.saved.push(("lm_head.weight".into(), vec![2, 3], vec![0.0; 6]));
+        assert!(adapters.insert("saved", saved).unwrap_err().contains("lm_head.weight"));
     }
 }

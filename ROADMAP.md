@@ -4869,7 +4869,7 @@
       that buys instant swap, and it is the representation the fine-tune loop below trains in). Gate:
       merged-load logits byte-identical to a reference `peft` `merge_and_unload` export of the same
       adapter; unmerged ≡ merged to summation-order tolerance.
-- [ ] **Adapter hot-swap** *(mistral.rs parity)* — mistral.rs loads/unloads named adapters at runtime
+- [ ] **Adapter hot-swap** *(2026-12-29, mechanism in, graph binding remains: `onboard::lora::Adapters` loads/unloads named adapters beside a resident base and `with_adapter(name)` swaps only the delta tensors on every bound `AdaptedLinear` — all-or-nothing, a refused swap leaves the previous adapter on; embedding/`modules_to_save` legs refuse by name and pay a re-merge. Still open: binding the graph's own projections (attention/expert linears are not `AdaptedLinear`s yet), so no loaded model hot-swaps end to end; tests written, not run.)* *(mistral.rs parity)* — mistral.rs loads/unloads named adapters at runtime
       and routes per-request without dropping the base model. The Mummu shape already exists:
       `ModelSlot`'s drop-then-swap generalizes to swapping only the delta while the base weights stay
       resident — unmerged adapters swap by tensor replacement, merged ones pay a re-merge. Per the
