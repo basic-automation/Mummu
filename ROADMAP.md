@@ -4557,7 +4557,7 @@
       summary says FAILED for a tag that was never pulled. Pull the tag (`ollama pull
       qwen2.5:1.5b-instruct-fp16`) or let the leg report a summarized skip — but not both silently.
       *(2026-08-25.)*
-- [ ] Wire the perf suite (above) into the parity harness so a correctness *or* budget regression fails CI.
+- [ ] Wire the perf suite (above) into the parity harness so a correctness *or* budget regression fails CI. 2026-12-29: perf suite parity harness added (.github/workflows/gates.yml, tools/gates.sh); untested until release testing.
   *(2026-12-28, still open: There is no CI. Speed is checked in timing sessions after merges, and only the OLMoE budget test is left in `mummu-bench`.)*
 
 ### P8 — Model management API
