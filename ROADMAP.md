@@ -4361,8 +4361,8 @@
       (2026-08-03) makes both concrete here: expert banks are single fused 3-D tensors per layer, the
       natural offload/eviction unit — https://github.com/ggml-org/llama.cpp/issues/20757 ·
       https://openclawdc.com/blog/llama-cpp-moe-offload-flags-explained/
-- [ ] **Planner introspection (`plan` / `doctor`)** *(colibri parity)* — colibri ships `coli plan`
-  *(2026-12-28, still open: Refused files are listed with the reason (#212), but there is no report of a plan before loading.)*
+- [x] **Planner introspection (`plan` / `doctor`)** *(colibri parity)* — colibri ships `coli plan`
+  *(2026-12-28, done: `mummu::plan` — `plan(path)` projects trunk/expert/KV bytes from the header alone onto every device with a verdict and reason; `doctor(path, expected_sha256)` runs the readiness checks with a typed taxonomy. A projection, not the raced placement decision; no serve endpoint yet.)*
       (print the placement decision without running) and `coli doctor` (readiness checks). Mummu's
       planner should expose the same as *API*, consumer UIs render it: a `Plan` report (per-device
       layers/dtype/VRAM-projection + why) computable without loading weights, and a `doctor`-style

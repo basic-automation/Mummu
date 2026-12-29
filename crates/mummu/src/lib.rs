@@ -83,6 +83,10 @@ pub use mummu_mix as mix;
 pub mod models;
 pub mod nn;
 pub mod pack;
+/// Planner introspection: the placement projection and readiness checks
+/// (`plan` / `doctor`) as API, from a model's header alone.
+///
+pub mod plan;
 pub mod persist;
 pub mod trace;
 pub mod partition;
