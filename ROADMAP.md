@@ -9159,7 +9159,13 @@
   folder in the system's temporary folder at every run (persist.rs still does); real-weight test
   folders, among them several with packs, wait to be deleted by hand; three leftover scratch weight
   files of 26 Dec take space in a 21 GB model folder and were never checked. Remove them after a
-  look, and let tests delete their own folder.
+  look, and let tests delete their own folder. 2026-12-29: the code leg is done — the isolated
+  test cache in persist.rs now deletes its own folder at process exit (atexit), a unit test that
+  points the cache at its own temporary folder gets the same, and each new test process sweeps
+  `mummu-tests-<pid>` leftovers older than six hours (the age #187 named; its cleanup was not in
+  this code), so killed runs clear the same day. Tests written, not run. Still open: the
+  real-weight test folders and the three scratch weight files are on the owner's machine, not in
+  this repo — those still wait for a look and a hand deletion there.
 - [x] **Rule: start at once, tune only while idle.** The user, 26 Dec 2026, after Kokoro's first
   sentence waited 170 s on a busy PC: every model answers right away with sensible defaults and
   tunes while nobody uses it, and a user's request always interrupts. Built as `mummu::init` on 11

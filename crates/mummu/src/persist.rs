@@ -4,7 +4,10 @@
 //! `$MUMMU_CACHE_DIR`, else `$XDG_CACHE_HOME/mummu`, else `$HOME/.cache/mummu`,
 //! else the OS temp dir; an app without those (Android) may call [`set_dir`]
 //! once with its own cache directory. Every write is best-effort and atomic
-//! (temp file + rename); a failed read means "not cached".
+//! (temp file + rename); a failed read means "not cached". Test processes
+//! get an isolated cache of their own in the temporary folder, deleted
+//! when the process ends; leftovers from killed runs are swept after six
+//! hours by the next test process.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -13,7 +16,80 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Use `dir` for the cache (call before the first model load to take effect).
 pub fn set_dir(dir: PathBuf) {
-    let _ = DIR.set(dir);
+    let taken = DIR.set(dir.clone()).is_ok();
+    // A unit test that points the cache at its own temporary folder gets
+    // the same end-of-run deletion as the isolated default below; a real
+    // app's directory is never registered (this is `cfg(test)` only, so
+    // no consumer build can reach it).
+    if taken && cfg!(test) && dir.starts_with(std::env::temp_dir()) {
+        delete_at_exit(dir);
+    }
+}
+
+/// Folders a test process made for itself, deleted when it ends. The
+/// isolated cache below is named by pid and read by nobody once its
+/// process is gone, so leaving it only fills the temporary folder —
+/// about 12,000 of them by 23 December. Registration is best effort:
+/// a process killed outright leaves its folder for the sweep in
+/// [`sweep_stale`], which the next test process runs.
+static DOOMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn delete_at_exit(path: PathBuf) {
+    extern "C" fn clean() {
+        if let Ok(paths) = DOOMED.lock() {
+            for p in paths.iter() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    if let Ok(mut paths) = DOOMED.lock() {
+        if paths.is_empty() {
+            // SAFETY: `clean` is a plain function pointer with no
+            // captured state; it only locks `DOOMED` and deletes the
+            // folders registered here, ignoring every error.
+            unsafe { atexit(clean) };
+        }
+        paths.push(path);
+    }
+}
+
+/// How old a leftover `mummu-tests-<pid>` folder may be before a new
+/// test process deletes it: long enough that no live run is that old
+/// without writing (every cache write renames a file into the folder,
+/// which moves its modification time), short enough that the backlog
+/// from killed runs clears the same day.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// Is `name` a leftover isolated-test folder, old enough to delete?
+/// Only the exact `mummu-tests-<digits>` shape counts, never this
+/// process's own folder, and only past [`STALE_AFTER`].
+fn stale_test_folder(name: &str, own_pid: u32, age: std::time::Duration) -> bool {
+    let Some(pid) = name.strip_prefix("mummu-tests-") else { return false };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && pid.parse::<u32>().is_ok_and(|p| p != own_pid)
+        && age > STALE_AFTER
+}
+
+/// Delete leftover isolated-test folders in `temp` (best effort).
+fn sweep_stale(temp: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let age = meta.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+        if stale_test_folder(name, std::process::id(), age) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// This user's cache directory, before any [`set_dir`].
@@ -35,7 +111,11 @@ const ISOLATED: bool = cfg!(any(test, feature = "toy-models"));
 pub fn dir() -> PathBuf {
     DIR.get_or_init(|| {
         if ISOLATED && std::env::var_os("MUMMU_CACHE_DIR").is_none() {
-            return std::env::temp_dir().join(format!("mummu-tests-{}", std::process::id()));
+            let temp = std::env::temp_dir();
+            sweep_stale(&temp);
+            let own = temp.join(format!("mummu-tests-{}", std::process::id()));
+            delete_at_exit(own.clone());
+            return own;
         }
         user_dir()
     })
@@ -132,4 +212,44 @@ pub fn machine_fingerprint() -> &'static str {
 /// Drop the cached value for `key` (best effort), so the next tune reruns.
 pub fn remove(key: &str) {
     let _ = std::fs::remove_file(path(key));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STALE_AFTER, stale_test_folder, sweep_stale};
+    use std::time::Duration;
+
+    #[test]
+    fn only_old_leftovers_of_other_processes_are_swept() {
+        let old = STALE_AFTER + Duration::from_secs(1);
+        let young = STALE_AFTER - Duration::from_secs(1);
+        assert!(stale_test_folder("mummu-tests-12345", 999, old));
+        assert!(!stale_test_folder("mummu-tests-12345", 999, young), "a live run may still hold it");
+        assert!(!stale_test_folder("mummu-tests-999", 999, old), "never this process's own folder");
+        assert!(!stale_test_folder("mummu-tests-", 999, old));
+        assert!(!stale_test_folder("mummu-tests-12a", 999, old));
+        assert!(!stale_test_folder("mummu-disk-tune-12345", 999, old), "only the isolated cache shape");
+        assert!(!stale_test_folder("other-12345", 999, old));
+    }
+
+    #[test]
+    fn the_sweep_leaves_fresh_folders_and_foreign_names() {
+        // A stand-in temporary folder of our own, so the sweep can be
+        // pointed at it without touching the real one. Its children are
+        // fresh, so nothing here is old enough to delete; what this
+        // pins is that fresh folders, files, and foreign names survive
+        // a sweep untouched.
+        let root = std::env::temp_dir().join(format!("mummu-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["mummu-tests-12345", "mummu-tests-999", "keep-me"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("entry"), "x").unwrap();
+        }
+        std::fs::write(root.join("mummu-tests-777"), "a file, not a folder").unwrap();
+        sweep_stale(&root);
+        for name in ["mummu-tests-12345", "mummu-tests-999", "keep-me", "mummu-tests-777"] {
+            assert!(root.join(name).exists(), "{name} should survive a sweep of fresh folders");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
