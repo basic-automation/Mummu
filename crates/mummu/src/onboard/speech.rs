@@ -316,7 +316,7 @@ impl Speaker {
         let r = &mut r;
         // The decoder's int8 sites come first: its entry, then each block.
         let sites = 1 + r.count("decoder.decode");
-        let out = Self {
+        let mut out = Self {
             durations: Self::durations(r, text)?,
             prosody: Self::prosody(r)?,
             vocoder: Self::vocoder(r, facts, sites)?,
@@ -327,6 +327,9 @@ impl Speaker {
                 v
             },
         };
+        // One pool for the model: every sequence layer of the three
+        // graphs a row of it, instead of a pool a layer.
+        super::knobs::unify_pools(&mut [&mut out.durations, &mut out.prosody, &mut out.vocoder]);
         if let Some(p) = r.sites.keys().find(|p| !r.used.contains(*p)) {
             return Err(format!("the file's site '{p}' has a router, but no experts of this model are left out there (routers run only at the parts `voice::check_split` names)"));
         }
@@ -401,9 +404,20 @@ impl Speaker {
         let x = w.node(Block::Expand, &[x, counts]);
         let words = w.node(Block::Transpose, &[x]);
 
-        let half = |r: &mut Reader<'_>, of: &str| Ok::<_, String>(Block::Conv { layer: r.conv(of, 2, 1, 1)?, site: None });
-        let pitch2 = w.node(half(r, "decoder.F0_conv")?, &[pitch]);
-        let energy2 = w.node(half(r, "decoder.N_conv")?, &[energy]);
+        // The pitch and energy convs, split into experts when the file
+        // says so (`check_split` asks their router of a file that widens
+        // them past one channel): a channel left out is 0, or its fill.
+        let half = |w: &mut Wire, r: &mut Reader<'_>, of: &str, x: Slot| -> Result<Slot, String> {
+            let conv = r.conv(of, 2, 1, 1)?;
+            let gate = r.gate(of, conv.channels().0)?;
+            let y = w.node(Block::Conv { layer: conv, site: None }, &[x]);
+            Ok(match gate {
+                Some(gate) => w.node(Block::Masked { gate, time_major: false, zero: false }, &[y, x]),
+                None => y,
+            })
+        };
+        let pitch2 = half(&mut w, r, "decoder.F0_conv", pitch)?;
+        let energy2 = half(&mut w, r, "decoder.N_conv", energy)?;
         let x = w.node(Block::Cat { axis: 1 }, &[words, pitch2, energy2]);
         let (mut x, _) = w.styled(r, "decoder.encode", x, voice, Some(0))?;
         let asr = r.conv("decoder.asr_res.0", 1, 0, 1)?;

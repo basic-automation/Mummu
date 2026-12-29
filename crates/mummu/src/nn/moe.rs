@@ -1098,10 +1098,12 @@ fn is_wgpu(device: &Device) -> bool {
 /// hot-swappable, with routing hit counters. Shared (`Arc`) between the
 /// model that runs it and the planner that re-tiers it.
 pub struct ExpertPool {
-    slots: Vec<Vec<std::sync::RwLock<std::sync::Arc<dyn ExpertExec>>>>,
+    /// Per layer, its experts; a row is replaced whole when a sequence
+    /// layer is rebuilt at another expert count ([`Self::replace_row`]).
+    slots: Vec<std::sync::RwLock<Vec<std::sync::RwLock<std::sync::Arc<dyn ExpertExec>>>>>,
     /// Per row, the copies of its experts on a device ([`super::residency`]).
     pub(super) banks: Vec<std::sync::RwLock<Option<std::sync::Arc<super::residency::RowBank>>>>,
-    pub(super) hits: Vec<Vec<std::sync::atomic::AtomicU64>>,
+    pub(super) hits: Vec<std::sync::RwLock<Vec<std::sync::atomic::AtomicU64>>>,
     /// Per row, the tokens `hits` was counted over.
     pub(super) counted: Vec<std::sync::atomic::AtomicU64>,
     /// Per layer, the experts every token runs beside the routed ones
@@ -1205,13 +1207,15 @@ impl ExpertPool {
     /// Build from `[layer][expert]` executors (every layer the same width).
     #[must_use]
     pub fn new(slots: Vec<Vec<std::sync::Arc<dyn ExpertExec>>>) -> Self {
-        let counters = || -> Vec<Vec<std::sync::atomic::AtomicU64>> {
+        let counters = || -> Vec<std::sync::RwLock<Vec<std::sync::atomic::AtomicU64>>> {
             slots
                 .iter()
                 .map(|l| {
-                    (0..l.len())
-                        .map(|_| std::sync::atomic::AtomicU64::new(0))
-                        .collect()
+                    std::sync::RwLock::new(
+                        (0..l.len())
+                            .map(|_| std::sync::atomic::AtomicU64::new(0))
+                            .collect(),
+                    )
                 })
                 .collect()
         };
@@ -1237,7 +1241,7 @@ impl ExpertPool {
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
-                .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
+                .map(|l| std::sync::RwLock::new(l.into_iter().map(std::sync::RwLock::new).collect()))
                 .collect(),
             hits,
         }
@@ -1333,7 +1337,7 @@ impl ExpertPool {
 
     #[must_use]
     pub fn experts_per_layer(&self) -> usize {
-        self.slots.first().map_or(0, Vec::len)
+        self.slots.first().map_or(0, |r| r.read().unwrap_or_else(std::sync::PoisonError::into_inner).len())
     }
 
     /// Flat index of `(layer, expert)` — the tier planner's expert order.
@@ -1359,7 +1363,8 @@ impl ExpertPool {
     ) -> std::sync::Arc<dyn ExpertExec> {
         self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
         *self.banks[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let mut slot = self.slots[layer][expert]
+        let row = self.slots[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = row[expert]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::replace(&mut *slot, next)
@@ -1368,7 +1373,9 @@ impl ExpertPool {
     /// The unit's home executor (ignoring any device copy).
     #[must_use]
     pub fn home(&self, layer: usize, expert: usize) -> std::sync::Arc<dyn ExpertExec> {
-        self.slots[layer][expert]
+        self.slots[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[expert]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1377,7 +1384,31 @@ impl ExpertPool {
     /// Experts in `layer` (rows may differ in length).
     #[must_use]
     pub fn row_len(&self, layer: usize) -> usize {
-        self.slots.get(layer).map_or(0, Vec::len)
+        self.slots.get(layer).map_or(0, |r| r.read().unwrap_or_else(std::sync::PoisonError::into_inner).len())
+    }
+
+    /// Replace `layer`'s experts whole, at whatever count `experts` has:
+    /// a sequence layer rebuilt in another form (its int8 lane groups for
+    /// its float channels, or back) keeps its row in the model's one pool
+    /// instead of leaving it for a pool of its own. The old experts are
+    /// returned so the caller controls when their device memory is freed;
+    /// the row's device copies and hit counters go with them.
+    pub fn replace_row(
+        &self,
+        layer: usize,
+        experts: Vec<std::sync::Arc<dyn ExpertExec>>,
+    ) -> Vec<std::sync::Arc<dyn ExpertExec>> {
+        self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
+        *self.banks[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.hits[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (0..experts.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        let row = std::mem::replace(
+            &mut *self.slots[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner),
+            experts.into_iter().map(std::sync::RwLock::new).collect(),
+        );
+        row.into_iter()
+            .map(|slot| slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect()
     }
 
     /// Every expert's tier, flat layer-major (ragged rows concatenated).
@@ -1465,10 +1496,10 @@ impl ExpertPool {
         let bank = self.bank(layer);
         // Ascending ids: the order every path sums in.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let mut picked: Vec<(usize, (Vec<i32>, Vec<f32>))> = route[k..].iter().zip(&route[..k]).map(|(&id, &w)| (id as usize, (vec![0], vec![w]))).filter(|(e, _)| *e < self.hits[layer].len()).collect();
+        let mut picked: Vec<(usize, (Vec<i32>, Vec<f32>))> = route[k..].iter().zip(&route[..k]).map(|(&id, &w)| (id as usize, (vec![0], vec![w]))).filter(|(e, _)| *e < self.row_len(layer)).collect();
         picked.sort_unstable_by_key(|p| p.0);
         for (e, _) in &picked {
-            self.hits[layer][*e].fetch_add(1, Ordering::Relaxed);
+            self.hits_add(layer, *e, 1);
         }
         self.counted[layer].fetch_add(1, Ordering::Relaxed);
         let away: Vec<super::residency::Routed<'_>> = picked.iter().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).map(|(e, r)| (*e, r)).collect();
@@ -1544,7 +1575,10 @@ impl ExpertPool {
 
     /// Count `n` routed rows on `(layer, e)` (what a run records).
     pub fn hits_add(&self, layer: usize, e: usize, n: u64) {
-        self.hits[layer][e].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        let hits = self.hits[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(h) = hits.get(e) {
+            h.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Routing hits since the last call (token-rows served per expert),
@@ -1553,8 +1587,11 @@ impl ExpertPool {
         self.hits
             .iter()
             .flat_map(|l| {
-                l.iter()
+                l.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
                     .map(|h| h.swap(0, std::sync::atomic::Ordering::Relaxed))
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -1765,7 +1802,7 @@ impl ExpertPool {
         self.prefetch_ahead(layer);
         let [bt, _] = xt.dims();
         for (e, (rows, _)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
-            self.hits[layer][e].fetch_add(rows.len() as u64, Ordering::Relaxed);
+            self.hits_add(layer, e, rows.len() as u64);
         }
         self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
         let device = xt.device();
@@ -1805,7 +1842,7 @@ impl ExpertPool {
         let Some(y) = whole else {
             return Some((self.run_layer(layer, xt.clone(), &routing), false));
         };
-        active.iter().for_each(|(e, (rows, _))| drop(self.hits[layer][*e].fetch_add(rows.len() as u64, Ordering::Relaxed)));
+        active.iter().for_each(|(e, (rows, _))| self.hits_add(layer, *e, rows.len() as u64));
         self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
         Some((Tensor::from_data(burn::tensor::TensorData::new(y, [bt, h]), (&device, xt.dtype())), true))
     }
@@ -3521,9 +3558,7 @@ impl ExpertPool {
     ) -> Tensor<3> {
         let n = self.row_len(layer);
         let keep = self.keep_fraction();
-        let count = |e: usize| {
-            self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        };
+        let count = |e: usize| self.hits_add(layer, e, 1);
         let full = [0..out_dim];
         let alone = experts_only();
         if keep >= 1.0
@@ -3726,7 +3761,7 @@ impl ExpertPool {
         assert!(plan.out_groups.is_none() || plan.out_group == LANE, "int8 experts: lane-group plan");
         for (e, &m) in masks.iter().enumerate() {
             if plan.out_groups.is_none_or(|g| g.iter().any(|g| g & m != 0)) {
-                self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.hits_add(layer, e, 1);
             }
         }
         if masks.iter().any(|&m| m == 0) {

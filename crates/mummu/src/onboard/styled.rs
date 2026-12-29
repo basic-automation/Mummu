@@ -624,6 +624,17 @@ impl ResStack {
         self.convs1.iter_mut().chain(&mut self.convs2)
     }
 
+    /// Every layer of it, for gathering into one pool
+    /// ([`super::knobs::unify_pools`]).
+    pub fn layers_mut(&mut self) -> Vec<&mut dyn super::layers::Pooled> {
+        let mut out: Vec<&mut dyn super::layers::Pooled> = Vec::new();
+        out.extend(self.convs1.iter_mut().map(|c| c as &mut dyn super::layers::Pooled));
+        out.extend(self.convs2.iter_mut().map(|c| c as &mut dyn super::layers::Pooled));
+        out.extend(self.adain1.iter_mut().map(|c| c as &mut dyn super::layers::Pooled));
+        out.extend(self.adain2.iter_mut().map(|c| c as &mut dyn super::layers::Pooled));
+        out
+    }
+
     /// Every layer's expert pool.
     pub fn pools(&self) -> impl Iterator<Item = &Arc<crate::nn::ExpertPool>> {
         let convs = self.convs1.iter().chain(&self.convs2).map(MoeLayer::pool);

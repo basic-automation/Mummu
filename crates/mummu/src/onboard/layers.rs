@@ -117,11 +117,14 @@ fn linear_channels(l: &Linear, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<
     if parts.len() == 1 { parts.into_iter().next().expect("one") } else { Tensor::cat(parts, 2) }
 }
 
-/// A layer on the expert path: the dense (grouped) form plus its experts in
-/// a one-layer [`ExpertPool`].
+/// A layer on the expert path: the dense (grouped) form plus its experts,
+/// one row of an [`ExpertPool`] — its own one-row pool until the model's
+/// layers are gathered into one ([`super::knobs::unify_pools`]).
 pub struct MoeLayer<L> {
     dense: L,
     pool: Arc<ExpertPool>,
+    /// Its row in `pool`.
+    row: usize,
     layout: SeqLayout,
     out_dim: usize,
     /// The experts' channels as a file cut them ([`conv_ranges`]), kept
@@ -138,7 +141,7 @@ impl<L: Dense> MoeLayer<L> {
     /// Through the expert path with carried `state`.
     pub fn forward_with(&self, x: Tensor<3>, state: &mut SeqState) -> Tensor<3> {
         let grouped = |x: Tensor<3>, r: &[Range<usize>]| self.dense.dense(x, r);
-        self.pool.run_seq(0, x, self.layout, self.out_dim, Some(&grouped), state)
+        self.pool.run_seq(self.row, x, self.layout, self.out_dim, Some(&grouped), state)
     }
 }
 
@@ -156,7 +159,37 @@ impl<L> MoeLayer<L> {
     }
 
     fn new(dense: L, experts: Vec<Arc<dyn ExpertExec>>, layout: SeqLayout, out_dim: usize) -> Self {
-        Self { dense, pool: Arc::new(ExpertPool::new(vec![experts])), layout, out_dim, cut: None }
+        Self { dense, pool: Arc::new(ExpertPool::new(vec![experts])), row: 0, layout, out_dim, cut: None }
+    }
+
+    /// Its experts, as they stand in its pool.
+    pub fn experts(&self) -> Vec<Arc<dyn ExpertExec>> {
+        (0..self.pool.row_len(self.row)).map(|e| self.pool.home(self.row, e)).collect()
+    }
+
+    /// Put it in `pool` at `row` (its experts are already there:
+    /// [`super::knobs::unify_pools`] built the pool from them).
+    pub fn set_pool(&mut self, pool: Arc<ExpertPool>, row: usize) {
+        self.pool = pool;
+        self.row = row;
+    }
+}
+
+/// A layer that sits in an [`ExpertPool`] as one row, whatever it computes:
+/// what gathering a model's layers into one pool needs of it.
+pub trait Pooled {
+    /// Its experts, as they stand in its pool.
+    fn experts(&self) -> Vec<Arc<dyn ExpertExec>>;
+    /// Put it in `pool` at `row`.
+    fn set_pool(&mut self, pool: Arc<ExpertPool>, row: usize);
+}
+
+impl<L> Pooled for MoeLayer<L> {
+    fn experts(&self) -> Vec<Arc<dyn ExpertExec>> {
+        MoeLayer::experts(self)
+    }
+    fn set_pool(&mut self, pool: Arc<ExpertPool>, row: usize) {
+        MoeLayer::set_pool(self, pool, row);
     }
 }
 
@@ -343,19 +376,20 @@ impl MoeLayer<Conv> {
     /// changed), hot-swapped into the same pool, so whoever holds the pool
     /// (its knobs, placement) keeps it.
     fn rebuild(&mut self) {
-        let n = self.pool.row_len(0);
+        let n = self.pool.row_len(self.row);
         let experts = match &self.cut {
             Some(cut) if self.dense.int8_shared().is_none() => cut_experts(&self.dense, cut),
             _ => conv_experts(&self.dense, n),
         };
         if experts.len() == n {
             for (e, x) in experts.into_iter().enumerate() {
-                drop(self.pool.swap(0, e, x));
+                drop(self.pool.swap(self.row, e, x));
             }
         } else {
-            let keep = self.pool.keep_fraction();
-            self.pool = Arc::new(ExpertPool::new(vec![experts]));
-            self.pool.set_keep_fraction(keep);
+            // Another count (int8 lane groups for float channels, or
+            // back): the row is replaced in the same pool, so the model's
+            // one pool — and whoever holds it — keeps the layer.
+            drop(self.pool.replace_row(self.row, experts));
         }
     }
 
@@ -374,7 +408,7 @@ impl MoeLayer<Conv> {
         accumulate: bool,
         plan: &Plan<'_>,
     ) -> Moments {
-        self.pool.run_int8(0, kernel, xq, xs, t, out, accumulate, plan)
+        self.pool.run_int8(self.row, kernel, xq, xs, t, out, accumulate, plan)
     }
 }
 
