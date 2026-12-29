@@ -11302,9 +11302,13 @@
   not decide) sits on `claude/step-end`. Still open is the alternative: chat-templated race texts,
   or guessing ahead inside the recorded step too. Repeat three fresh races and require the same
   choice each time.
-- [ ] **Fix `kq-gemv-bench` before trusting it.** The example reports impossible rates (13 TB/s)
+- [x] **Fix `kq-gemv-bench` before trusting it.** The example reports impossible rates (13 TB/s)
   because the backend's fusion drops work whose result is thrown away. Either keep the results alive
-  or delete the example.
+  or delete the example. *(2026-12-29, done: kept alive by dependency, not by handle. Each of the 200
+  launches is summed into an accumulator that is read back and printed as `kept`, so every GEMV is an
+  ancestor of a value actually read and fusion has no dead work to drop; the sum reads `out` floats
+  against the tensor's block bytes, so it does not move the rate it guards. Not yet re-run on a card —
+  the first run should show plausible GB/s and a nonzero `kept`; that check is release testing.)*
 - [ ] **Try integer dot products and 128-byte aligned blocks in the one-row weight product.** An
   idea of 22 Dec 2026, when products took about 2.0 of qwen2.5's 2.5 ms and 1.5 of LFM2.5's 1.75 ms
   a step, at 450 to 480 GB/s of a nominal 672 GB/s card, while llama.cpp's whole step took 2.32 and
