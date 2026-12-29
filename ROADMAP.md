@@ -9571,10 +9571,17 @@
 - [ ] **Two chats on a full card.** Switching between two chats can still reread one, and when Mummu
   moves weights after an answer it drops that chat's state on purpose. Decide by measurement whether
   a larger reserve for chats is worth fewer experts.
-- [ ] **The chat judge still reads pieces of 1,024 tokens.** `reuse::judge` should read in the piece
+- [x] **The chat judge still reads pieces of 1,024 tokens.** `reuse::judge` should read in the piece
   the driver uses, with its saved verdict under a new key; otherwise models wholly on the card are
   judged on other pieces than they run. #263 made both sides read the same cut for kept chats, so
-  check first what is left.
+  check first what is left. Done 29 Dec 2026: what #263 left was the tail after the kept state,
+  which the judge still read in the usual chunk on both sides. It now reads in the driver's piece
+  (`reuse::prompt_piece`'s rule, shared with the judge: the model's wider piece where its state
+  truncates, the usual chunk where keeping states caps the driver there; judging never runs beside
+  other sequences or a drafting layer, the drivers that keep the usual chunk regardless). The saved
+  verdict moved to a `reuse-v2` key, so a verdict judged in the usual chunk is re-judged rather
+  than carried over; the learned tail under the old key is carried over, as it is no verdict.
+  Tests written, not run (testing before release).
 - [ ] **Qwen4's scores depend on where a prompt is cut.** KL 0.004 to 0.039 in the bench for the 35B
   (Qwen3.6 0.0003 to 0.0016), exactly 0 when read whole twice. The first rejection saw 0.176, about
   four times more, and later 0.054, explained by experts on the card on one side and on the
