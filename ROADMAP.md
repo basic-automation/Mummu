@@ -7284,14 +7284,15 @@
 
 #### Removing the dense code and refusing dense models
 
-- [ ] **A router that differs per expert and still always picks the same few is not caught.** The
-  check on main reads the router's weights and refuses one that scores every expert alike or whose
-  stored bias outweighs any score. A router whose rows differ but which in practice makes the same
-  choice for every text shows only while running. `ExpertPool::take_hits` counts which experts run,
-  but nothing looks at the counts. The idea from the review: check the hit counts on the tuning
-  sample. Done means a test file with such a router is refused or at least reported. A
-  router-bearing file that always runs every expert is allowed by the user's rule and is not what
-  this is about.
+- [x] **A router that differs per expert and still always picks the same few is not caught**
+  (2026-12-29). `mixture::check_hits` reads the hit counts the tuning sample leaves: counts reset
+  before the knob races in `tune_placed`, and a layer whose hits over at least 32 counted tokens
+  name no more experts than one token runs picked the same set every time and is refused as dense
+  (knob arms only cap how many run, so the union cannot shrink below the exact choice). Running
+  every expert stays allowed. A toy file whose rows differ a whisper and whose bias sits just
+  under the weights check is caught by its hits in a loader test. Limits: a model that is never
+  tuned here (cached picks, tuning off) is not looked at, and in the server a refusal surfaces as
+  the auto-tune being skipped and reported, not the load failing.
 - [ ] **Decide: should the rule cover how much of the work the router controls?** With no limit on
   running experts, and with converted files that have a real always-on part, a file can do nearly
   all its work in the always-on expert and still load. The first version of #270 refused an

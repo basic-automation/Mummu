@@ -1928,6 +1928,20 @@ fn tune_graph_settings(
     tune_placed(graph, id, &Arc::new(LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS)), device)
 }
 
+/// The routed pools of `graph`, each once, with their rows' layer numbers
+/// and how many experts a token runs in each.
+fn routed_pools(graph: &crate::onboard::Graph) -> Vec<(Arc<crate::nn::ExpertPool>, Vec<(usize, usize)>)> {
+    let mut out: Vec<(Arc<crate::nn::ExpertPool>, Vec<(usize, usize)>)> = Vec::new();
+    for n in &graph.nodes {
+        let Some(r) = n.block.routed() else { continue };
+        match out.iter_mut().find(|(pool, _)| Arc::ptr_eq(pool, &r.pool)) {
+            Some((_, rows)) => rows.push((r.layer, r.way().top_k)),
+            None => out.push((Arc::clone(&r.pool), vec![(r.layer, r.way().top_k)])),
+        }
+    }
+    out
+}
+
 /// [`tune_graph_settings`] with the weights where they are: on a served model
 /// moving them is the placement's.
 fn tune_placed(
@@ -1946,6 +1960,12 @@ fn tune_placed(
         tune_graph_threads(graph, &format!("{id}-split"), prompt, device)?;
     }
     let knobs = graph_knobs(graph, id, device);
+    // The sample runs below are the one look at whether the routers choose:
+    // counts start here, so placement's races are not in them. Knob arms
+    // only ever cap how many experts run, so a union no wider than one
+    // token's pick is the same set every time (`mixture::check_hits`).
+    let pools = routed_pools(graph);
+    pools.iter().for_each(|(pool, _)| drop(pool.take_uses()));
     let graph = &*graph;
     let book = (Ledger::of(id, device), ledger::KNOBS);
     let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph), device), Arc::clone(sample), device.clone(), knobs, book);
@@ -1953,6 +1973,14 @@ fn tune_placed(
     let picks = tune_knobs(&mut knobs)?;
     // Racing the two-pass output layer made a copy of it.
     graph.settle_head();
+    let layers: Vec<(usize, Vec<u64>, u64, usize)> = pools
+        .iter()
+        .flat_map(|(pool, rows)| {
+            let (hits, counted) = pool.take_uses();
+            rows.iter().map(move |&(l, top_k)| (l, hits.get(l).cloned().unwrap_or_default(), counted.get(l).copied().unwrap_or_default(), top_k))
+        })
+        .collect();
+    crate::onboard::check_hits(&format!("'{id}'"), &layers)?;
     if crate::backend::is_flex(device) {
         tune_team(graph, id, prompt, device)?;
         tune_draft_steps(graph, id, prompt, device)?;
