@@ -823,6 +823,32 @@ pub(crate) mod tests {
         tok.save(path, false).unwrap();
     }
 
+    /// `f`, a dense model's header and tensors, is refused by the runtime's
+    /// own ways in from an open file, each saying it is dense.
+    pub(crate) fn refused_by_the_runtime(f: &crate::gguf::GgufFile) {
+        let dense = |e: String| assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+        dense(crate::onboard::features::Features::of(f).err().expect("Features::of refused a dense source"));
+        dense(crate::onboard::trunk_of(f, &crate::backend::cpu_device()).err().expect("trunk_of refused a dense source"));
+    }
+
+    /// The same checkpoint directory is refused by the runtime's ways in from disk.
+    pub(crate) fn refused_by_the_runtime_from_disk(dir: &std::path::Path) {
+        let dense = |e: String| assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+        dense(crate::onboard::hf::open(dir, false).err().expect("hf::open refused").to_string());
+        dense(crate::onboard::open(dir, &crate::backend::cpu_device()).err().expect("onboard::open refused"));
+    }
+
+    /// What `open_dense_source` reads of a dense BERT is refused by the runtime.
+    #[test]
+    fn a_dense_source_does_not_slip_into_the_runtime() {
+        let root = std::env::temp_dir().join(format!("mummu-encoder-dense-{}", std::process::id()));
+        tiny_bert(&root.join("src"), 7);
+        let f = crate::onboard::hf::open_dense_source(&root.join("src")).unwrap();
+        refused_by_the_runtime(&f);
+        refused_by_the_runtime_from_disk(&root.join("src"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn all_on_file_rebuilds_the_checkpoint_exactly() {
         let root = std::env::temp_dir().join(format!("mummu-encoder-test-{}", std::process::id()));

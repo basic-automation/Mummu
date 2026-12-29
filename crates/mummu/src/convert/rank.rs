@@ -588,6 +588,18 @@ mod tests {
         crate::convert::encoder::checkpoint(dir, &config, &ts);
     }
 
+    /// What `open_dense_source` reads of a dense checkpoint is refused by the
+    /// runtime's own ways in from an open file: it describes no model to run.
+    #[test]
+    fn a_dense_source_does_not_slip_into_the_runtime() {
+        let root = std::env::temp_dir().join(format!("mummu-rank-dense-{}", std::process::id()));
+        tiny_qwen3(&root.join("src"));
+        let f = crate::onboard::hf::open_dense_source(&root.join("src")).unwrap();
+        crate::convert::encoder::tests::refused_by_the_runtime(&f);
+        crate::convert::encoder::tests::refused_by_the_runtime_from_disk(&root.join("src"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A Qwen3 file every expert on gives the checkpoint back bit for bit, and runs as the whole model.
     #[test]
     fn qwen3_all_on_file_is_the_checkpoint() {
