@@ -134,11 +134,17 @@ impl Stored {
         let g = &self.graph;
         crate::home::HOME
             .poll_on(async {
+                let req = DecodeRequest { prompt_ids, max_tokens, opts, device, mode: step_mode() };
                 if !placed.is_empty() {
+                    // Only the prefill differs: splice, seed, then the
+                    // recorded step decodes plain tokens as usual. A model
+                    // with rows per layer still refuses pictures outright.
+                    if !crate::backend::is_flex(device) && !g.has_layer_rows() && applies(g, &req) {
+                        return capture::on_this_thread(Box::pin(capture::generate_placed(g, req, placed, on_token, constraint))).await;
+                    }
                     let prompt = crate::models::MultimodalPrompt { ids: prompt_ids, placed, max_tokens, opts, device };
                     return crate::models::generate_multimodal(g, &prompt, on_token, constraint).await;
                 }
-                let req = DecodeRequest { prompt_ids, max_tokens, opts, device, mode: step_mode() };
                 if crate::backend::is_flex(device) || !applies(g, &req) {
                     return crate::models::generate_reusing(g, reuse, prompt_ids, max_tokens, opts, device, on_token, constraint).await;
                 }

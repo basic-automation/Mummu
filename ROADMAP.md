@@ -8848,10 +8848,27 @@
   pushed) records the step for 2, 4 or 8 chats with no model-specific code; its processor test gives
   the same bits as alone, its card test never ran. Next step: port to main, run the card test
   comparing each chat with itself alone, then measure.
-- [ ] **Requests that never get the recorded step.** Read from the code on 25 Dec 2026, not traced:
+- [x] **Requests that never get the recorded step.** Read from the code on 25 Dec 2026, not traced:
   requests with pictures, two or more chats at once, a request longer than the context, and a split
   model whose speed race has not finished. Models with a token table or index per layer needed
-  special handling. List what remains after #270 and record it or say why not.
+  special handling. List what remains after #270 and record it or say why not. Done 29 Dec 2026:
+  audited each case against main and closed the one that was only plumbing. Pictures now record:
+  only the prefill differs, so `capture::generate_placed` splices the image rows into the dynamic
+  prefill (`CausalLm::forward_placed`), seeds the static state, and decodes plain tokens by
+  replay; no prompt reuse for such a prompt (the store keys on token ids, an image is not in
+  them), and a model with rows per layer still refuses pictures outright. Two or more chats
+  already record through the decode thread's batcher (one recorded step for the batch; a split
+  model batches op by op, since host layers have nothing to capture). What remains, and why:
+  a picture request cannot join a running batch (the batch admission carries token ids only; the
+  tower encode and placed rows would have to travel with the job) — it takes the one-sequence
+  recorded path instead; a request past the trained context (or the 131,072 cap) is never
+  recorded, as the static cache is sized to that ceiling and positions past it are untested; a
+  split model whose route/launch race is unfinished steps ordinary until the race settles, since
+  a racing arm reads back and a recording would freeze the choice; models with a per-layer token
+  table or index state (`Ple`/`Index`) do not record whole — that state is host-kept — and take
+  the recorded-in-parts step where it applies. Test written, not run (no build/test during the
+  buildout): a spliced picture prompt through the recorded driver decodes the same tokens as the
+  ordinary multimodal path.
 - [ ] **First prompts take a slower route until the server has been idle.** Noted 23 Dec 2026: long
   prompts stay on the slower route until 20 s of idle time have let the race run, and a fused
   attention kernel was used before its quality had been checked for that shape. Later merges (#204,

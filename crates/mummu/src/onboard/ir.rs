@@ -696,6 +696,13 @@ impl Graph {
 
     /// Some of its nodes run on another device than `device`.
     #[must_use]
+    /// It keeps a token table of its own for every layer: an image row has
+    /// no token to look those rows up by, so pictures are refused.
+    #[must_use]
+    pub fn has_layer_rows(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n.block, Block::LayerRows(_)))
+    }
+
     pub fn leaves(&self, device: &burn::tensor::Device) -> bool {
         self.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device))
     }

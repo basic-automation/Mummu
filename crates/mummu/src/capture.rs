@@ -613,6 +613,40 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     model: &M,
     req: DecodeRequest<'_>,
     reuse: Option<&crate::reuse::Store>,
+    on_token: impl OnToken
+    constraint: Option<&mut dyn Constraint>,
+) -> Result<Generated, String> {
+    generate_inner(model, req, reuse, &[], on_token, constraint).await
+}
+
+/// [`generate`] for a prompt carrying image rows: the prefill splices them
+/// ([`crate::models::CausalLm::forward_placed`]), the decode steps after it
+/// are plain tokens and record/replay as any other's. No prompt reuse: the
+/// store keys on token ids, and an image is not in them. The caller checks
+/// [`applies`] first — there is no ordinary-path fallback here, as the
+/// generic driver cannot run a multimodal prefill it was not given.
+///
+/// # Errors
+/// As [`generate`]; also when the static path does not apply, or the model
+/// takes no placed rows.
+///
+/// # Panics
+/// As [`generate`].
+pub async fn generate_placed<M: StaticDecode + Sync>(
+    model: &M,
+    req: DecodeRequest<'_>,
+    placed: &[crate::vision::Placed],
+    on_token: impl OnToken
+    constraint: Option<&mut dyn Constraint>,
+) -> Result<Generated, String> {
+    generate_inner(model, req, None, placed, on_token, constraint).await
+}
+
+async fn generate_inner<M: StaticDecode + Sync>(
+    model: &M,
+    req: DecodeRequest<'_>,
+    reuse: Option<&crate::reuse::Store>,
+    placed: &[crate::vision::Placed],
     on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
@@ -626,6 +660,9 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let prompt_len = prompt_ids.len();
     let ceiling = ceiling(model, prompt_len.saturating_add(max_tokens));
     let (true, Some(ceiling)) = (applies(model, &req), ceiling) else {
+        if !placed.is_empty() {
+            return Err("a prompt with image rows cannot take the recorded step here".into());
+        }
         return crate::models::generate_reusing(
             model, reuse, prompt_ids, max_tokens, opts, device, on_token, constraint,
         )
@@ -636,6 +673,9 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         (Arc::clone(&session.kv), Arc::clone(&session.tokens), Arc::clone(&session.positions));
     let (kv, tokens, positions) = (&*session_kv, &*session_tokens, &*session_positions);
     let Session { max_ctx, graphs, .. } = &mut session;
+    // Image rows are not in the reuse store's token key: never resume or
+    // record a prompt that carries them.
+    let reuse = if placed.is_empty() { reuse } else { None };
     let resumed = reuse.and_then(|r| r.resume_for(model, prompt_ids, device));
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
@@ -663,11 +703,18 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
                 .as_mut()
                 .expect("prefill runs before the first decode step");
             let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, prompt_len, cache, device);
-            let out = if need_logits {
-                Some(model.forward(ids, past, cache, device))
+            let out = if placed.is_empty() {
+                if need_logits {
+                    Some(model.forward(ids, past, cache, device))
+                } else {
+                    model.forward_advance(ids, past, cache, device);
+                    None
+                }
             } else {
-                model.forward_advance(ids, past, cache, device);
-                None
+                // The splice is prefill-only; the steps after it record.
+                let out = model.forward_placed(ids, past, cache, device, placed, need_logits);
+                assert!(out.is_some() || !need_logits, "the model takes no placed rows");
+                out
             };
             if let Some(r) = recorder.as_mut() {
                 r.at(past + ids.len(), prompt_len, cache);
@@ -688,7 +735,13 @@ for left in (0..TRIES).rev() {
                     let ids: Vec<u32> = prompt_ids.iter().chain(&seen).copied().collect();
                     let (mut cache, mut at) = (model.new_cache(), 0);
                     for part in ids.chunks(crate::decode::prefill_chunk_len()) {
-                        model.forward_advance(part, at, &mut cache, device);
+                        if placed.is_empty() || at >= prompt_len {
+                            model.forward_advance(part, at, &mut cache, device);
+                        } else {
+                            // Rebuild the prompt as it was first read, image
+                            // rows spliced at their places.
+                            let _ = model.forward_placed(part, at, &mut cache, device, placed, false);
+                        }
                         at += part.len();
                     }
                     dynamic = Some(cache);
@@ -983,6 +1036,35 @@ mod tests {
         assert_eq!(runs[0].len(), 12);
         assert_eq!(runs[0], runs[1], "static step");
         assert_eq!(runs[0], runs[2], "captured step");
+    }
+
+    /// A prompt carrying image rows prefills spliced, then decodes on the
+    /// recorded step: the same tokens as the ordinary multimodal path.
+    /// The rows here are two tokens' own embeddings standing in for a
+    /// tower's, spliced over the placeholder positions.
+    #[test]
+    fn a_picture_prompt_decodes_on_the_recorded_step() {
+        let device = crate::backend::cpu_device();
+        let model = crate::onboard::toys::served(&device);
+        let prompt = [3u32, 14, 15, 9, 26];
+        let rows = crate::disk::token_rows(&model, &[40, 41], &device).reshape([2, model.width()]);
+        let placed = [crate::vision::Placed { rows, at: 1 }];
+        let opts = SamplerOptions::greedy();
+        let req = DecodeRequest { prompt_ids: &prompt, max_tokens: 12, opts: &opts, device: &device, mode: StepMode::Captured };
+        assert!(applies(&model, &req), "the toy takes the recorded step");
+        let recorded = pollster::block_on(generate_placed(&model, req, &placed, |_| std::ops::ControlFlow::Continue(()), None))
+            .expect("decodes")
+            .ids;
+        let ordinary = pollster::block_on(crate::models::generate_multimodal(
+            &model,
+            &crate::models::MultimodalPrompt { ids: &prompt, placed: &placed, max_tokens: 12, opts: &opts, device: &device },
+            |_| std::ops::ControlFlow::Continue(()),
+            None,
+        ))
+        .expect("decodes")
+        .ids;
+        assert_eq!(recorded.len(), 12);
+        assert_eq!(recorded, ordinary, "spliced prefill, recorded decode");
     }
 
     /// Each slot of a batch decodes what it decodes alone — different
