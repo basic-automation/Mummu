@@ -10747,11 +10747,17 @@
   Test written, not run: `a_gain_is_entered_at_zero`.)
 - [ ] **Windows machines cannot start from another machine's tune.** Nothing tells Mummu what the
   processor is there. Add name and core types from the registry, and a run on Windows.
-- [ ] **qwen2.5 was tuned twice on the processor (24 December).** 420 s, then 217 s at the next
+- [x] **qwen2.5 was tuned twice on the processor (24 December).** 420 s, then 217 s at the next
   start. The first guess, a budget used up to 2.999%, was wrong or rare; likely one busy tenth of a
   second had marked the whole tune as made on a busy PC. The rewritten start uses saved settings as
   they are and redoes only while the server is idle for 20 s. The tuning part of this roadmap holds
   the details; on the processor the open point is a test that a second start races nothing.
+  *(2026-12-29, done: `a_second_start_on_the_processor_races_nothing` in auto.rs — a finished tune
+  on a toy graph, every saved choice marked busy and then final, and a second `tune_served` start
+  leaves every saved value byte-identical, busy choices left for an idle server and final ones for
+  nobody. It sits beside the knob-level `a_finished_tune_is_not_run_again`, `a_blip_does_not_mark_a_tune`
+  and the disk test's nothing-raced-twice leg. Written, not run, under the no-build rule; a real
+  qwen2.5 second start is release testing.)*
 - [ ] **Background tuning of Qwen3.5 keeps a second copy of about 13.5 GB.** Unloading drops it.
   Seen 23 December; belongs with the one-copy work that is paused.
 - [ ] **OLMoE's first answer in a fresh process.** 31, 50 and 51 tokens a second in the evening
