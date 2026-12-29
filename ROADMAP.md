@@ -3833,6 +3833,7 @@
       https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md
 - [ ] **Grammar-constrained decoding** *(colibri parity)* — colibri forces structured output via `.gbnf`
   *(2026-12-28, still open: Valid JSON is enforced while decoding (`constrain.rs`). A JSON schema is still refused by the server, and general grammars and forced tool-call syntax do not exist.)*
+  *(2026-12-28, M-036: JSON Schema is now enforced while decoding (`constrain/schema.rs`, partial-parse feasibility; unsupported keywords refused by name) and served on both surfaces — OpenAI `response_format: json_schema` and ollama schema `format`. GBNF grammars compile and constrain at library level (`constrain/gbnf.rs`, Earley over bytes) but have no server surface yet. Still open: forced tool-call syntax, grammar-forced drafts, a grammar surface on the server, and the FC real-GPU gate — tests written, not run, per the buildout rule.)*
       grammars (llama.cpp's GBNF convention) and even uses grammar-forced *drafts* to speed structured
       generation. Mummu's tool-calling currently *trusts* the model to emit parseable `<tool_call>` JSON
       and catches failure only in `parse_tool_calls`. A constrained-sampler stage — mask invalid next

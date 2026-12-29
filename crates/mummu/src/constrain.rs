@@ -16,6 +16,19 @@
 //! the model's preferred token would break the grammar does the loop pay a
 //! full readback and walk the logits in descending order for the best legal
 //! token. See `decode::generate_loop`.
+//!
+//! Three grammars share the [`Constraint`] trait: [`Json`] (any JSON
+//! document), [`schema::Schema`] (a JSON Schema, enforced by partial-parse
+//! feasibility), and [`gbnf::Gbnf`] (a GBNF grammar, recognised with
+//! Earley's algorithm). The server arms the first two from
+//! `format`/`response_format`; the third is the library constraint a
+//! grammar surface — and forced tool-call syntax — would arm.
+
+pub mod gbnf;
+pub mod schema;
+
+pub use gbnf::{Gbnf, GbnfConstraint};
+pub use schema::{Schema, SchemaConstraint};
 
 /// What the decode loop needs from a constraint.
 ///
@@ -585,6 +598,13 @@ impl TokenBytes {
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&[u8]> {
         self.bytes.get(id as usize)?.as_deref()
+    }
+
+    /// A table from raw pieces, for tests that drive the token layer with
+    /// a toy vocabulary.
+    #[cfg(test)]
+    pub(crate) fn from_pieces(bytes: Vec<Option<Box<[u8]>>>) -> Self {
+        Self { bytes }
     }
 
     #[must_use]

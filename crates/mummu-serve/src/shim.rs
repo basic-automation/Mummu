@@ -544,11 +544,11 @@ impl OllamaOptions {
 
 /// Ollama's `format`: the string `"json"`, or a JSON Schema object.
 ///
-/// The schema form is accepted as far as *recognising* it and then refused
-/// by name — mummu constrains to "some JSON value", not to a given shape.
-/// Silently downgrading a schema request to plain JSON mode would hand the
-/// client a document that parses and then fails its own validation, which is
-/// the harder bug to find.
+/// The schema form compiles into a decoding constraint (see
+/// `mummu::constrain::schema`); a schema using a keyword the constraint
+/// does not enforce is refused by name. Silently downgrading it to plain
+/// JSON mode would hand the client a document that parses and then fails
+/// its own validation, which is the harder bug to find.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum OllamaFormat {
@@ -565,12 +565,9 @@ impl OllamaFormat {
             Self::Named(s) => Err(format!(
                 "unsupported format {s:?} — this server understands \"json\""
             )),
-            Self::Schema(schema) => Err(format!(
-                "a JSON Schema in `format` ({} top-level keys) is not supported — this server \
-                 can constrain output to JSON, but not to a given schema; use \"format\": \
-                 \"json\" and validate the shape client-side",
-                schema.as_object().map_or(0, serde_json::Map::len)
-            )),
+            Self::Schema(schema) => mummu::constrain::Schema::compile(schema)
+                .map(|schema| Some(OutputFormat::JsonSchema(schema)))
+                .map_err(|e| format!("a JSON Schema in `format`: {e}")),
         }
     }
 }
