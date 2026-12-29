@@ -1690,15 +1690,18 @@ impl ExpertPool {
         self.run_layer_lending(layer, xt, routing, host, least.filter(|_| lends))
     }
 
-    /// One token's experts together with what every token runs, where all of
-    /// them are the file's blocks on the host: their products have the same
-    /// input, and one pair of parallel jobs does the work of two. On the
-    /// calling pool. `None`: they run apart, nothing ran.
+    /// The experts of `xt`'s tokens together with what every token runs, where
+    /// all of them are the file's blocks on the host: their products have the
+    /// same input, and one pair of parallel jobs does the work of two (a
+    /// prompt's: where 8 bits of it are enough). On the calling pool. `None`: they run apart, nothing ran.
     pub fn run_step_whole(&self, layer: usize, xt: &Tensor<2>, routing: &dyn Fn() -> Routing) -> Option<(Tensor<2>, bool)> {
         use std::sync::atomic::Ordering;
         let [bt, h] = xt.dims();
         let device = xt.device();
-        if bt != 1 || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
+        // A GPU that helps the host with a prompt does so one product at a
+        // time; auto times a whole sample with it against one without.
+        let prompts = crate::flex::switches::int_prefill_on() && !crate::flex::switches::gpu_share_on();
+        if (bt != 1 && !prompts) || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
             return None;
         }
         let first = self.home(layer, 0);
@@ -1709,14 +1712,14 @@ impl ExpertPool {
         let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
         let whole = super::packed::row_of(&homes).and_then(|row| {
             let _s = crate::prof::scope("moe.whole");
-            row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active)
+            if bt == 1 { row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active) } else { row.prompt_with(&self.always(layer), &self.plain_always(layer), &host, bt, &active) }
         });
         let Some(y) = whole else {
             return Some((self.run_layer(layer, xt.clone(), &routing), false));
         };
-        active.iter().for_each(|(e, _)| drop(self.hits[layer][*e].fetch_add(1, Ordering::Relaxed)));
-        self.counted[layer].fetch_add(1, Ordering::Relaxed);
-        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [1, h]), (&device, xt.dtype())), true))
+        active.iter().for_each(|(e, (rows, _))| drop(self.hits[layer][*e].fetch_add(rows.len() as u64, Ordering::Relaxed)));
+        self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
+        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [bt, h]), (&device, xt.dtype())), true))
     }
 
     /// [`Self::run_layer_read`] with the experts that are not resident and

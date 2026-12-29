@@ -717,6 +717,100 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     Some(y)
 }
 
+/// A prompt through spans of layers' experts, on the host: `Σ w · expert(x)` over
+/// all of them for `x [bt, hidden]`. Every input is rounded once for all that
+/// read it, all of `gate` and `up` are one parallel job, and so are all of
+/// `down`. `None`: not all blocks that run through the panels, or an
+/// activation without a row kernel; nothing ran.
+fn prompt(parts: &[(&PackedRow, Joined)], x: &[f32], bt: usize) -> Option<Vec<f32>> {
+    use kquant::Rounded;
+    fn blocks(m: Mat) -> Option<KQuantWeight> {
+        match m {
+            Mat::Blocks(w) => Some(w),
+            Mat::Floats(_) => None,
+        }
+    }
+    let act = parts.iter().map(|(r, _)| crate::flex::elementwise::gate_row(r.act)).collect::<Option<Vec<_>>>()?;
+    let (first, _) = parts.first()?;
+    let (h, out) = (first.up.inp(), first.down.out());
+    if parts.iter().any(|(r, _)| r.up.inp() != h || r.down.out() != out) {
+        return None;
+    }
+    // Of each part its `up`, its `gate` and its `down`.
+    let ups = parts.iter().map(|(r, s)| blocks(r.up.rows(&r.units(&s.experts)))).collect::<Option<Vec<_>>>()?;
+    let gates = parts.iter().filter_map(|(r, s)| r.gate.as_ref().map(|g| blocks(g.rows(&r.units(&s.experts))))).collect::<Option<Vec<_>>>()?;
+    let downs = parts.iter().map(|(r, s)| blocks(r.down.cols(&r.cols(&s.experts)))).collect::<Option<Vec<_>>>()?;
+    // The largest part is most of the work: what was raced for its shapes
+    // holds for all.
+    let most = (0..parts.len()).max_by_key(|&i| ups[i].out * parts[i].1.rows.len())?;
+    let m = parts[most].1.rows.len();
+    if !kquant::by_panels(&ups[most], m) || !kquant::by_panels(&downs[most], m) || !ups.iter().chain(&gates).chain(&downs).all(KQuantWeight::has_gemm) {
+        return None;
+    }
+    let _s = crate::prof::scope("moe.prompt");
+    // The weights over the hidden rows, each with the input it reads.
+    let mut inputs: Vec<(Kind, &[i32], Rounded)> = Vec::new();
+    let mut find = |kind: Kind, part: usize| -> usize {
+        let rows = &parts[part].1.rows[..];
+        if let Some(i) = inputs.iter().position(|(k, r, _)| Rounded::alike(*k, kind) && *r == rows) {
+            return i;
+        }
+        let x = if rows.len() == bt { x.to_vec() } else { rows.iter().flat_map(|&r| &x[r as usize * h..][..h]).copied().collect() };
+        inputs.push((kind, rows, Rounded::new(kind, x, h)));
+        inputs.len() - 1
+    };
+    let gated: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].0.gate.is_some()).collect();
+    let mut jobs: Vec<(&KQuantWeight, usize)> = ups.iter().enumerate().map(|(i, w)| (w, find(w.kind, i))).collect();
+    jobs.extend(gates.iter().zip(&gated).map(|(w, &i)| (w, find(w.kind, i))));
+    let mut ys = {
+        let _s = crate::prof::scope("moe.prompt.up");
+        kquant::products(&jobs.iter().map(|(w, i)| (*w, &inputs[*i].2)).collect::<Vec<_>>())
+    };
+    let mut gs: Vec<Option<Vec<f32>>> = parts.iter().map(|_| None).collect();
+    for (&i, g) in gated.iter().zip(ys.split_off(parts.len())) {
+        gs[i] = Some(g);
+    }
+    // Each unit with its activation and weight, at its column of `down`.
+    let mids: Vec<Rounded> = {
+        let _s = crate::prof::scope("moe.prompt.fire");
+        let fire = |i: usize| {
+            let (p, s) = &parts[i];
+            let (units, cols, n) = (p.units(&s.experts), p.cols(&s.experts), s.experts.len());
+            let wide = units.len();
+            let row = |r: usize, to: &mut [f32]| {
+                let mut u = ys[i][r * wide..][..wide].to_vec();
+                if let Some(b) = &p.bias {
+                    u.iter_mut().zip(&b[units.clone()]).for_each(|(v, b)| *v += b);
+                }
+                let mut g = match &gs[i] {
+                    Some(g) => g[r * wide..][..wide].to_vec(),
+                    None => std::mem::replace(&mut u, vec![1f32; wide]),
+                };
+                act[i](&mut g, &u);
+                p.spread(&s.experts, &|e| s.weights[r * n + e - s.experts.start], &g, units.start, &mut |c, v| to[c - cols.start] = v);
+            };
+            Rounded::made(downs[i].kind, s.rows.len(), cols.len(), &row)
+        };
+        (0..parts.len()).into_par_iter().map(fire).collect()
+    };
+    ys.into_iter().chain(gs.into_iter().flatten()).for_each(kquant::give_back);
+    let ys = {
+        let _s = crate::prof::scope("moe.prompt.down");
+        kquant::products(&downs.iter().zip(&mids).collect::<Vec<_>>())
+    };
+    let mut y = vec![0f32; bt * out];
+    y.par_chunks_exact_mut(out).with_min_len(16).enumerate().for_each(|(r, y)| {
+        for ((_, s), part) in parts.iter().zip(&ys) {
+            let at = if s.rows.len() == bt { Some(r) } else { s.rows.binary_search(&i32::try_from(r).expect("a token's row")).ok() };
+            if let Some(i) = at {
+                y.iter_mut().zip(&part[i * out..(i + 1) * out]).for_each(|(y, v)| *y += v);
+            }
+        }
+    });
+    ys.into_iter().for_each(kquant::give_back);
+    Some(y)
+}
+
 /// What every row runs beside a layer's experts, as one more row of units:
 /// `None` where its matrices are not file blocks on the host as they are.
 fn beside(a: &super::AlwaysOn) -> Option<PackedRow> {
@@ -742,6 +836,18 @@ impl PackedRow {
         let plain = plain.iter().map(|&(r, e)| (&**r, Span { experts: e..e + 1, rows: &row[..], weights: vec![&one[..]] }));
         parts.extend(plain.filter(|(r, s)| !r.units(&s.experts).is_empty()));
         step(&parts, x)
+    }
+
+    /// [`Self::run`] over a prompt `x [bt, hidden]`, with what every token runs
+    /// in the same parallel jobs ([`prompt`]). `None`: nothing ran.
+    pub(super) fn prompt_with(&self, always: &[super::AlwaysOn], plain: &[Arc<dyn ExpertExec>], x: &[f32], bt: usize, active: &[Routed<'_>]) -> Option<Vec<f32>> {
+        let always: Vec<PackedRow> = always.iter().map(beside).collect::<Option<_>>()?;
+        let plain: Vec<(&Arc<PackedRow>, usize)> = plain.iter().map(|x| x.packed()).collect::<Option<_>>()?;
+        let whole = |experts| Joined { experts, rows: (0..).take(bt).collect(), weights: vec![1f32; bt] };
+        let mut parts: Vec<(&Self, Joined)> = joined(active, &|e| self.units(e).len()).into_iter().map(|s| (self, s)).collect();
+        parts.extend(always.iter().map(|a| (a, whole(0..1))));
+        parts.extend(plain.iter().map(|&(r, e)| (&**r, whole(e..e + 1))).filter(|(r, s)| !r.units(&s.experts).is_empty()));
+        prompt(&parts, x, bt)
     }
 }
 
@@ -976,6 +1082,36 @@ pub(crate) mod tests {
                         assert!(d < limit, "{mix:?} gated {gated} {act:?}, {rows} rows, choice {i}: {d:.2e}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A prompt through a layer's experts and what every token runs beside
+    /// them, each input rounded once: as their values say, whoever is on.
+    #[test]
+    fn a_prompt_runs_a_whole_layer_at_once() {
+        let blocks = mixes().into_iter().filter(|m| m.iter().all(|m| matches!(m, Stored::Blocks(_))));
+        for (mix, gated) in blocks.flat_map(|m| [(m, true), (m, false)]) {
+            // Without a gate only an activation that has a row kernel.
+            let act = if gated { Activation::Silu } else { Activation::GeluTanh };
+            let rows = 9;
+            let x = input(rows);
+            for (i, routing) in choices(rows).iter().enumerate() {
+                let (mut c, mut beside) = (Case::new(mix, gated, act), Case::of(mix, gated, act, &[70]));
+                let (row, plain) = (c.row.take().unwrap(), beside.row.take().unwrap().experts());
+                let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
+                let of = |p: &PackedRow| [p.gate.as_ref(), Some(&p.up), Some(&p.down)].into_iter().flatten().all(|m| matches!(m, Mat::Blocks(w) if w.has_gemm()));
+                if !of(&row) {
+                    return;
+                }
+                let prof = Arc::new(crate::flex::switches::Profile::default());
+                (crate::flex::switches::int_prefill_knob(&prof).1)(1);
+                let got = crate::flex::switches::scoped(Some(prof), || kquant::with_panels(|| row.prompt_with(&[], &plain, &x, rows, &active))).expect("blocks through the panels");
+                let mut want = c.want(&x, routing);
+                let one = Routing { tokens: rows, per_expert: vec![((0..rows as i32).collect(), vec![1.0; rows])] };
+                want.iter_mut().zip(beside.want(&x, &one)).for_each(|(a, b)| *a += b);
+                let d = apart(&got, &want);
+                assert!(d < 3e-2, "{mix:?} gated {gated}, choice {i}: {d:.2e}");
             }
         }
     }

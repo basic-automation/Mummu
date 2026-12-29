@@ -4,8 +4,8 @@
 //! scope's own time is its kernels'. The waits undo the backend's fusion across scopes: the synced
 //! total is larger than the real one, its shares are what to read.
 //!
-//! `prefill-profile <gguf> [cpu] [int] [tuned] <tokens>...`; `int`: the host may
-//! round activations, whatever auto picked.
+//! `prefill-profile <gguf> [cpu] [int] [alone] [tuned] <tokens>...`; `int`: the host may
+//! round activations, `alone`: without the integrated GPU's help, whatever auto picked.
 
 use std::time::Instant;
 
@@ -27,6 +27,9 @@ fn main() {
     }
     if a.iter().any(|s| s == "int") {
         (mummu::flex::switches::int_prefill_knob(m.host_picks()).1)(1);
+    }
+    if a.iter().any(|s| s == "alone") {
+        (mummu::flex::switches::gpu_share_knob(m.host_picks()).1)(0);
     }
     let prefill = |n: usize| {
         let ids: Vec<u32> = (0..n as u32).map(|i| 100 + (i * 37) % 5000).collect();

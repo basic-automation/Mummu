@@ -356,49 +356,44 @@ impl KQuantWeight {
         y
     }
 
-    /// Add to `y [_, out]` what single blocks of an input give, `(row, block)`
-    /// and values of each, as floats.
-    fn add_blocks(&self, of: &[(usize, usize, Vec<f32>)], y: &mut [f32]) {
+    /// Add to `y [_, out]` what the blocks `of` an input give, as floats.
+    fn add_blocks(&self, of: &Peaks, y: &mut [f32]) {
         use rayon::prelude::*;
         const TILE: usize = 64;
-        if of.is_empty() {
+        if of.0.is_empty() {
             return;
         }
-        // Each block of the weight once, for all rows that need it.
-        let (bl, bytes, out) = (self.kind.block(), self.kind.block_bytes(), self.out);
-        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.inp / bl];
-        of.iter().enumerate().for_each(|(i, (_, b, _))| at[*b].push(i));
-        let at: Vec<(usize, Vec<usize>, Vec<f32>)> = at
-            .into_iter()
-            .enumerate()
-            .filter(|(_, of)| !of.is_empty())
-            .map(|(b, i)| {
-                let x = i.iter().flat_map(|&i| &of[i].2).copied().collect();
-                (b, i, x)
-            })
-            .collect();
-        assert!(y.len().is_multiple_of(out) && of.iter().all(|(r, ..)| *r < y.len() / out), "a row of the answer");
+        assert!(y.len().is_multiple_of(self.out) && of.rows() <= y.len() / self.out, "a row of the answer");
         let yp = y.as_mut_ptr() as usize;
-        (0..out.div_ceil(TILE)).into_par_iter().for_each(|t| {
+        (0..self.out.div_ceil(TILE)).into_par_iter().for_each(|t| {
             let o0 = t * TILE;
-            let nt = TILE.min(out - o0);
-            let (mut raw, mut part) = (Vec::with_capacity(nt * bytes), Vec::new());
-            for (b, rows, x) in &at {
-                raw.clear();
-                (o0..o0 + nt).for_each(|o| raw.extend_from_slice(&self.row(o)[b * bytes..(b + 1) * bytes]));
-                let tile = crate::gguf::dequantize(self.kind.ggml(), &raw).expect("whole blocks");
-                part.clear();
-                part.resize(rows.len() * nt, 0f32);
-                // SAFETY: `part` is this task's, [rows, nt].
-                unsafe { tile_product(x, &tile, [rows.len(), bl, nt], part.as_mut_ptr(), nt) };
-                for (&i, part) in rows.iter().zip(part.chunks_exact(nt)) {
-                    // SAFETY: a row of `y`, of which only this task writes
-                    // columns [o0, o0 + nt).
-                    let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(of[i].0 * out + o0), nt) };
-                    y.iter_mut().zip(part).for_each(|(y, v)| *y += v);
-                }
-            }
+            // SAFETY: only this task writes these columns of `y`.
+            unsafe { self.add_blocks_to(of, o0, TILE.min(self.out - o0), yp as *mut f32) };
         });
+    }
+
+    /// [`Self::add_blocks`] to the columns `[o0, o0 + n)` of the answer at `y`.
+    ///
+    /// # Safety
+    /// `y` holds [`Peaks::rows`] rows of `out` floats, of which nobody else
+    /// touches those columns.
+    unsafe fn add_blocks_to(&self, of: &Peaks, o0: usize, n: usize, y: *mut f32) {
+        let (bl, bytes) = (self.kind.block(), self.kind.block_bytes());
+        let (mut raw, mut part) = (Vec::with_capacity(n * bytes), Vec::new());
+        for (b, rows, x) in &of.0 {
+            raw.clear();
+            (o0..o0 + n).for_each(|o| raw.extend_from_slice(&self.row(o)[b * bytes..(b + 1) * bytes]));
+            let tile = crate::gguf::dequantize(self.kind.ggml(), &raw).expect("whole blocks");
+            part.clear();
+            part.resize(rows.len() * n, 0f32);
+            // SAFETY: `part` is this call's, [rows, n].
+            unsafe { tile_product(x, &tile, [rows.len(), bl, n], part.as_mut_ptr(), n) };
+            for (&r, part) in rows.iter().zip(part.chunks_exact(n)) {
+                // SAFETY: the caller's.
+                let y = unsafe { std::slice::from_raw_parts_mut(y.add(r * self.out + o0), n) };
+                y.iter_mut().zip(part).for_each(|(y, v)| *y += v);
+            }
+        }
     }
 
     /// [`Self::matmul`] through the panel GEMM ([`panel`]), when this CPU
@@ -467,6 +462,161 @@ const ACT_CACHE_MAX_FLOATS: usize = 1 << 16;
 
 thread_local! {
     static ACT_CACHE: std::cell::RefCell<Option<ActCache>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A block of an input: `(row, block)` and its values.
+type Peak = (usize, usize, Vec<f32>);
+
+/// Blocks taken out of an input ([`Acts::take_peaks`]): of each block of a
+/// weight's inputs the rows that have it, ascending, and their values one
+/// behind the other.
+struct Peaks(Vec<(usize, Vec<usize>, Vec<f32>)>);
+
+impl Peaks {
+    /// `of`, ascending by row, of rows `blocks` long.
+    fn of(of: Vec<Peak>, blocks: usize) -> Self {
+        let mut at = vec![(Vec::new(), Vec::new()); blocks];
+        for (r, b, x) in of {
+            at[b].0.push(r);
+            at[b].1.extend(x);
+        }
+        Self(at.into_iter().enumerate().filter(|(_, (r, _))| !r.is_empty()).map(|(b, (r, x))| (b, r, x)).collect())
+    }
+
+    /// One more than the last row any is of.
+    fn rows(&self) -> usize {
+        self.0.iter().filter_map(|(_, r, _)| r.last()).max().map_or(0, |r| r + 1)
+    }
+}
+
+/// An input `[m, inp]` as the panels read it, for every weight of a kind that
+/// rounds alike.
+pub(super) struct Rounded {
+    acts: panel::BlockActs,
+    peaks: Peaks,
+    pub(super) m: usize,
+    inp: usize,
+}
+
+impl Rounded {
+    /// Do inputs for the two read the same?
+    pub(super) fn alike(a: Kind, b: Kind) -> bool {
+        a == b || a.is_flat() && b.is_flat() || matches!((a, b), (Kind::Q4K | Kind::Q5K, Kind::Q4K | Kind::Q5K))
+    }
+
+    /// `x [m, inp]`, made for blocks of `kind`.
+    pub(super) fn new(kind: Kind, mut x: Vec<f32>, inp: usize) -> Self {
+        let peaks = Acts::take_peaks(kind, &mut x, inp);
+        Self::after(kind, &x, inp, peaks)
+    }
+
+    /// The input whose row `r` `row` writes over zeros.
+    pub(super) fn made(kind: Kind, m: usize, inp: usize, row: &(dyn Fn(usize, &mut [f32]) + Sync)) -> Self {
+        use rayon::prelude::*;
+        let mut x = room(m * inp);
+        // SAFETY: room for them, any bits are floats, and every row is zeroed
+        // before it is read.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            x.set_len(m * inp);
+        }
+        let rows = x.par_chunks_exact_mut(inp).with_min_len(4).enumerate();
+        let peaks = rows
+            .flat_map_iter(|(r, x)| {
+                x.fill(0.0);
+                row(r, x);
+                Acts::take_row_peaks(kind, r, x)
+            })
+            .collect();
+        let y = Self::after(kind, &x, inp, Peaks::of(peaks, inp / kind.block()));
+        give_back(x);
+        y
+    }
+
+    /// `x [m, inp]` without its `peaks`.
+    fn after(kind: Kind, x: &[f32], inp: usize, peaks: Peaks) -> Self {
+        let mut acts = panel::BlockActs::default();
+        let m = x.len() / inp;
+        acts.fill(kind, x, m, inp);
+        Self { acts, peaks, m, inp }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PANELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` as if every shape's race had gone to the panels.
+#[cfg(test)]
+pub(super) fn with_panels<T>(f: impl FnOnce() -> T) -> T {
+    PANELS.set(true);
+    let y = f();
+    PANELS.set(false);
+    y
+}
+
+/// Buffers of the prompt products between two layers. Several of 8 MB are in
+/// use at once, and fresh ones are given back and zeroed anew by the system
+/// for every layer.
+static ROOM: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+
+/// An empty buffer with room for `n` floats, the smallest that has it.
+fn room(n: usize) -> Vec<f32> {
+    let mut held = ROOM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let best = (0..held.len()).filter(|&i| held[i].capacity() >= n).min_by_key(|&i| held[i].capacity());
+    let mut v = best.map_or_else(Vec::new, |i| held.swap_remove(i));
+    drop(held);
+    v.clear();
+    v.reserve_exact(n);
+    v
+}
+
+/// Keep `v` for the next [`room`].
+pub(super) fn give_back(v: Vec<f32>) {
+    /// Largest of them (floats), and how many: a layer's `gate`, `up` and
+    /// the columns between, of its experts and those beside them.
+    const MOST: (usize, usize) = (1 << 22, 8);
+    let mut held = ROOM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if v.capacity() <= MOST.0 && held.len() < MOST.1 {
+        held.push(v);
+    }
+}
+
+/// Is a prompt of `m` rows multiplied with `w` through the panels, as raced
+/// for its shape ([`Site::forward`])? `false` too while it was not raced.
+pub(super) fn by_panels(w: &KQuantWeight, m: usize) -> bool {
+    if m < 2 || !crate::flex::switches::int_prefill_on() || !w.has_gemm() {
+        return false;
+    }
+    #[cfg(test)]
+    if PANELS.get() {
+        return true;
+    }
+    route_verdict(&route_key(w.kind, w.inp, w.out, route_bucket(m), &crate::backend::cpu_device())) == Some(3)
+}
+
+/// Every weight times its input, `[m, out]` each, in one parallel job. The
+/// caller asked [`by_panels`].
+pub(super) fn products(of: &[(&KQuantWeight, &Rounded)]) -> Vec<Vec<f32>> {
+    use rayon::prelude::*;
+    let mut ys: Vec<Vec<f32>> = of.iter().map(|(w, x)| room(x.m * w.out)).collect();
+    let at: Vec<usize> = ys.iter_mut().map(|y| y.as_mut_ptr() as usize).collect();
+    let tasks: Vec<(usize, usize)> = of.iter().enumerate().flat_map(|(i, (w, _))| (0..w.out).step_by(panel::NR).map(move |o| (i, o))).collect();
+    tasks.par_iter().for_each_init(panel::Panel::default, |p, &(i, o0)| {
+        let (w, x) = of[i];
+        assert!(x.inp == w.inp && x.peaks.rows() <= x.m, "activation shape");
+        // SAFETY: tasks own disjoint columns of the answers, each with room
+        // for `m` rows of `out`, which outlive the loop; the panel writes all
+        // of them before the peaks are added.
+        unsafe {
+            panel::tile(w, &x.acts, p, o0, at[i] as *mut f32);
+            w.add_blocks_to(&x.peaks, o0, panel::NR.min(w.out - o0), at[i] as *mut f32);
+        }
+    });
+    // SAFETY: room reserved above, and every column written.
+    ys.iter_mut().zip(of).for_each(|(y, (w, x))| unsafe { y.set_len(x.m * w.out) });
+    ys
 }
 
 /// Q8 activation rows (`Q8_K` for the k-quants, `Q8_0` for `Q8_0`).
@@ -638,23 +788,23 @@ impl Acts {
     ///
     /// They are few (1 in 100 of what the experts read, 1 in 4 of a short
     /// convolution's gated values), but a third of the rows have one.
-    fn take_peaks(kind: Kind, x: &mut [f32], inp: usize) -> Vec<(usize, usize, Vec<f32>)> {
+    fn take_peaks(kind: Kind, x: &mut [f32], inp: usize) -> Peaks {
         use rayon::prelude::*;
+        let at = x.par_chunks_exact_mut(inp.max(1)).with_min_len(16).enumerate().flat_map_iter(|(r, x)| Self::take_row_peaks(kind, r, x)).collect();
+        Peaks::of(at, inp / kind.block())
+    }
+
+    /// [`Self::take_peaks`] of row `r` alone.
+    fn take_row_peaks(kind: Kind, r: usize, x: &mut [f32]) -> impl Iterator<Item = Peak> {
         let bl = kind.block();
-        x.par_chunks_exact_mut(inp.max(1))
-            .with_min_len(16)
-            .enumerate()
-            .flat_map_iter(|(r, x)| {
-                x.chunks_exact_mut(bl).enumerate().filter_map(move |(b, x)| {
-                    let mean = x.iter().map(|v| v.abs()).sum::<f32>() / bl as f32;
-                    (amax(x) > Self::PEAK * mean).then(|| {
-                        let v = x.to_vec();
-                        x.fill(0.0);
-                        (r, b, v)
-                    })
-                })
+        x.chunks_exact_mut(bl).enumerate().filter_map(move |(b, x)| {
+            let mean = x.iter().map(|v| v.abs()).sum::<f32>() / bl as f32;
+            (amax(x) > Self::PEAK * mean).then(|| {
+                let v = x.to_vec();
+                x.fill(0.0);
+                (r, b, v)
             })
-            .collect()
+        })
     }
 
     /// [`Self::quantize`] (for tests and the kernels of 8 bits) into this value's buffers (grown, never shrunk).
@@ -2428,6 +2578,11 @@ fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device)
     format!("kq-route-v4-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
 }
 
+/// Which race of a shape `m` rows belong to.
+fn route_bucket(m: usize) -> usize {
+    (m.next_power_of_two().trailing_zeros() as usize).min(11)
+}
+
 fn routes() -> &'static RwLock<HashMap<String, u8>> {
     static R: OnceLock<RwLock<HashMap<String, u8>>> = OnceLock::new();
     R.get_or_init(RwLock::default)
@@ -2517,7 +2672,7 @@ impl Site {
         if self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
             return self.dequantized(x);
         }
-        let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
+        let b = route_bucket(m);
         // Accelerator prefill: the f16 tensor-core arm only where the
         // model's judge accepted it ([`crate::flex::switches::half_prefill_on`]);
         // its verdicts live in their own route slots (the exact arms'
@@ -3011,7 +3166,7 @@ pub(crate) mod tests {
                 x[r * inp + 100] = 9000.0;
             }
             let peaks = Acts::take_peaks(kind, &mut x.clone(), inp);
-            assert_eq!(peaks.iter().map(|(r, b, _)| (*r, *b)).collect::<Vec<_>>(), [3, 17].map(|r| (r, 100 / kind.block())), "{kind:?}");
+            assert_eq!(peaks.0.iter().map(|(b, r, _)| (*b, r.clone())).collect::<Vec<_>>(), [(100 / kind.block(), vec![3, 17])], "{kind:?}");
             let want = w.matmul_dequant(&x, m);
             let site = Site::unlisted(w);
             let got = site.panels(Tensor::from_data(TensorData::new(x.clone(), [m, inp]), &crate::backend::cpu_device()));

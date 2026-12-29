@@ -43,6 +43,7 @@ const fn subs(kind: Kind) -> usize {
 const FB: usize = QK / 32;
 
 /// One panel: `NR` output rows from `o0`, unpacked.
+#[derive(Default)]
 pub(super) struct Panel {
     /// `[nb][64 k4][NR][4]` unsigned values (`Q6_K`: `q + 32`); flat kinds:
     /// signed ones.
@@ -200,7 +201,7 @@ impl BlockActs {
 
     /// Quantizes `x [m, inp]` for `kind` into this value's buffers (grown,
     /// never shrunk).
-    fn fill(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
+    pub(super) fn fill(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
         use rayon::prelude::*;
         /// (block, row) pairs per task.
         const TASK: usize = 32;
@@ -296,6 +297,20 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<(&super:
         *a = BlockActs::default();
     }
     Some(y)
+}
+
+/// Columns `[o0, o0 + NR)` of `w`'s product with `a`, `p` being room to unpack
+/// them, into the `[m, out]` floats at `y`.
+///
+/// # Safety
+/// `a` was filled for `w`'s kind and inputs, there is a kernel
+/// ([`available`]), and nobody else touches those columns of `y`.
+pub(super) unsafe fn tile(w: &KQuantWeight, a: &BlockActs, p: &mut Panel, o0: usize, y: *mut f32) {
+    p.reshape(a.nb, subs(w.kind));
+    p.fill(w, o0);
+    let k = kernel_of(w.kind).expect("a kernel");
+    // SAFETY: the caller's.
+    unsafe { k(w.kind, a, p, y.add(o0), w.out, NR.min(w.out - o0), 0..a.m) };
 }
 
 /// Output rows `cols` of [`gemm`] over quantized activations, into the
