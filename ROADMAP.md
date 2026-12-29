@@ -11981,12 +11981,18 @@
   None of this was run, so it is unknown which of their techniques carries the speed, how many swaps
   Strata makes a token, and whether 128-token chats represent real use (an older study had a median
   of 34.6 tokens/s at prompts of about 92,000 tokens).
-- [ ] **Clear the recording when a route verdict settles late.** The check that decides whether a
+- [x] **Clear the recording when a route verdict settles late.** The check that decides whether a
   recording is still valid covers the graph, the moves of experts and the number of experts, but not
   the verdict "route on the card or on the host" (`identity` in `onboard/pieces.rs`, read on 28 Dec
   2026). A race that settles after the first steps could leave the older, cut recording in use until
   the next move. Cost would be speed, not wrong answers. Add the verdict to the check and a toy
-  test.
+  test. *(2026-12-29, done: `identity` now carries each routed pool's route verdict
+  (`ExpertPool::route_verdict`) beside the graph, the moves and the top-k, so a race settling after
+  the first steps clears a recording made under the older verdict at the next step. Moves already
+  counted a change to card routing; settling on the host, or reopening the race, moved nothing and
+  clears now too, at the cost of one re-recording. Toy test
+  `a_late_route_verdict_changes_the_recording_identity` written, not run: no build or test until
+  release testing.)*
 - [ ] **Use of recent text in swap decisions is fixed, not tuned.** `HALF_LIFE` is 4,096 tokens and
   `follow` looks at step 16, at later powers of two and every 256th step. Strata fades by 0.92 every
   two steps. The new policy (#258) covers this where it wins; elsewhere interval, fade and a byte

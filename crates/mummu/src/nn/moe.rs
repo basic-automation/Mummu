@@ -1509,6 +1509,13 @@ impl ExpertPool {
         self.grouped.verdict() == 0
     }
 
+    /// Where the rows route now: 0 still racing, 1 on the device, 2 on the
+    /// host.
+    #[must_use]
+    pub fn route_verdict(&self) -> u8 {
+        self.grouped.verdict()
+    }
+
     /// One token through a row whose experts are not all on `xt`'s
     /// accelerator: routed there by the one fused kernel, the route and `xt`
     /// read back together, so the layer waits for the device once.
