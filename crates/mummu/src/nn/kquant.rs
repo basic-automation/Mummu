@@ -2362,7 +2362,7 @@ pub fn site(id: &ParamId) -> Option<Arc<Site>> {
 /// [`super::kquant_gpu`] reads the blocks on)?
 #[must_use]
 pub fn supported(device: &Device) -> bool {
-    crate::backend::is_flex(device) || super::kquant_gpu::supported(device)
+    crate::backend::is_flex(device) || super::kquant_gpu::blocks_supported(device)
 }
 
 /// The prefill route table shared by sites of `w`'s shape and kind on
