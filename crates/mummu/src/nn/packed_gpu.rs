@@ -99,6 +99,32 @@ impl Held {
             Self::Floats(_) => None,
         }
     }
+
+    /// Can the framed kernels read it ([`Self::framed`])?
+    fn frames(&self) -> bool {
+        match self {
+            Self::Blocks(_) => self.blocks().is_some(),
+            Self::Floats(w) => w.dims()[1] % 32 == 0 && super::kquant_gpu::float_code(w.dtype()).is_some(),
+        }
+    }
+
+    /// As the framed kernels read it: its blocks, or its floats seen as
+    /// their words in blocks of 32 ([`super::kquant_gpu::float_code`]).
+    /// `None`: a width no block holds whole.
+    fn framed(&self) -> Option<super::kquant_gpu::GpuWeight> {
+        match self {
+            Self::Blocks(_) => self.blocks().cloned(),
+            Self::Floats(w) => {
+                let [out, inp] = w.dims();
+                let code = super::kquant_gpu::float_code(w.dtype())?;
+                if inp % 32 != 0 {
+                    return None;
+                }
+                let words = Tensor::<2, Int>::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_words(w.clone().into_dispatch(), inp * w.dtype().size() / 4));
+                Some(super::kquant_gpu::GpuWeight::of_words(words, code, out, inp))
+            }
+        }
+    }
 }
 
 /// `x · w` as a bank runs it, `w` on `device`.
@@ -347,7 +373,10 @@ impl PackedBank {
     pub fn frames(&self) -> bool {
         // The framed launches are the CUDA card's; elsewhere the bank runs
         // its three products apart ([`Self::apart`]).
-        super::kquant_gpu::supported(&self.device) && self.gate.is_some() && self.all_blocks() && super::framed_gpu::gated(self.row.act) && !super::refarith::enabled()
+        super::kquant_gpu::supported(&self.device)
+            && super::framed_gpu::units_fit(self.row.act, self.gate.is_some())
+            && self.gate.iter().chain([&self.up, &self.down]).all(Held::frames)
+            && !super::refarith::enabled()
     }
 
     /// Is every expert of the row here, in room of its own?
@@ -355,9 +384,14 @@ impl PackedBank {
         self.slots.len() == self.row.len() && self.slots.iter().enumerate().all(|(e, s)| s.1 == columns(&self.row, e))
     }
 
-    /// `[gate, up, down]`, all blocks.
-    fn units(&self) -> Option<super::framed_gpu::Units<'_>> {
-        Some([self.gate.as_ref()?.blocks()?, self.up.blocks()?, self.down.blocks()?])
+    /// Gate (where there is one), up and down as the framed kernels read
+    /// them.
+    fn units(&self) -> Option<super::framed_gpu::Units> {
+        let gate = match &self.gate {
+            Some(g) => Some(g.framed()?),
+            None => None,
+        };
+        Some((gate, self.up.framed()?, self.down.framed()?))
     }
 
     /// For one decode row `x`, `around` it what stands there: the experts
@@ -370,8 +404,9 @@ impl PackedBank {
     #[must_use]
     pub fn framed(&self, choice: Option<super::Choice<'_>>, beside: Option<&Self>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
         assert!(choice.is_some() || self.all(), "every expert is to run and some are elsewhere");
+        let bias = [self.bias.clone(), beside.and_then(|b| b.bias.clone())];
         let beside = beside.map(|b| b.units().expect("a bank with kernels"));
-        super::framed_gpu::units(self.units().expect("a bank with kernels"), choice.map(|c| (c, &self.owner)), beside, self.row.act, x, around)
+        super::framed_gpu::units(self.units().expect("a bank with kernels"), choice.map(|c| (c, &self.owner)), beside, bias, self.row.act, x, around)
     }
 
     /// Can `other` run in [`Self::framed`] with this?
@@ -567,6 +602,9 @@ pub trait PackedOps: Backend {
     /// The same for f32, f16 and bf16 in their own type, from row `at[0]` and
     /// column `at[1]` on.
     fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self>;
+    /// `w [out, in]` floats seen as their words, `[out, words]` u32 over the
+    /// same buffer: what the framed kernels read.
+    fn packed_words(w: FloatTensor<Self>, words: usize) -> IntTensor<Self>;
 }
 
 mod cube_impl {
@@ -763,6 +801,13 @@ mod cube_impl {
                 other => panic!("{other:?} is no stored float"),
             }
         }
+
+        fn packed_words(w: FloatTensor<Self>, words: usize) -> IntTensor<Self> {
+            let [out, inp] = w.meta.shape().dims::<2>();
+            assert!(w.meta.strides() == [inp, 1] && inp * w.dtype.size() == words * 4, "floats back to back: {:?} as {words} words a row", w.meta);
+            let meta = cubecl::zspace::metadata::Metadata::new([out, words], [words, 1]);
+            CubeTensor::new(w.client.clone(), w.handle.clone(), meta, w.device.clone(), DType::U32)
+        }
     }
 }
 
@@ -786,6 +831,7 @@ mod fusion_impl {
         Row,
         Cols { at: usize },
         Floats { at: [usize; 2] },
+        Words { words: usize },
     }
 
     #[derive(Clone, Debug)]
@@ -797,6 +843,11 @@ mod fusion_impl {
     impl<B1: FusionBackend + PackedOps> Operation<B1::FusionRuntime> for Packed<B1> {
         fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
             let ins = &self.desc.inputs;
+            if let What::Words { words } = self.what {
+                let y = B1::packed_words(handles.get_float_tensor::<B1>(&ins[0]), words);
+                handles.register_int_tensor::<B1>(&self.desc.outputs[0].id, y);
+                return;
+            }
             let y = match self.what {
                 What::Weigh => {
                     let (mid, route) = (handles.get_float_tensor::<B1>(&ins[0]), handles.get_float_tensor::<B1>(&ins[1]));
@@ -823,6 +874,7 @@ mod fusion_impl {
                     let [into, new] = [0, 1].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
                     B1::packed_write_floats(into, new, at)
                 }
+                What::Words { .. } => unreachable!("words answer an int tensor, registered apart"),
             };
             handles.register_float_tensor::<B1>(&self.desc.outputs[0].id, y);
         }
@@ -863,6 +915,13 @@ mod fusion_impl {
         fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self> {
             let client = into.client.clone();
             register::<B>(&client, "mummu_packed_write_floats", &[into.into_ir(), new.into_ir()], Shape::new([1]), What::Floats { at })
+        }
+
+        fn packed_words(w: FloatTensor<Self>, words: usize) -> IntTensor<Self> {
+            let client = w.client.clone();
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([w.shape[0], words]), DType::U32);
+            let desc = CustomOpIr::new("mummu_packed_words", &[w.into_ir()], &[o]);
+            client.register(StreamId::current(), OperationIr::Custom(desc.clone()), Packed::<B> { desc, what: What::Words { words }, _b: core::marker::PhantomData }).output()
         }
     }
 }

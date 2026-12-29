@@ -72,6 +72,18 @@ const fn code(kind: Kind) -> u32 {
     }
 }
 
+/// The kernel code of a stored float type, read as blocks of 32 values in
+/// their own bits ([`super::framed_gpu`]): f16 and bf16 two to a word, f32
+/// one. `None`: no kernel reads it so.
+pub(super) const fn float_code(dtype: DType) -> Option<u32> {
+    match dtype {
+        DType::F16 => Some(6),
+        DType::BF16 => Some(7),
+        DType::F32 => Some(8),
+        _ => None,
+    }
+}
+
 /// u32 words per device block.
 pub(super) const fn block_words(code: u32) -> usize {
     match code {
@@ -80,6 +92,8 @@ pub(super) const fn block_words(code: u32) -> usize {
         2 => 53,
         4 => 5,
         5 => 6,
+        6 | 7 => 16,
+        8 => 32,
         _ => 9,
     }
 }
@@ -304,6 +318,15 @@ impl GpuWeight {
     pub fn upload(w: &KQuantWeight, device: &Device) -> Self {
         let words = upload_words(w, device);
         Self { words, code: code(w.kind), out: w.out, inp: w.inp }
+    }
+
+    /// Stored floats seen as their words (`code`: [`float_code`]): `words`
+    /// is the same buffer the floats lie in, `[out, in · size / 4]`, `in` a
+    /// multiple of 32. Only the framed kernels read a weight so; the GEMV
+    /// and dequantize kernels here do not.
+    pub(super) fn of_words(words: Tensor<2, Int>, code: u32, out: usize, inp: usize) -> Self {
+        debug_assert!(matches!(code, 6..=8) && inp % 32 == 0, "floats in blocks of 32");
+        Self { words, code, out, inp }
     }
 
     /// The blocks (a cheap handle clone).
