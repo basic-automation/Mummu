@@ -8241,7 +8241,7 @@
   debugging aids. Next step: for each one decide whether auto measures it, it is derived from the
   hardware, or it goes; then add the planned check in CI that fails when non-test code reads a
   variable to pick a kernel or variant.
-  Done 2026-12-29: every named variable is gone, and `MUMMU_BACKEND` with them. The decisions:
+  - [x] **Automatic L2 cache size for the packed kernels.** The detected value is thrown away on  Done 2026-12-29: every named variable is gone, and `MUMMU_BACKEND` with them. The decisions:
   kill switches for paths that are simply on (`PACKED_GEMV`, and `FUSED_GDN`/`INSITU`, which were
   comment-only) deleted; chunk and width numbers (`PREFILL_CHUNK` 1024, `DECODE_SLOTS` 8,
   `HEAD_TOPK` 1024, GDN chunk 64 / sequential 4, `KROWS`/`KSPLIT` 4) are the constants they
@@ -8253,11 +8253,18 @@
   debugging aids, test fixtures), so a new optimisation variable fails the suite. The converter's
   own offline knobs (non-`MUMMU_` names in `convert/`) are outside this rule. Not built or run
   here; release testing owns that.
-  - [ ] **Automatic L2 cache size for the packed kernels.** The detected value is thrown away on
-    purpose: `nn/packed_gemv.rs` still holds `.checked_mul(0).and(None::<u64>)`, so the prior for
+  - [ ] **Automatic L2 cache size for the packed kernels.** The detected value is thrown away on    purpose: `nn/packed_gemv.rs` still holds `.checked_mul(0).and(None::<u64>)`, so the prior for
     splitting a multiply runs blind unless `MUMMU_L2_MIB` is set. Plan of 11 Dec 2026: use the
     adapter's L2 if cubecl exposes it, otherwise a small table by adapter name; on the processor
     read the cache sizes from the system. Low priority since expert files use other kernels.
+    Done 2026-12-29: CubeCL exposes no cache size (checked 0.11.0-pre.3's `HardwareProperties`),
+    so `backend::l2_cache_bytes` asks the CUDA driver (`CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`,
+    hand-bound like NVML, matched by adapter name — covers NVIDIA under every runtime) and
+    otherwise a small table by part name (AMD Infinity Cache counts as the residency level;
+    unlisted parts stay unknown and the prior tries every split). The processor reads sysfs
+    cache topology / `hw.l2cachesize`. `MUMMU_L2_MIB` is gone. Not yet run on a card: the
+    driver walk and table want one timing session to confirm the prior now orders resident
+    weights first on the reference box.
   - [ ] **Rows per launch and split of the packed graphics kernel by shape.** Proposed on 11 Dec
     2026: rows = the next power of two at or above the batch, at most 8; the batched split goes
     through the same per-shape race as single rows, or split 1 when the work fills the device (rows

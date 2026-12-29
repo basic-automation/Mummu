@@ -969,6 +969,210 @@ fn lookup_vram(table: &[(String, u64)], name: &str) -> Option<u64> {
         .map(|&(_, bytes)| bytes)
 }
 
+/// The last-level cache a weight on `adapter_name` can stay resident in,
+/// bytes, or `None` when nothing will say.
+///
+/// CubeCL's device properties carry no cache size, so this asks the driver
+/// where one will answer — the CUDA driver reports `L2_CACHE_SIZE` per
+/// device, matched to the adapter by name, which covers NVIDIA cards under
+/// every runtime — and otherwise falls back to a small table of parts whose
+/// cache is a published, fixed number ([`l2_by_name`]). AMD's Infinity
+/// Cache counts: it is the level a streamed weight would stay in, which is
+/// the question the caller (the packed kernels' split prior) is asking.
+/// `None` is honest, not a failure: the prior degrades to trying every
+/// split and letting the race decide.
+#[must_use]
+pub fn l2_cache_bytes(adapter_name: &str) -> Option<u64> {
+    lookup_vram(cuda_l2_by_name(), adapter_name).or_else(|| l2_by_name(adapter_name))
+}
+
+/// [`l2_cache_bytes`] from the part's name alone. Substring-matched,
+/// most specific first (`4070 ti super` before `4070`), case-insensitively;
+/// only parts whose cache size is fixed across every board carrying the
+/// name are listed — a wrong-but-large answer would narrow the split race
+/// past its winner, where `None` merely widens it.
+fn l2_by_name(name: &str) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    // (name fragment, MiB of last-level cache)
+    const PARTS: &[(&str, u64)] = &[
+        ("rtx 5090", 96), ("rtx 5080", 64), ("rtx 5070 ti", 48), ("rtx 5070", 48),
+        ("rtx 4090", 72), ("rtx 4080", 64), ("rtx 4070 ti super", 48), ("rtx 4070 ti", 48),
+        ("rtx 4070 super", 48), ("rtx 4070", 36), ("rtx 4060 ti", 32), ("rtx 4060", 24),
+        ("rtx 3090", 6), ("rtx 3080", 5), ("rtx 3070", 4), ("rtx 3060", 3),
+        ("h100", 50), ("a100", 40),
+        ("rx 7900 xtx", 96), ("rx 7900 xt", 84), ("rx 7900 gre", 64), ("rx 7800 xt", 64),
+        ("rx 7700 xt", 48), ("rx 7600", 32),
+        ("rx 6950", 128), ("rx 6900", 128), ("rx 6800", 128), ("rx 6700", 96),
+        ("rx 6650", 32), ("rx 6600", 32), ("rx 6500", 16),
+        ("arc a770", 16), ("arc a750", 16), ("arc a380", 8), ("arc b580", 18),
+    ];
+    let lower = name.to_lowercase();
+    PARTS.iter().find(|(part, _)| lower.contains(part)).map(|&(_, mib)| mib * MIB)
+}
+
+/// The processor's L2 cache, bytes, read from the system: sysfs cache
+/// topology on Linux/Android, `hw.l2cachesize` on Apple platforms. `None`
+/// elsewhere (Windows has no one-call query worth hand-binding for a
+/// prior).
+#[must_use]
+pub fn cpu_l2_cache_bytes() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        (0..8).find_map(|i| {
+            let base = format!("/sys/devices/system/cpu/cpu0/cache/index{i}");
+            let level: u32 = std::fs::read_to_string(format!("{base}/level")).ok()?.trim().parse().ok()?;
+            if level != 2 {
+                return None;
+            }
+            parse_cache_size(&std::fs::read_to_string(format!("{base}/size")).ok()?)
+        })
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut v: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `v` and `len` are valid for the call; the name is a
+        // NUL-terminated literal.
+        let r = unsafe {
+            libc::sysctlbyname(c"hw.l2cachesize".as_ptr(), (&raw mut v).cast(), &raw mut len, std::ptr::null_mut(), 0)
+        };
+        (r == 0 && v > 0).then_some(v)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    None
+}
+
+/// A sysfs cache size (`"1024K"`, `"32M"`) in bytes.
+fn parse_cache_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (digits, scale) = match s.strip_suffix('K') {
+        Some(d) => (d, 1 << 10),
+        None => match s.strip_suffix('M') {
+            Some(d) => (d, 1 << 20),
+            None => (s, 1),
+        },
+    };
+    digits.trim().parse::<u64>().ok().map(|n| n * scale).filter(|&b| b > 0)
+}
+
+/// Every CUDA device's `(name, L2 bytes)`, asked of the driver once.
+/// Empty where the driver library is absent — the same degrade-to-nothing
+/// contract as NVML in [`crate::vram`].
+fn cuda_l2_by_name() -> &'static [(String, u64)] {
+    static TABLE: OnceCell<Vec<(String, u64)>> = OnceCell::new();
+    TABLE.get_or_init(cuda_driver::l2_by_name)
+}
+
+/// The CUDA driver, loaded by hand for one attribute query: NVML does not
+/// report L2 size, `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)`
+/// does. Loaded at runtime like NVML so a machine without an NVIDIA driver
+/// degrades to an empty table, never a failed process start.
+mod cuda_driver {
+    /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`.
+    const L2_CACHE_SIZE: i32 = 37;
+
+    type CuInit = unsafe extern "C" fn(u32) -> i32;
+    type CuDeviceGetCount = unsafe extern "C" fn(*mut i32) -> i32;
+    type CuDeviceGet = unsafe extern "C" fn(*mut i32, i32) -> i32;
+    type CuDeviceGetName = unsafe extern "C" fn(*mut core::ffi::c_char, i32, i32) -> i32;
+    type CuDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+
+    /// Walk the driver's devices through `symbol`, its one lookup door.
+    /// Any failure along the way empties the table rather than guessing.
+    fn walk(symbol: &dyn Fn(&core::ffi::CStr) -> Option<*mut core::ffi::c_void>) -> Vec<(String, u64)> {
+        // SAFETY: each symbol is transmuted to the driver ABI's signature
+        // for that name; a missing symbol stops the walk before any call.
+        unsafe {
+            let Some(init) = symbol(c"cuInit") else { return Vec::new() };
+            let init: CuInit = core::mem::transmute(init);
+            if init(0) != 0 {
+                return Vec::new();
+            }
+            let (Some(count), Some(get), Some(name_of), Some(attr)) = (
+                symbol(c"cuDeviceGetCount"),
+                symbol(c"cuDeviceGet"),
+                symbol(c"cuDeviceGetName"),
+                symbol(c"cuDeviceGetAttribute"),
+            ) else {
+                return Vec::new();
+            };
+            let count: CuDeviceGetCount = core::mem::transmute(count);
+            let get: CuDeviceGet = core::mem::transmute(get);
+            let name_of: CuDeviceGetName = core::mem::transmute(name_of);
+            let attr: CuDeviceGetAttribute = core::mem::transmute(attr);
+            let mut n = 0i32;
+            if count(&raw mut n) != 0 || n <= 0 {
+                return Vec::new();
+            }
+            (0..n)
+                .filter_map(|i| {
+                    let mut dev = 0i32;
+                    if get(&raw mut dev, i) != 0 {
+                        return None;
+                    }
+                    let mut buf = [0u8; 256];
+                    if name_of(buf.as_mut_ptr().cast(), buf.len() as i32, dev) != 0 {
+                        return None;
+                    }
+                    let name = core::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?.to_owned();
+                    let mut l2 = 0i32;
+                    if attr(&raw mut l2, L2_CACHE_SIZE, dev) != 0 || l2 <= 0 {
+                        return None;
+                    }
+                    Some((name, l2 as u64))
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn l2_by_name() -> Vec<(String, u64)> {
+        #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+        unsafe extern "system" {
+            fn LoadLibraryA(name: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+            fn GetProcAddress(module: *mut core::ffi::c_void, name: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: plain library load + symbol lookup by NUL-terminated name.
+        unsafe {
+            let module = LoadLibraryA(c"nvcuda.dll".as_ptr());
+            if module.is_null() {
+                return Vec::new();
+            }
+            walk(&|name| {
+                let p = GetProcAddress(module, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn l2_by_name() -> Vec<(String, u64)> {
+        // `dlopen`/`dlsym` declared by hand, as in `crate::vram`.
+        unsafe extern "C" {
+            fn dlopen(filename: *const core::ffi::c_char, flags: i32) -> *mut core::ffi::c_void;
+            fn dlsym(handle: *mut core::ffi::c_void, symbol: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+        }
+        const RTLD_LAZY: i32 = 1;
+        // SAFETY: plain library load + symbol lookup by NUL-terminated name;
+        // a missing library returns null and the walk never starts.
+        unsafe {
+            let module = dlopen(c"libcuda.so.1".as_ptr(), RTLD_LAZY);
+            if module.is_null() {
+                return Vec::new();
+            }
+            walk(&|name| {
+                let p = dlsym(module, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            })
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    pub fn l2_by_name() -> Vec<(String, u64)> {
+        Vec::new()
+    }
+}
+
 /// Minimal hand-bound slice of the DXGI 1.1 COM ABI — the one Windows API
 /// that reports true VRAM capacity for every GPU regardless of which graphics
 /// API wgpu reached it through. Bound by hand because `windows-sys` 0.60+
@@ -1868,6 +2072,34 @@ mod tests {
         // Same allocation: the OnceCell caches, never re-enumerates.
         assert!(std::ptr::eq(first, second));
         assert_eq!(first.has_gpu(), !first.gpus.is_empty());
+    }
+
+    /// The L2 table matches the specific part before its family, and an
+    /// unlisted part stays unknown rather than inheriting a neighbour's
+    /// cache.
+    #[test]
+    fn l2_table_names_the_part_it_means() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(l2_by_name("NVIDIA GeForce RTX 4070 Ti SUPER"), Some(48 * MIB));
+        assert_eq!(l2_by_name("NVIDIA GeForce RTX 4070"), Some(36 * MIB));
+        assert_eq!(l2_by_name("AMD Radeon RX 7900 XTX"), Some(96 * MIB));
+        assert_eq!(l2_by_name("AMD Radeon RX 7900 XT"), Some(84 * MIB));
+        assert_eq!(l2_by_name("Intel(R) Arc(TM) A770 Graphics"), Some(16 * MIB));
+        assert_eq!(l2_by_name("AMD Radeon 8060S Graphics"), None);
+        assert_eq!(l2_by_name("Apple M2"), None);
+        assert_eq!(parse_cache_size("1024K\n"), Some(MIB));
+        assert_eq!(parse_cache_size("32M"), Some(32 * MIB));
+        assert_eq!(parse_cache_size("0K"), None);
+        assert_eq!(parse_cache_size("lots"), None);
+    }
+
+    /// Where the system will say, the processor's L2 is a real cache size;
+    /// where it won't, the answer is `None`, never a guess.
+    #[test]
+    fn cpu_l2_is_plausible_where_readable() {
+        if let Some(l2) = cpu_l2_cache_bytes() {
+            assert!((64 << 10..=1 << 30).contains(&l2), "implausible: {l2}");
+        }
     }
 
     #[test]

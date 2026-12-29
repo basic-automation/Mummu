@@ -801,10 +801,16 @@ mod cube_impl {
         let props = client.properties();
         // Usable L2 for a streaming weight; 3/4 is the common working
         // fraction once the activation and output tiles are accounted for.
-        // No L2 figure is derived yet (the roadmap's automatic-L2 item);
-        // until it is, the prior runs blind rather than from a variable.
-        let _ = props;
-        let l2: Option<u64> = None;
+        // CubeCL reports no cache size, so the adapter's name goes to the
+        // driver/table lookup; a processor runtime reads the system's own
+        // cache topology. Unknown stays unknown — the prior then tries
+        // every split and the race decides.
+        let l2 = if props.hardware.num_cpu_cores.is_some() {
+            crate::backend::cpu_l2_cache_bytes()
+        } else {
+            crate::backend::l2_cache_bytes(&props.identity.name)
+        }
+        .map(|b| b / 4 * 3);
         let weight_bytes =
             (n_words as u64 * k_len as u64 * 4) + (w_scales.meta.num_elements() as u64 * 4);
         let candidates = candidates.unwrap_or_else(|| {
