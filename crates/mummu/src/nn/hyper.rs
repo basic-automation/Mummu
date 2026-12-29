@@ -53,6 +53,9 @@ pub(crate) fn grouped_rms(x: Tensor<3>, gamma: Tensor<1>, groups: usize, eps: f6
         "width {width} is not {groups} whole groups"
     );
     let hidden = width / groups;
+    if let Some(y) = super::hyper_gpu::grouped_rms(&x, &gamma, groups, eps) {
+        return y;
+    }
     let dtype = x.dtype();
     let g = x.reshape([b, t, groups, hidden]);
     let rms = g
@@ -103,6 +106,9 @@ pub fn hc_combine(
         [b, t, streams],
         "inject is one weight per stream"
     );
+    if let Some(y) = super::hyper_gpu::combine(&res, &block_out, &inject, streams) {
+        return y;
+    }
     let w = activation::sigmoid(inject.div_scalar(f32_from_usize(streams)))
         .mul_scalar(2.0)
         .reshape([b, t, streams, 1]);
@@ -203,12 +209,15 @@ impl HyperConnection {
         let lo = activation::silu(linear3(&self.down, xn.clone()).mul_scalar(inv_h));
         let gate = linear3(&self.up, lo); // [b, t, HE]
         let inject = self.inject.as_ref().map(|l| linear3(l, xn.clone()));
-        let mixed = xn
-            .mul(activation::sigmoid(gate))
-            .reshape([b, t, h, e])
-            .sum_dim(2) // [b, t, 1, E]
-            .reshape([b, t, e])
-            .mul_scalar(inv_h);
+        let mixed = match super::hyper_gpu::gate_mix(&xn, &gate, h) {
+            Some(mixed) => mixed,
+            None => xn
+                .mul(activation::sigmoid(gate))
+                .reshape([b, t, h, e])
+                .sum_dim(2) // [b, t, 1, E]
+                .reshape([b, t, e])
+                .mul_scalar(inv_h),
+        };
         (mixed, inject)
     }
 
