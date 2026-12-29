@@ -298,11 +298,21 @@ impl State {
     fn items(&self) -> Vec<Row> {
         let mut rows = self.rows.clone();
         let most = self.usage.tokens.iter().copied().fold(0.0, f64::max);
+        // How often drafting ran, against the busiest row: the drafting
+        // graph and its rows are priced at that, and at nothing until it
+        // has run, so a path that never drafts gives their room to experts.
+        let mut drafting = 0.0;
         for (l, r) in rows[self.parts.len()..].iter_mut().enumerate() {
             r.uses = self.usage.per_token(l);
             // A drafting row runs as often as it was seen to.
             if r.calls < 1.0 && most > 0.0 {
                 r.calls = (self.usage.tokens.get(l).copied().unwrap_or(0.0) / most).min(1.0);
+                drafting = drafting.max(r.calls);
+            }
+        }
+        for (i, (of, _)) in self.parts.iter().enumerate() {
+            if *of == Of::Mtp {
+                rows[i].calls = drafting;
             }
         }
         rows
@@ -693,7 +703,11 @@ fn describe_rows(g: &Graph, pool: &Arc<ExpertPool>, classes: &mut Vec<String>) -
         .collect()
 }
 
-/// The trunk's parts as the planner sees them.
+/// The trunk's parts as the planner sees them. The drafting graph's part
+/// runs no token until drafting is measured ([`State::items`]), as its
+/// expert rows do: priced every token it held room (622 MB on Qwen4-35B)
+/// that the recorded one-chat path, which never calls it, could give to
+/// about 260 experts.
 fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mut Vec<String>) -> Vec<Row> {
     parts
         .iter()
@@ -712,7 +726,7 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
                 .collect();
             let unit_bytes = rehome::bytes(h, p, device);
             let class = levels.first().map_or_else(|| class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), |l| l.class);
-            Row { unit_bytes, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels }
+            Row { unit_bytes, sizes: Vec::new(), units: 1, k: 1, class, calls: if *of == Of::Mtp { 0.0 } else { 1.0 }, uses: None, levels }
         })
         .collect()
 }

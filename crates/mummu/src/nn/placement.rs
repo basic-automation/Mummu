@@ -573,7 +573,9 @@ impl Problem<'_> {
             .zip(&options)
             .map(|(l, os)| ChainItem {
                 name: format!("part {}", l.part),
-                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0.is_some() }).collect(), switch_ms: self.cross_s * 1e3,
+                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0.is_some() }).collect(),
+                // A part only drafting runs crosses only when drafting does.
+                switch_ms: self.cross_s * self.rows[l.part].calls * 1e3,
             })
             // Token ids come from the host and the sampler reads the logits
             // there: both ends of the chain are on it.
@@ -607,7 +609,7 @@ impl Problem<'_> {
             if let Some(i) = l.row {
                 s += row_s(&self.rows[i], rates, held[i].as_ref().filter(|_| on).map_or(&[], |(_, e)| e));
             }
-            s += if on == side { 0.0 } else { self.cross_s };
+            s += if on == side { 0.0 } else { self.cross_s * self.rows[l.part].calls };
             side = on;
         }
         s + if side { self.cross_s } else { 0.0 }
@@ -1130,6 +1132,27 @@ mod tests {
         rows[0].calls = 0.0;
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[32 * MIB] }.solve(Arm::Mixed, &[rates()]);
         assert!(p.rows[0].is_none() && p.whole(&rows) == 2, "{p:?}");
+    }
+
+    /// The drafting graph's part is priced as often as drafting runs: at
+    /// nothing it gives its room to experts and adds nothing to the
+    /// prediction; at every token it wins the room back.
+    #[test]
+    fn a_drafting_part_waits_for_drafting() {
+        let part = |mib: u64, class, calls| Row { unit_bytes: mib * MIB, sizes: Vec::new(), units: 1, k: 1, class, calls, uses: None, levels: Vec::new() };
+        // Main part, drafting part, one row of experts; room for the main
+        // part and one of the other two.
+        let rows = |calls| vec![part(4, 0, 1.0), part(16, 2, calls), row(16, 4)];
+        let links = [Link { part: 0, row: Some(2) }, Link { part: 1, row: None }];
+        let dear = Rates { host_s: 20.0e-3, ..rates() };
+        let plan = |calls| Problem { rows: &rows(calls), links: &links, cross_s: 1.0e-5, rooms: &[20 * MIB] }.solve(Arm::Whole, &[rates(), rates(), dear]);
+        let idle = plan(0.0);
+        assert!(idle.rows[0].is_some() && idle.rows[1].is_none() && idle.rows[2].is_some(), "{idle:?}");
+        // Main part and experts on the card, one crossing in, and the
+        // drafting part priced at nothing.
+        assert!((idle.predicted_s - 2.01e-3).abs() < 1e-9, "{idle:?}");
+        let drafting = plan(1.0);
+        assert!(drafting.rows[1].is_some() && drafting.rows[2].is_none(), "{drafting:?}");
     }
 
     #[test]
