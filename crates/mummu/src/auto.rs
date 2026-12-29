@@ -5147,6 +5147,61 @@ mod knob_tests {
         LOAD.set(None);
     }
 
+    /// qwen2.5 on the processor, 24 December: tuned for 420 s, then for
+    /// 217 s at the next start, because one busy tenth of a second had
+    /// marked the whole tune. A second start now races nothing it has a
+    /// choice for, busy-marked or not: the choices serve as they are, and
+    /// only an idle server goes over the busy ones again.
+    #[test]
+    fn a_second_start_on_the_processor_races_nothing() {
+        use crate::models::CausalLm as _;
+        const ID: &str = "second-start";
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let prompt = vec![3u32, 1, 4, 1, 5];
+        let toy = || crate::onboard::toys::Toy::plain().graph(&device);
+        LOAD.set(Some(0.0));
+        tune_graph(&mut toy(), ID, prompt.clone(), &device).unwrap();
+        let g = toy();
+        let vocab = g.forward(&prompt[..1], 0, &mut g.new_cache(), &device).dims()[1];
+        let driver = crate::decode::spec_key(&g, vocab, &device);
+        // Every choice a start could race again: a race on this quiet
+        // machine would rewrite its value and drop a busy mark.
+        let saved = || -> Vec<(String, String)> {
+            let mut all: Vec<_> = std::fs::read_dir(crate::persist::dir())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.contains(ID) && ["threads-", "decode-team-", "draft-steps-", "kv-cache-", "knobs-", "prompt-batch-", "specdec-"].iter().any(|k| n.starts_with(k)))
+                .chain([format!("{driver}-lazyhead")])
+                .filter_map(|n| Some((n.clone(), crate::persist::read(&n)?)))
+                .collect();
+            all.sort();
+            all
+        };
+        let marked = |v: &str| v.contains("\"busy\":true") || v.contains(" busy");
+        assert!(saved().len() >= 8, "{:?}", saved());
+        for busy in [true, false] {
+            for (name, v) in saved() {
+                let v = match (v.starts_with('{'), busy) {
+                    (true, true) => v.replace("\"busy\":false", "\"busy\":true"),
+                    (true, false) => v.replace("\"busy\":true", "\"busy\":false"),
+                    (false, true) if !marked(&v) => format!("{v} busy"),
+                    (false, false) => v.replace(" busy", ""),
+                    _ => v,
+                };
+                crate::persist::write(&name, &v);
+            }
+            let before = saved();
+            let mut g = toy();
+            let races = tune_served(&mut g, ID, prompt.clone(), &device, || panic!("already tuned")).unwrap();
+            assert_eq!(saved(), before, "tuned on a busy machine: {busy}");
+            assert!(g.pool.read().unwrap().is_some(), "the choices serve as they are");
+            // Busy choices are left for an idle server, final ones for nobody.
+            assert_eq!((races.knobs.is_some(), races.batch.is_some()), (busy, busy), "busy: {busy}");
+        }
+        LOAD.set(None);
+    }
+
     /// A finished tune from before several races existed, and a knob it never
     /// met: the load answers with what it has and races none of them, the
     /// idle server races each.
