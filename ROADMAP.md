@@ -6994,13 +6994,18 @@
 - [ ] **Two older doubts from reviews.** `styled.rs:287` may panic if 8-bit is dropped for a later
   stack but kept for the first one (not confirmed). Look also for other locks that are held across
   the thread pool, the cause of two freezes.
-- [ ] **A warning in the edits of the placement code.** The plans of 25 December named conditions
+- [x] **A warning in the edits of the placement code.** The plans of 25 December named conditions
   that still count for whoever continues: moves between requests must use the same use counts, or
   they undo each other; new counts need a new key for saved values; an unconfirmed swap must never
   be recorded as done; a failed allocation can fall between the two stages of a swap and needs a
   test; the race between whole and split rows has to run again with new counts; split models keep
   512-token pieces and their reserve, and larger pieces only between requests and only if the
-  reserve still fits.
+  reserve still fits. Audited 2026-12-29: the six conditions now stand in `onboard/place.rs`'s
+  module docs beside the mechanisms that keep them; the saved-counts key is one versioned
+  `use_key` (bump on a change of meaning, as with the race id); `settle` says whether a plan
+  landed whole and a move's trial is kept only where it did, so an unconfirmed swap is not
+  recorded as done; and the failed-allocation-between-stages test exists in `nn/placement.rs`
+  with the unconfirmed-swap cases (refused, lost mid-write, lost then upload fails).
 - [x] **How reviews changed.** Until 22 December a second agent had to rerun the checks and timings
   of every branch before a merge, with up to three rounds of fixes. It caught real faults: a warm-up
   made for the benchmark's prompt lengths, one model's setting changing all loaded models, a fused
