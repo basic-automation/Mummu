@@ -562,19 +562,22 @@ fn input(x: &Features, r: &mut Reader<'_>) -> Result<Input, String> {
     x.stem.iter().enumerate().map(conv).collect::<Result<_, _>>().map(Input::Frames)
 }
 
-/// Learned positions, loaded.
+/// What stands beside the token rows going in, loaded: learned positions
+/// and segment kinds where the model has them, and the norm over the sum.
 struct Positions {
-    table: Block,
+    table: Option<Block>,
     norm: Option<Norm>,
 }
 
-fn positions(x: &Features, r: &mut Reader<'_>, p: super::features::Learned) -> Result<Positions, String> {
-    let pos = r.rows("position_embd.weight", x.table)?;
-    let table = match p.types {
-        Some(_) => Block::PosEmbed { pos, types: Some(r.rows("token_types.weight", x.table)?) },
-        None => Block::PosSlice(pos),
+fn positions(x: &Features, r: &mut Reader<'_>) -> Result<Positions, String> {
+    let pos = x.positions.map(|_| r.rows("position_embd.weight", x.table)).transpose()?;
+    let types = x.types.map(|_| r.rows("token_types.weight", x.table)).transpose()?;
+    let table = match (pos, types) {
+        (Some(pos), None) => Some(Block::PosSlice(pos)),
+        (None, None) => None,
+        (pos, types) => Some(Block::PosEmbed { pos, types }),
     };
-    Ok(Positions { table, norm: p.normed.then(|| r.residual_norm("token_embd_norm.weight")).transpose()? })
+    Ok(Positions { table, norm: x.emb_normed.then(|| r.residual_norm("token_embd_norm.weight")).transpose()? })
 }
 
 /// Whether the final norm takes the logits' divisor: a head is linear in it,
@@ -592,7 +595,7 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
     let mut r = Reader { x, src, host: crate::backend::cpu_device() };
     let input = input(x, &mut r)?;
     let widen = (x.table != x.hidden).then(|| r.biased("token_embd_proj", true)).transpose()?;
-    let positions = x.positions.map(|p| positions(x, &mut r, p)).transpose()?;
+    let positions = positions(x, &mut r)?;
     let mut parts = x.blocks().map(|(l, layer)| r.parts(l, layer)).collect::<Result<Vec<_>, _>>()?;
     let last = match x.streams {
         Some(_) => Last::Streams(r.streams("output_hc", false)?),
@@ -696,11 +699,11 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
     if let Some(rows) = layer_rows {
         w.quiet(Block::LayerRows(rows), &[first], SIDE);
     }
-    if let Some(p) = positions {
-        w.quiet(p.table, &[first], first);
-        if let Some(n) = p.norm {
-            w.quiet(n.block(), &[first], first);
-        }
+    if let Some(table) = positions.table {
+        w.quiet(table, &[first], first);
+    }
+    if let Some(n) = positions.norm {
+        w.quiet(n.block(), &[first], first);
     }
     if let Some(l) = widen {
         w.quiet(Block::Linear(super::layers::linear(l, super::layers::EXPERTS)), &[first], first);

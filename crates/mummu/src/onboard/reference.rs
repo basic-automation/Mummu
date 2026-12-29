@@ -83,8 +83,14 @@ impl Reference<'_> {
                 Block::PosEmbed { pos, types } => {
                     let x = x(0);
                     let d = x.dims()[2];
-                    let kind = types.as_ref().expect("kinds").weight.val().narrow(0, 0, 1);
-                    x.add(pos.weight.val().select(0, positions(t)).reshape([1, t, d])).add(kind.reshape([1, 1, d]))
+                    let x = match pos {
+                        Some(pos) => x.add(pos.weight.val().select(0, positions(t)).reshape([1, t, d])),
+                        None => x,
+                    };
+                    match types {
+                        Some(types) => x.add(types.weight.val().narrow(0, 0, 1).reshape([1, 1, d])),
+                        None => x,
+                    }
                 }
                 Block::PosSlice(pos) => {
                     let x = x(0);
@@ -151,6 +157,13 @@ impl Reference<'_> {
                     let gate = l.act.apply(crate::nn::linear(&l.down, x(0)));
                     let d = gate.dims()[2];
                     l.norm.forward(crate::nn::linear(&l.up, gate.mul(x(1).narrow(2, l.start, d))))
+                }
+                Block::Attn { attn, kind: AttnKind::Bidirectional, shape, rope: Some(rope), had, .. } => {
+                    // Turned both ways, no cache and no mask: the plain
+                    // forward of a rotary encoder.
+                    let (cos, sin) = rope.tables(t, past, device);
+                    let had = had.as_ref().map(|h| h.on(device));
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false, window: None }, &mut None, had.as_ref())
                 }
                 Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);

@@ -62,7 +62,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
-        (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.table, x.passes, x.given),
+        (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.types, x.emb_normed, x.table, x.passes, x.given),
         (x.local.clone(), x.caps, x.expert_widths.clone()),
     )
 }
@@ -150,7 +150,7 @@ fn answers(g: &Graph, plain: bool) -> Vec<f32> {
 fn encoders_are_found_and_built_like_any_model() {
     let _path = steady();
     let [enc, dec] = Toy::halves();
-    for t in [Toy::sentence(), Toy::shared(), enc, dec] {
+    for t in [Toy::sentence(), Toy::shared(), Toy::rotary_encoder(), enc, dec] {
         let path = t.file(false);
         let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
         assert_eq!(told(&x), told(&t.x), "{}", t.arch);
@@ -160,6 +160,70 @@ fn encoders_are_found_and_built_like_any_model() {
         near(t.arch, &want, &answers(&g, false));
         near(t.arch, &want, &answers(&t.graph(&host()), false));
     }
+}
+
+/// The rows of [`Toy::rotary_encoder`] over `ids`, in f64: segment kind 0
+/// added and normed, queries and keys turned by their positions (halves,
+/// base 1000), every token seen by every other, each part normed after it
+/// joins the residual. No learned positions anywhere.
+#[allow(clippy::cast_precision_loss)]
+fn rotary_encoder_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
+    const D: usize = 32;
+    let hidden = super::toys::HIDDEN;
+    let row = |name: &str, i: usize| &m.of[name][i * hidden..][..hidden];
+    let plus = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a + b).collect() };
+    let normed = |name: &str, x: &[f64]| -> Vec<f64> {
+        let mean = x.iter().sum::<f64>() / x.len() as f64;
+        let by = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64 + f64::from(1e-12f32)).sqrt();
+        let (w, b) = (&m.of[&format!("{name}.weight")], &m.of[&format!("{name}.bias")]);
+        x.iter().zip(w).zip(b).map(|((v, w), b)| (v - mean) / by * w + b).collect()
+    };
+    let turned = |x: &[f64], at: usize| -> Vec<f64> {
+        let mut y = vec![0.0; D];
+        for k in 0..D / 2 {
+            let (s, c) = (at as f64 / 1000f64.powf(2.0 * k as f64 / D as f64)).sin_cos();
+            y[k] = x[k] * c - x[k + D / 2] * s;
+            y[k + D / 2] = x[k + D / 2] * c + x[k] * s;
+        }
+        y
+    };
+    let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| normed("token_embd_norm", &plus(row("token_embd.weight", i as usize), row("token_types.weight", 0)))).collect();
+    for l in 0..m.t.x.layers.len() {
+        let b = |f: &str| format!("blk.{l}.{f}");
+        let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|p| xs.iter().map(|x| m.times(&b(&format!("{p}.weight")), x)).collect::<Vec<_>>());
+        for at in 0..xs.len() {
+            let mut out = Vec::new();
+            for h in 0..2 {
+                // One key/value head serves both query heads.
+                let mine = turned(&q[at][h * D..][..D], at);
+                let share: Vec<f64> = k.iter().enumerate().map(|(j, k)| (mine.iter().zip(&turned(&k[..D], j)).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt()).exp()).collect();
+                let sum: f64 = share.iter().sum();
+                out.extend((0..D).map(|d| share.iter().zip(&v).map(|(s, v)| s / sum * v[d]).sum::<f64>()));
+            }
+            let x = normed(&b("attn_output_norm"), &plus(&xs[at], &m.times(&b("attn_output.weight"), &out)));
+            xs[at] = normed(&b("layer_output_norm"), &plus(&x, &m.routed(l, &x)));
+        }
+    }
+    xs
+}
+
+/// A rotary encoder's file gives the rows its numbers say, alone and
+/// batched beside a shorter text (padding masked, positions unmoved).
+#[test]
+fn a_rotary_encoders_file_is_what_its_numbers_say() {
+    let _path = steady();
+    let t = Toy::rotary_encoder();
+    let g = load(&t.file(false));
+    let want: Vec<f32> = rotary_encoder_by_hand(&ByHand::new(&t), &IDS).into_iter().flatten().map(|v| v as f32).collect();
+    near("rotary encoder", &want, &answers(&g, false));
+    let rows: [&[u32]; 2] = [&IDS, &IDS[..3]];
+    let batched = g.hidden_batch(&rows, &host()).expect("an encoder batches");
+    let [b, tt, d] = batched.dims();
+    assert_eq!((b, tt), (2, IDS.len()));
+    let flat = values(batched.reshape([b * tt, d]));
+    near("rotary encoder, batched", &want, &flat[..IDS.len() * d]);
+    let short: Vec<f32> = rotary_encoder_by_hand(&ByHand::new(&t), &IDS[..3]).into_iter().flatten().map(|v| v as f32).collect();
+    near("rotary encoder, batched short", &short, &flat[tt * d..tt * d + 3 * d]);
 }
 
 /// `tensors` under a checkpoint's own names, in one file.

@@ -78,6 +78,8 @@ impl Toy {
             post: false,
             causal: true,
             positions: None,
+            types: None,
+            emb_normed: false,
             given: false,
             rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0, stretch: None },
             local: None,
@@ -287,11 +289,34 @@ impl Toy {
         t
     }
 
+    /// A rotary sentence encoder (nomic-bert): attention both ways over
+    /// turned queries and keys, no learned positions, token-type rows and
+    /// an embedding norm beside the table, every part normed after it joins
+    /// the residual, gated experts.
+    pub fn rotary_encoder() -> Self {
+        let mut t = Self::new("nomic-bert", vec![layer(Mixer::Attention(attention(None)), EXPERTS); 2]);
+        t.x.norm = NormKind::Layer;
+        t.x.eps = f64::from(1e-12f32);
+        t.x.post = true;
+        t.x.causal = false;
+        t.x.types = Some(2);
+        t.x.emb_normed = true;
+        t.x.rope.theta = 1_000.0;
+        t.x.out_norm = None;
+        t.x.output = Output::Hidden;
+        for l in &mut t.x.layers {
+            (l.attn_norm, l.ffn_norm) = ("attn_output_norm.weight", "layer_output_norm.weight");
+        }
+        t.endless()
+    }
+
     /// A sentence encoder: attention both ways, every part normed after it
     /// joins the residual, kinds of segments.
     pub fn sentence() -> Self {
         let attn = Attention { bias: true, k_bias: true, out_bias: true, ..attention(None) };
-        let mut t = Self::learned("bert", attn, Learned { rows: 32, types: Some(2), normed: true });
+        let mut t = Self::learned("bert", attn, Learned { rows: 32 });
+        t.x.types = Some(2);
+        t.x.emb_normed = true;
         t.x.post = true;
         t.x.causal = false;
         t.x.out_norm = None;
@@ -335,7 +360,7 @@ impl Toy {
     /// convolutions, and a causal decoder that attends to what comes out.
     pub fn halves() -> [Self; 2] {
         let attn = Attention { bias: true, out_bias: true, ..attention(None) };
-        let half = |rows| Self::learned("whisper", attn, Learned { rows, types: None, normed: false });
+        let half = |rows| Self::learned("whisper", attn, Learned { rows });
         let (mut enc, mut dec) = (half(16), half(32));
         enc.x.vocab = 0;
         enc.x.stem = vec![StemConv { kernel: 3, inp: 8, out: HIDDEN, stride: 1 }, StemConv { kernel: 3, inp: HIDDEN, out: HIDDEN, stride: 2 }];

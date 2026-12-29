@@ -7959,7 +7959,13 @@
   - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel.
   - [ ] nomic-bert: attention both ways over rotary positions and a gated feed-forward part. Its
     token ids matched on 16 of 20 texts; Korean, Hindi and very long words are to be compared with
-    its own tokenizer.
+    its own tokenizer. (2026-12-29: the loader and graph now run it in converted form — facts for
+    the family (both ways, post-normed, rotary base 1000, eps 1e-12), the bidirectional block
+    turns queries and keys by the node's rotation with padding masked as keys, and token-type
+    rows with the embedding norm stand beside the table without learned positions; gated experts
+    were already the routed shape. A toy of the family is found by its file and matches a
+    hand-worked forward, alone and batched. Still owed: converting the dense original (the
+    encoder converter is BERT-shaped), a real file compared, and the tokenizer texts above.)
 - [ ] **Files whose tokenizer is named `default`** (some Mistral 3 files) load but cannot turn text
   into tokens. Find out which tokenizer they mean and map it, or refuse with that reason.
 - [ ] **Mistral 3 is capped at the 16,384 tokens it was trained on.** Beyond them the model scales
