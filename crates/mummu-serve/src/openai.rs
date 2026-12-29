@@ -253,6 +253,20 @@ struct ChatCompletionRequest {
     /// its token budget spent on it (see `crate::think`).
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    /// Token id (as a string) to bias in [-100, 100], OpenAI's shape.
+    #[serde(default)]
+    logit_bias: Option<std::collections::BTreeMap<String, f32>>,
+    /// Not OpenAI's — llama.cpp/vLLM extensions clients forward anyway.
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    repeat_last_n: Option<i64>,
 }
 
 impl ChatCompletionRequest {
@@ -306,6 +320,8 @@ impl ChatCompletionRequest {
 
         // OpenAI's documented defaults, not ollama's: a client that sends
         // neither knob should get what the protocol it is speaking promises.
+        let logit_bias = crate::parse_logit_bias(self.logit_bias.as_ref())
+            .map_err(|e| Box::new(bad_request(&e, "unsupported_parameter")))?;
         let options = OllamaOptions {
             temperature: Some(self.temperature.unwrap_or(1.0)),
             top_p: Some(self.top_p.unwrap_or(1.0)),
@@ -315,6 +331,12 @@ impl ChatCompletionRequest {
                 .max_completion_tokens
                 .or(self.max_tokens)
                 .and_then(|n| i64::try_from(n).ok()),
+            min_p: self.min_p,
+            repeat_penalty: self.repetition_penalty,
+            repeat_last_n: self.repeat_last_n,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            logit_bias,
         };
 
         let think = self

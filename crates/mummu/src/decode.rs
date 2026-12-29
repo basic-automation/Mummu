@@ -1,9 +1,12 @@
 //! Decode-loop primitives shared by every causal model.
 //!
-//! On-device argmax, a top-k probe, temperature/top-p sampling with a
+//! On-device argmax, a top-k probe, temperature/top-p/min-p sampling with
+//! repetition/frequency/presence penalties and per-token logit bias, a
 //! deterministic in-house RNG, and the streaming `generate_loop` driver with
 //! cooperative cancellation ([`OnToken`], [`Cancel`]).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,8 +67,13 @@ pub fn top_k_ids(v: &[f32], k: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Sampling knobs for one generation. `temperature == 0` means exact greedy
-/// (argmax stays on-device; nothing else is consulted).
+/// Sampling knobs for one generation. `temperature == 0` means greedy; the
+/// argmax stays on-device only while no logit adjustment (penalties, bias)
+/// is active — an adjusted greedy pick reads the row back and argmaxes the
+/// adjusted logits. Every breadth knob defaults off, and at the defaults
+/// the pick is byte-identical to the plain temperature/top-k/top-p sampler
+/// (greedy and seeded-sampled alike): the adjustment is a borrow, not a
+/// rewrite, when nothing is on.
 #[derive(Debug, Clone)]
 pub struct SamplerOptions {
     /// 0 = greedy; higher flattens the distribution. Must be finite and >= 0.
@@ -77,6 +85,29 @@ pub struct SamplerOptions {
     pub top_k: usize,
     /// RNG seed: the same (options, logits, seed) always picks the same token.
     pub seed: u64,
+    /// Min-p in [0, 1]: drop candidates whose probability is below this
+    /// share of the top candidate's (llama.cpp's `min_p`). 0 = off. Applied
+    /// inside the nucleus, after top-p; greedy is unaffected (the top
+    /// candidate always survives).
+    pub min_p: f32,
+    /// Repetition penalty (llama.cpp/HF): a token in the recent window has
+    /// a positive logit divided by this and a negative one multiplied by
+    /// it, once however often it appears. 1 = off; must be finite and > 0.
+    pub repetition_penalty: f32,
+    /// How many trailing history tokens the penalties look at (the prompt
+    /// and the tokens generated so far). 0 = the whole history.
+    pub repeat_last_n: usize,
+    /// Frequency penalty (OpenAI): subtract this times a token's count in
+    /// the window. 0 = off; finite (the serving surfaces hold it to
+    /// OpenAI's [-2, 2]).
+    pub frequency_penalty: f32,
+    /// Presence penalty (OpenAI): subtract this once from any token that
+    /// appears in the window at all. 0 = off; finite.
+    pub presence_penalty: f32,
+    /// Per-token logit bias (OpenAI's `logit_bias`), added after the
+    /// penalties. Empty = off. A repeated id sums; an id outside the
+    /// vocabulary is ignored, as is a bias of exactly 0.
+    pub logit_bias: Vec<(u32, f32)>,
 }
 
 impl Default for SamplerOptions {
@@ -86,6 +117,12 @@ impl Default for SamplerOptions {
             top_p: 1.0,
             top_k: DEFAULT_TOP_K,
             seed: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            repeat_last_n: 64,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            logit_bias: Vec::new(),
         }
     }
 }
@@ -109,7 +146,98 @@ impl SamplerOptions {
             self.top_p
         );
         assert!(self.top_k >= 1, "sampler: top_k must be >= 1");
+        assert!(
+            (0.0..=1.0).contains(&self.min_p),
+            "sampler: min_p must be in [0, 1], got {}",
+            self.min_p
+        );
+        assert!(
+            self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0,
+            "sampler: repetition_penalty must be finite and > 0, got {}",
+            self.repetition_penalty
+        );
+        assert!(
+            self.frequency_penalty.is_finite() && self.presence_penalty.is_finite(),
+            "sampler: frequency/presence penalties must be finite, got {} / {}",
+            self.frequency_penalty,
+            self.presence_penalty
+        );
+        assert!(
+            self.logit_bias.iter().all(|&(_, b)| b.is_finite()),
+            "sampler: logit bias values must be finite"
+        );
     }
+
+    /// Whether any knob rewrites the logits before the pick (penalties or
+    /// bias; min-p only truncates the sampled nucleus). An adjusting greedy
+    /// pick cannot use the on-device argmax or a best-only head.
+    #[must_use]
+    pub fn adjusts_logits(&self) -> bool {
+        self.repetition_penalty != 1.0
+            || self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
+            || self.logit_bias.iter().any(|&(_, b)| b != 0.0)
+    }
+
+    /// Whether the penalties need the sequence history kept.
+    fn penalizes(&self) -> bool {
+        self.repetition_penalty != 1.0 || self.frequency_penalty != 0.0 || self.presence_penalty != 0.0
+    }
+}
+
+/// The logits the pick actually sees: `logits` itself (borrowed, untouched)
+/// when no adjustment is on, else a copy with the penalties and bias
+/// applied. `history` is the prompt plus the tokens generated so far; the
+/// penalties look at its last `repeat_last_n` tokens (all of it when that
+/// is 0). Order: repetition first (multiplicative), then the additive
+/// frequency/presence penalties, then logit bias — llama.cpp's chain.
+fn adjusted_logits<'a>(logits: &'a [f32], opts: &SamplerOptions, history: &[u32]) -> Cow<'a, [f32]> {
+    if !opts.adjusts_logits() {
+        return Cow::Borrowed(logits);
+    }
+    let mut v = logits.to_vec();
+    if opts.penalizes() && !history.is_empty() {
+        let window = if opts.repeat_last_n == 0 {
+            history
+        } else {
+            &history[history.len().saturating_sub(opts.repeat_last_n)..]
+        };
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for &id in window {
+            *counts.entry(id).or_insert(0) += 1;
+        }
+        for (&id, &count) in &counts {
+            let Some(slot) = v.get_mut(id as usize) else { continue };
+            if opts.repetition_penalty != 1.0 {
+                *slot = if *slot > 0.0 {
+                    *slot / opts.repetition_penalty
+                } else {
+                    *slot * opts.repetition_penalty
+                };
+            }
+            // count is a window length, far inside f32's exact integers.
+            #[allow(clippy::cast_precision_loss)]
+            let n = count as f32;
+            *slot -= opts.frequency_penalty * n + opts.presence_penalty;
+        }
+    }
+    for &(id, bias) in &opts.logit_bias {
+        if let Some(slot) = v.get_mut(id as usize) {
+            *slot += bias;
+        }
+    }
+    Cow::Owned(v)
+}
+
+/// The argmax of a host row, ties to the lower id.
+fn argmax_row(logits: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for (i, &v) in logits.iter().enumerate().skip(1) {
+        if v.total_cmp(&logits[best]).is_gt() {
+            best = i;
+        }
+    }
+    u32::try_from(best).expect("vocab index fits u32")
 }
 
 /// PCG-XSH-RR 32 (O'Neill): a tiny deterministic RNG so sampling is
@@ -163,7 +291,15 @@ impl Pcg32 {
 /// unfiltered candidate set is never empty, so the unwrap here cannot fail.
 #[must_use]
 pub fn sample_id(logits: &[f32], opts: &SamplerOptions, rng: &mut Pcg32) -> u32 {
-    sample_id_filtered(logits, opts, rng, |_| true)
+    sample_id_with_history(logits, opts, &[], rng)
+}
+
+/// [`sample_id`] with the sequence history the penalties look at (the
+/// prompt plus the tokens generated so far). Min-p and logit bias apply
+/// with or without a history; the penalties are inert without one.
+#[must_use]
+pub fn sample_id_with_history(logits: &[f32], opts: &SamplerOptions, history: &[u32], rng: &mut Pcg32) -> u32 {
+    sample_filtered_history(logits, opts, history, rng, |_| true)
         .expect("an unfiltered candidate set is never empty")
 }
 
@@ -191,6 +327,16 @@ pub fn sample_id_filtered(
     rng: &mut Pcg32,
     allowed: impl Fn(u32) -> bool,
 ) -> Option<u32> {
+    sample_filtered_history(logits, opts, &[], rng, allowed)
+}
+
+fn sample_filtered_history(
+    logits: &[f32],
+    opts: &SamplerOptions,
+    history: &[u32],
+    rng: &mut Pcg32,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<u32> {
     opts.validate();
     assert!(!logits.is_empty(), "sample_id: empty logits");
     assert!(
@@ -203,7 +349,7 @@ pub fn sample_id_filtered(
         "sample_id: temperature 0 is the argmax path"
     );
 
-    let (idx, probs) = nucleus(logits, opts, allowed)?;
+    let (idx, probs) = nucleus(logits, opts, history, allowed)?;
     let chosen = draw(&idx, &probs, rng);
     assert!(
         (chosen as usize) < logits.len(),
@@ -234,8 +380,14 @@ fn draw(idx: &[u32], probs: &[f32], rng: &mut Pcg32) -> u32 {
 fn nucleus(
     logits: &[f32],
     opts: &SamplerOptions,
+    history: &[u32],
     allowed: impl Fn(u32) -> bool,
 ) -> Option<(Vec<u32>, Vec<f32>)> {
+    // Penalties/bias first: the candidate set is the top-k of the adjusted
+    // row, so a bias can promote a token into it and a penalty demote one
+    // out. At the defaults this is the row itself, borrowed.
+    let adjusted = adjusted_logits(logits, opts, history);
+    let logits: &[f32] = &adjusted;
     // Top-k prefilter: O(vocab) partial select, then sort just the candidates.
     let k = opts.top_k.min(logits.len());
     let by_logit_desc = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]);
@@ -268,6 +420,12 @@ fn nucleus(
             cut = i + 1;
             break;
         }
+    }
+    // Min-p: also drop every candidate under this share of the top
+    // candidate's probability (probs descend, so it is a second prefix cut).
+    if opts.min_p > 0.0 {
+        let floor = opts.min_p * probs[0];
+        cut = cut.min(probs.iter().take_while(|&&p| p >= floor).count());
     }
     debug_assert!(cut >= 1, "nucleus must keep at least the top token");
 
@@ -574,6 +732,7 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
     assert!(max_tokens >= 1, "generate_loop: max_tokens must be >= 1");
 
     let mut picker = Picker::new(opts);
+    picker.seed_history(prompt_ids);
     // A constraint may turn the best token down and ask for the next.
     let best = picker.reads_best_only() && constraint.is_none();
     let mut step = |ids: &[u32], past: usize, need: bool| {
@@ -641,6 +800,7 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
             break Finish::Eos;
         }
         out.push(next);
+        picker.note(next);
         if let Some(c) = constraint.as_deref_mut() {
             c.accept(next);
         }
@@ -868,6 +1028,7 @@ where
     };
     let is_eos = |id: u32| model.is_eos(id);
     let mut picker = Picker::new(opts);
+    picker.seed_history(prompt_ids);
     let best = picker.reads_best_only();
     let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
     // An MTP drafter reads the trunk's rows of every position; a resumed
@@ -921,7 +1082,7 @@ where
     // Greedy only: a sampled sequence kept on "at least as likely as the
     // draw" drifts toward the argmax — a loss of the sampler's spread that
     // the regret judge cannot see — so sampling stays exact.
-    picker.accept = crate::spec::ACCEPT_STEPS.get(accept).copied().filter(|&r| r < 1.0 && opts.temperature == 0.0);
+    picker.accept = crate::spec::ACCEPT_STEPS.get(accept).copied().filter(|&r| r < 1.0 && opts.temperature == 0.0 && !opts.adjusts_logits());
     // Lossy acceptance reads how likely the draft and the pick are.
     let best_of_rows = picker.reads_best_only();
     let vocab32 = u32::try_from(vocab).expect("vocab size fits u32");
@@ -937,6 +1098,7 @@ where
     // Cache holds positions [0, past); `pending` are emitted tokens not yet in it.
     let mut past = prompt_ids.len();
     let mut next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+    picker.note(next);
     let key = spec_key(model, vocab, device);
     let auto = mode == Mode::Auto;
     let watch = auto.then(crate::spec::LoadWatch::start);
@@ -959,7 +1121,7 @@ where
     }
     arms.push(Arm { mtp: None, window: Window::new(mode, auto.then(|| key.clone())).shadowed() });
     // The lazy verify head where auto measured it faster (greedy, exact).
-    let lazy_head = (auto || crate::spec::lazy_head_override().is_some()) && picker.greedy() && picker.accept.is_none() && crate::spec::lazy_head_pick(&key);
+    let lazy_head = (auto || crate::spec::lazy_head_override().is_some()) && picker.reads_best_only() && crate::spec::lazy_head_pick(&key);
     let mut steps = 0usize;
     let mut drafter = PromptLookup::default();
     let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -1054,6 +1216,7 @@ where
             let rows = pending.len();
             pending.clear();
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+            picker.note(next);
             let secs = started.elapsed().as_secs_f64();
             for a in &mut arms {
                 a.window.observe_plain(rows, secs);
@@ -1115,6 +1278,10 @@ where
             arms[arm].window.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
             let follow = check(follow, past + p + kept)?;
             for &d in &draft[..kept] {
+                picker.note(d);
+            }
+            picker.note(follow);
+            for &d in &draft[..kept] {
                 if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
                     break 'decode f;
                 }
@@ -1151,6 +1318,7 @@ where
             past += pending.len();
             pending.clear();
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+            picker.note(next);
             continue;
         }
         let check_started = std::time::Instant::now();
@@ -1167,6 +1335,10 @@ where
         }
         arms[arm].window.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
         let follow = check(follow, past + p + kept)?;
+        for &d in &draft[..kept] {
+            picker.note(d);
+        }
+        picker.note(follow);
         for &d in &draft[..kept] {
             if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
                 break 'decode f;
@@ -1211,6 +1383,11 @@ where
 /// EOS handling: a pick may BE the EOS id, which the caller does not emit.
 pub struct Picker {
     opts: SamplerOptions,
+    /// The prompt plus the tokens accepted so far, for the penalties.
+    /// Kept only while a penalty is on; the drivers seed it with the
+    /// prompt ([`Picker::seed_history`]) and note each accepted token
+    /// ([`Picker::note`]).
+    history: Vec<u32>,
     /// Lossy speculative acceptance: keep a draft whose probability is at
     /// least this share of the plain pick's (`None`: exact).
     pub accept: Option<f32>,
@@ -1223,7 +1400,7 @@ impl Picker {
     #[must_use]
     pub fn new(opts: &SamplerOptions) -> Self {
         opts.validate();
-        Self { opts: opts.clone(), accept: None }
+        Self { opts: opts.clone(), history: Vec::new(), accept: None }
     }
 
     /// The draw for the token at position `at`: a function of the seed and
@@ -1237,10 +1414,32 @@ impl Picker {
         Pcg32::new(self.opts.seed ^ (at as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
+    /// Seed the penalty history with the prompt. A no-op while no penalty
+    /// is on.
+    pub fn seed_history(&mut self, prompt_ids: &[u32]) {
+        if self.opts.penalizes() {
+            self.history = prompt_ids.to_vec();
+        }
+    }
+
+    /// Note one accepted token in the penalty history. A no-op while no
+    /// penalty is on.
+    pub fn note(&mut self, id: u32) {
+        if self.opts.penalizes() {
+            self.history.push(id);
+        }
+    }
+
     /// Whether picks are greedy (an argmax) rather than sampled.
     #[must_use]
     pub fn greedy(&self) -> bool {
         self.opts.temperature == 0.0
+    }
+
+    /// Greedy with nothing rewriting the logits: the on-device argmax and
+    /// a best-only head are exact.
+    fn plain_greedy(&self) -> bool {
+        self.greedy() && !self.opts.adjusts_logits()
     }
 
     /// Whether a pick and a check of drafts read of a row only which logit is
@@ -1248,14 +1447,14 @@ impl Picker {
     /// constraint is the caller's to ask about.
     #[must_use]
     pub fn reads_best_only(&self) -> bool {
-        self.greedy() && self.accept.is_none()
+        self.plain_greedy() && self.accept.is_none()
     }
 
     /// How many of a row's top logits a pick consults: 1 when greedy, else
     /// the sampler's `top_k` (0 when it reads the whole row).
     #[must_use]
     pub fn consults(&self) -> usize {
-        if self.greedy() { 1 } else { self.opts.top_k }
+        if self.plain_greedy() { 1 } else { self.opts.top_k }
     }
 
     /// The next id from `[1, vocab]` logits for position `past`.
@@ -1288,14 +1487,18 @@ impl Picker {
         };
         let vocab = u32::try_from(logits.dims()[1]).expect("vocab size fits u32");
         Ok(match constraint {
-            // Unconstrained: greedy keeps its argmax on-device and never
-            // reads a vocabulary back.
+            // Unconstrained: plain greedy keeps its argmax on-device and
+            // never reads a vocabulary back. An adjusting greedy pick
+            // (penalties/bias) reads the row and argmaxes it adjusted.
             None => {
-                if greedy {
+                if self.plain_greedy() {
                     argmax_of(logits).await?
+                } else if greedy {
+                    let v = read_logits(logits).await?;
+                    argmax_row(&adjusted_logits(&v, &self.opts, &self.history))
                 } else {
                     let v = read_logits(logits).await?;
-                    sample_id(&v, &self.opts, &mut self.rng_at(past))
+                    sample_id_with_history(&v, &self.opts, &self.history, &mut self.rng_at(past))
                 }
             }
             Some(c) => {
@@ -1309,7 +1512,7 @@ impl Picker {
                         c.allows(id)
                     }
                 };
-                if greedy {
+                if self.plain_greedy() {
                     // Fast path: test the model's own pick, which costs one
                     // automaton replay. A model already emitting valid JSON
                     // never pays for the readback the slow path needs.
@@ -1320,12 +1523,18 @@ impl Picker {
                         let v = read_logits(logits).await?;
                         best_allowed(&v, legal).ok_or_else(|| no_legal_token(past))?
                     }
+                } else if greedy {
+                    // Adjusting greedy: the best legal token of the
+                    // adjusted row.
+                    let v = read_logits(logits).await?;
+                    best_allowed(&adjusted_logits(&v, &self.opts, &self.history), legal)
+                        .ok_or_else(|| no_legal_token(past))?
                 } else {
                     // Sampling already reads the vocabulary back, so masking
                     // inside the top-k is the whole added cost.
                     let v = read_logits(logits).await?;
-                    sample_id_filtered(&v, &self.opts, &mut self.rng_at(past), legal)
-                        .or_else(|| best_allowed(&v, legal))
+                    sample_filtered_history(&v, &self.opts, &self.history, &mut self.rng_at(past), legal)
+                        .or_else(|| best_allowed(&adjusted_logits(&v, &self.opts, &self.history), legal))
                         .ok_or_else(|| no_legal_token(past))?
                 }
             }
@@ -1366,7 +1575,7 @@ impl Picker {
         if let Some(ratio) = self.accept {
             return self.verify_lossy(rows, vocab, draft, past, ratio).await;
         }
-        if self.greedy() {
+        if self.plain_greedy() {
             let ids = rows
                 .argmax(1)
                 .into_data_async()
@@ -1380,20 +1589,31 @@ impl Picker {
             return Ok((kept, ids[kept]));
         }
         let v = read_logits(rows).await?;
-        // Sampled: replay the plain step's draw at each drafted position and
-        // keep the draft while it is what that step would have sampled. The
-        // same tokens as decoding one at a time (so as a batch), and each
-        // draft kept with probability p(draft) — the exact sampler.
+        // Replay the plain step's pick at each drafted position and keep
+        // the draft while it is what that step would have picked. The same
+        // tokens as decoding one at a time (so as a batch), and each
+        // sampled draft kept with probability p(draft) — the exact
+        // sampler. The penalty history at row `i` is the sequence plus
+        // the draft prefix that row was predicted past.
         let at = |i: usize| self.rng_at(past + i);
+        let pick_at = |i: usize| {
+            let row = &v[i * vocab..(i + 1) * vocab];
+            let mut history = self.history.clone();
+            history.extend_from_slice(&draft[..i]);
+            if self.greedy() {
+                argmax_row(&adjusted_logits(row, &self.opts, &history))
+            } else {
+                sample_id_with_history(row, &self.opts, &history, &mut at(i))
+            }
+        };
         for (i, &d) in draft.iter().enumerate() {
-            let pick = sample_id(&v[i * vocab..(i + 1) * vocab], &self.opts, &mut at(i));
+            let pick = pick_at(i);
             if pick != d {
                 return Ok((i, pick));
             }
         }
         let t = draft.len();
-        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut at(t));
-        Ok((t, follow))
+        Ok((t, pick_at(t)))
     }
 }
 
@@ -1402,16 +1622,18 @@ impl Picker {
     /// probability a draft `d` and the pick have under the picker's own
     /// distribution (greedy: the row's softmax; sampled: the nucleus the
     /// plain step draws from, 0 outside it).
-    fn pick_and_probs(&self, row: &[f32], at: usize, d: u32) -> (u32, f32, f32) {
+    fn pick_and_probs(&self, row: &[f32], at: usize, d: u32, history: &[u32]) -> (u32, f32, f32) {
         if self.greedy() {
+            let adjusted = adjusted_logits(row, &self.opts, history);
+            let row: &[f32] = &adjusted;
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let pick = u32::try_from(row.iter().position(|&v| v == max).unwrap_or(0)).unwrap_or(0);
+            let pick = argmax_row(row);
             let z: f32 = row.iter().map(|&v| (v - max).exp()).sum();
             let p = |i: u32| row.get(i as usize).map_or(0.0, |&v| (v - max).exp() / z);
             return (pick, p(d), p(pick));
         }
-        let pick = sample_id(row, &self.opts, &mut self.rng_at(at));
-        let (idx, probs) = nucleus(row, &self.opts, |_| true).expect("unfiltered nucleus is never empty");
+        let pick = sample_id_with_history(row, &self.opts, history, &mut self.rng_at(at));
+        let (idx, probs) = nucleus(row, &self.opts, history, |_| true).expect("unfiltered nucleus is never empty");
         let p = |i: u32| idx.iter().position(|&x| x == i).map_or(0.0, |j| probs[j]);
         (pick, p(d), p(pick))
     }
@@ -1423,7 +1645,9 @@ impl Picker {
     async fn verify_lossy(&mut self, rows: Tensor<2>, vocab: usize, draft: &[u32], past: usize, ratio: f32) -> Result<(usize, u32), String> {
         let v = read_logits(rows).await?;
         for (i, &d) in draft.iter().enumerate() {
-            let (pick, pd, pp) = self.pick_and_probs(&v[i * vocab..(i + 1) * vocab], past + i, d);
+            let mut history = self.history.clone();
+            history.extend_from_slice(&draft[..i]);
+            let (pick, pd, pp) = self.pick_and_probs(&v[i * vocab..(i + 1) * vocab], past + i, d, &history);
             if pick == d {
                 continue;
             }
@@ -1435,7 +1659,9 @@ impl Picker {
             return Ok((i, pick));
         }
         let t = draft.len();
-        let (follow, _, _) = self.pick_and_probs(&v[t * vocab..(t + 1) * vocab], past + t, 0);
+        let mut history = self.history.clone();
+        history.extend_from_slice(draft);
+        let (follow, _, _) = self.pick_and_probs(&v[t * vocab..(t + 1) * vocab], past + t, 0, &history);
         Ok((t, follow))
     }
 }
@@ -1643,6 +1869,7 @@ mod tests {
             top_p: 1.0,
             top_k: 1,
             seed: 0,
+            ..SamplerOptions::default()
         };
         for seed in 0..16 {
             let mut rng = Pcg32::new(seed);
@@ -1692,6 +1919,97 @@ mod tests {
         for &p in &picks {
             assert!(p < 4);
         }
+    }
+
+    #[test]
+    fn defaults_leave_the_row_borrowed_and_the_stream_identical() {
+        // The item's gate: new fields at their defaults, byte-identical
+        // picks — the adjustment borrows the row instead of rewriting it.
+        let logits = [0.3f32, 2.0, -1.0, 0.9];
+        let opts = SamplerOptions { temperature: 0.8, top_p: 0.95, seed: 7, ..SamplerOptions::default() };
+        assert!(matches!(adjusted_logits(&logits, &opts, &[1, 1, 3]), Cow::Borrowed(_)));
+        assert!(!opts.adjusts_logits());
+        for seed in 0..32 {
+            let a = sample_id(&logits, &opts, &mut Pcg32::new(seed));
+            let b = sample_id_with_history(&logits, &opts, &[1, 1, 3], &mut Pcg32::new(seed));
+            assert_eq!(a, b, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn penalties_and_bias_adjust_by_hand() {
+        // History [0, 0, 1]: token 0 twice, token 1 once, token 2 never.
+        // Repetition 2: 2.0/2 = 1.0, -1.0*2 = -2.0. Then frequency 0.5
+        // and presence 0.25: token 0 loses 2*0.5+0.25, token 1 0.5+0.25.
+        // Bias +3 on token 2, and an out-of-vocab id ignored.
+        let opts = SamplerOptions {
+            repetition_penalty: 2.0,
+            frequency_penalty: 0.5,
+            presence_penalty: 0.25,
+            logit_bias: vec![(2, 3.0), (99, 5.0)],
+            ..SamplerOptions::default()
+        };
+        let v = adjusted_logits(&[2.0, -1.0, 0.5], &opts, &[0, 0, 1]);
+        assert_eq!(&*v, &[-0.25, -2.75, 3.5]);
+        // A window of 1 sees only the last token: token 0 untouched.
+        let opts = SamplerOptions { repeat_last_n: 1, ..opts };
+        let v = adjusted_logits(&[2.0, -1.0, 0.5], &opts, &[0, 0, 1]);
+        assert_eq!(&*v, &[2.0, -2.75, 3.5]);
+    }
+
+    #[test]
+    fn min_p_cuts_below_its_share_of_the_top() {
+        // Logits are log-probabilities: p = [0.6, 0.3, 0.1] at temperature 1.
+        let logits = [0.6f32.ln(), 0.3f32.ln(), 0.1f32.ln()];
+        let base = SamplerOptions { temperature: 1.0, top_p: 1.0, ..SamplerOptions::default() };
+        let (idx, _) = nucleus(&logits, &base, &[], |_| true).unwrap();
+        assert_eq!(idx, [0, 1, 2], "min_p 0 keeps the whole nucleus");
+        // Floor 0.4*0.6 = 0.24: 0.3 survives, 0.1 does not.
+        let opts = SamplerOptions { min_p: 0.4, ..base.clone() };
+        let (idx, probs) = nucleus(&logits, &opts, &[], |_| true).unwrap();
+        assert_eq!(idx, [0, 1]);
+        assert!((probs[0] - 0.6).abs() < 1e-6 && (probs[1] - 0.3).abs() < 1e-6, "{probs:?}");
+        // Floor 0.6*0.6 = 0.36: only the top survives, at any seed.
+        let opts = SamplerOptions { min_p: 0.6, ..base };
+        for seed in 0..16 {
+            assert_eq!(sample_id(&logits, &opts, &mut Pcg32::new(seed)), 0);
+        }
+    }
+
+    #[test]
+    fn bias_and_penalty_move_the_top_k_pick() {
+        // top_k 1 makes the sampled pick the adjusted argmax.
+        let logits = [2.0f32, 1.0, 0.0];
+        let base = SamplerOptions { temperature: 1.0, top_k: 1, ..SamplerOptions::default() };
+        assert_eq!(sample_id(&logits, &base, &mut Pcg32::new(0)), 0);
+        // Bias promotes token 2 into (and to the top of) the candidate set.
+        let opts = SamplerOptions { logit_bias: vec![(2, 2.5)], ..base.clone() };
+        assert_eq!(sample_id(&logits, &opts, &mut Pcg32::new(0)), 2);
+        // Repetition 4 on a history of token 0: 2.0/4 = 0.5 < 1.0.
+        let opts = SamplerOptions { repetition_penalty: 4.0, ..base };
+        assert_eq!(sample_id_with_history(&logits, &opts, &[0], &mut Pcg32::new(0)), 1);
+        assert_eq!(sample_id(&logits, &opts, &mut Pcg32::new(0)), 0, "no history, no penalty");
+    }
+
+    #[tokio::test]
+    async fn adjusting_greedy_pick_reads_the_adjusted_row() {
+        let device = crate::backend::cpu_device();
+        let row = || Tensor::<1>::from_floats([2.0f32, 1.0, 0.0], &device).reshape([1, 3]);
+        // Bias flips the greedy pick; the device argmax hint (0) is ignored.
+        let opts = SamplerOptions { logit_bias: vec![(2, 2.5)], ..SamplerOptions::greedy() };
+        let mut picker = Picker::new(&opts);
+        assert!(!picker.reads_best_only() && picker.consults() > 1);
+        assert_eq!(picker.pick(row(), Some(0), None, 0, |_| false).await.unwrap(), 2);
+        // Presence penalty on the seeded prompt flips it the other way:
+        // token 0 loses 1.5, token 1 wins.
+        let opts = SamplerOptions { presence_penalty: 1.5, ..SamplerOptions::greedy() };
+        let mut picker = Picker::new(&opts);
+        picker.seed_history(&[0]);
+        assert_eq!(picker.pick(row(), Some(0), None, 1, |_| false).await.unwrap(), 1);
+        picker.note(1);
+        // Both penalized now: token 2 (0.0) beats 0.5-... token 0 is 0.5,
+        // token 1 is -0.5; token 0 still wins.
+        assert_eq!(picker.pick(row(), Some(0), None, 2, |_| false).await.unwrap(), 0);
     }
 
     #[test]
@@ -2003,7 +2321,7 @@ mod tests {
         // where.
         let m = crate::onboard::toys::served(&device);
         for (seed, temperature) in (0..64).zip([5.0, 10.0].into_iter().cycle()) {
-            let opts = SamplerOptions { temperature, top_p: 0.95, top_k: 20, seed };
+            let opts = SamplerOptions { temperature, top_p: 0.95, top_k: 20, seed, ..SamplerOptions::default() };
             drafted += spec_check::identical(&m, &opts, 24).0;
         }
         assert!(drafted > 0, "prompt lookup must have drafted");
@@ -2017,7 +2335,7 @@ mod tests {
         let m = crate::onboard::toys::served(&device);
         let run = async |seed: u64, budget: usize, stop: usize| {
             // The toy is sure of itself: this hot, seeds differ.
-            let opts = SamplerOptions { temperature: 20.0, top_p: 0.95, top_k: 20, seed };
+            let opts = SamplerOptions { temperature: 20.0, top_p: 0.95, top_k: 20, seed, ..SamplerOptions::default() };
             let mut streamed = Vec::new();
             let until = |id| {
                 streamed.push(id);
@@ -2094,7 +2412,7 @@ mod tests {
             top_p: 1.0,
             ..SamplerOptions::default()
         };
-        let (idx, probs) = nucleus(&row0, &opts, |_| true).unwrap();
+        let (idx, probs) = nucleus(&row0, &opts, &[], |_| true).unwrap();
         let mass: f32 = probs.iter().sum();
         let want = |id: u32| probs[idx.iter().position(|&c| c == id).unwrap()] / mass;
         let n = 20_000u32;

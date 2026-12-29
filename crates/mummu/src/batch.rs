@@ -369,6 +369,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         })?;
         drop(cache);
         let mut picker = Picker::new(opts);
+        picker.seed_history(prompt_ids);
         let id = pollster::block_on(picker.pick(
             logits,
             None,
@@ -393,6 +394,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             .chain(stop.map(Event::Done))
             .collect();
         if stop.is_none() {
+            picker.note(id);
             self.seqs.push(Seq {
                 id: seq_id,
                 picker,
@@ -632,7 +634,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
 
     /// One readback for every greedy row's argmax.
     fn argmax(&self, logits: &Tensor<2>) -> Result<Option<Vec<i64>>, String> {
-        if !self.seqs.iter().any(|s| s.picker.greedy()) {
+        if !self.seqs.iter().any(|s| s.picker.consults() == 1) {
             return Ok(None);
         }
         let read = logits.clone().argmax(1).into_data().convert::<i64>().try_to_vec::<i64>();
@@ -648,7 +650,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         for (slot, seq) in self.seqs.iter_mut().enumerate() {
             let hint = argmax
                 .and_then(|a| u32::try_from(a[slot]).ok())
-                .filter(|_| seq.picker.greedy());
+                .filter(|_| seq.picker.consults() == 1);
             let row = logits.clone().narrow(0, slot, 1);
             let past = seq.pos + 1;
             let id = pollster::block_on(seq.picker.pick(
@@ -673,6 +675,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 self.ceiling,
             );
             if let Some(t) = token {
+                seq.picker.note(t);
                 seq.fed.push(seq.next);
                 seq.next = t;
                 seq.pos = past;
@@ -1113,6 +1116,7 @@ mod tests {
             top_p: 0.95,
             top_k: 20,
             seed: 7,
+            ..SamplerOptions::default()
         };
         let prompt: &[u32] = &[3, 14, 15, 9];
         let mut plan = [planned(0, prompt, 16), planned(1, &[5, 6], 12)];

@@ -490,7 +490,11 @@ fn ended_without_result() -> serde_json::Value {
 // Chat + generate
 // ---------------------------------------------------------------------------
 
-/// The sampling knobs ollama clients put in `options` (names are ollama's).
+/// The sampling knobs ollama clients put in `options` (names are ollama's,
+/// plus `logit_bias`, which ollama does not speak but the OpenAI surface
+/// forwards through here so the two cannot drift). Absent means off: this
+/// server does not adopt ollama's repeat_penalty 1.1 default, so a client
+/// that never asked for a penalty gets the unpenalized stream.
 #[derive(Deserialize, Default)]
 pub struct OllamaOptions {
     pub(crate) temperature: Option<f32>,
@@ -498,6 +502,15 @@ pub struct OllamaOptions {
     pub(crate) top_k: Option<usize>,
     pub(crate) seed: Option<u64>,
     pub(crate) num_predict: Option<i64>,
+    pub(crate) min_p: Option<f32>,
+    pub(crate) repeat_penalty: Option<f32>,
+    pub(crate) repeat_last_n: Option<i64>,
+    pub(crate) frequency_penalty: Option<f32>,
+    pub(crate) presence_penalty: Option<f32>,
+    /// Token id (as a string, OpenAI's shape) to bias, already validated
+    /// by the surface that accepted it.
+    #[serde(skip)]
+    pub(crate) logit_bias: Vec<(u32, f32)>,
 }
 
 impl OllamaOptions {
@@ -517,6 +530,31 @@ impl OllamaOptions {
         if top_k == 0 {
             return Err("top_k must be >= 1".into());
         }
+        let min_p = self.min_p.unwrap_or(0.0);
+        if !(0.0..=1.0).contains(&min_p) {
+            return Err(format!("min_p must be in [0, 1], got {min_p}"));
+        }
+        let repetition_penalty = self.repeat_penalty.unwrap_or(1.0);
+        if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+            return Err(format!(
+                "repeat_penalty must be finite and > 0, got {repetition_penalty}"
+            ));
+        }
+        // Ollama's -1 means the whole context; 0 disables the window there
+        // and means the whole history here, so both land on 0.
+        let repeat_last_n = match self.repeat_last_n {
+            None => defaults.repeat_last_n,
+            Some(n) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+            Some(-1) => 0,
+            Some(n) => return Err(format!("repeat_last_n must be >= -1, got {n}")),
+        };
+        let frequency_penalty = self.frequency_penalty.unwrap_or(0.0);
+        let presence_penalty = self.presence_penalty.unwrap_or(0.0);
+        for (name, v) in [("frequency_penalty", frequency_penalty), ("presence_penalty", presence_penalty)] {
+            if !(-2.0..=2.0).contains(&v) {
+                return Err(format!("{name} must be in [-2, 2], got {v}"));
+            }
+        }
         let seed = self.seed.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -527,6 +565,12 @@ impl OllamaOptions {
             top_p,
             top_k,
             seed,
+            min_p,
+            repetition_penalty,
+            repeat_last_n,
+            frequency_penalty,
+            presence_penalty,
+            logit_bias: self.logit_bias.clone(),
         })
     }
 
@@ -1535,6 +1579,29 @@ mod tests {
     /// Streaming NDJSON: ollama's own convention for a failure mid-stream is
     /// a last line `{"error": "…"}`. The incident's clients got a stream that
     /// ended on nothing.
+    #[test]
+    fn ollama_sampling_breadth_parses_and_refuses_by_name() {
+        let o: OllamaOptions = serde_json::from_str(
+            r#"{"min_p": 0.1, "repeat_penalty": 1.2, "repeat_last_n": -1, "frequency_penalty": 0.5}"#,
+        )
+        .unwrap();
+        let s = o.sampler().unwrap();
+        assert_eq!((s.min_p, s.repetition_penalty, s.frequency_penalty), (0.1, 1.2, 0.5));
+        assert_eq!(s.repeat_last_n, 0, "ollama -1 is the whole history");
+        // Absent is off, not ollama's 1.1 repeat default.
+        let s = OllamaOptions::default().sampler().unwrap();
+        assert!(!s.adjusts_logits() && s.min_p == 0.0);
+        for bad in [
+            r#"{"min_p": 1.5}"#,
+            r#"{"repeat_penalty": 0}"#,
+            r#"{"repeat_last_n": -2}"#,
+            r#"{"presence_penalty": 3}"#,
+        ] {
+            let o: OllamaOptions = serde_json::from_str(bad).unwrap();
+            assert!(o.sampler().is_err(), "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn a_streamed_shim_chat_that_hits_the_gpu_failure_ends_on_an_error_line() {
         let _serial = crate::progress_serial().await;
