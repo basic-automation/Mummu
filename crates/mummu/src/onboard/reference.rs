@@ -35,18 +35,38 @@ impl CausalLm for Reference<'_> {
     }
 
     fn forward(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<2> {
-        self.walk(ids, None, past, cache, device).expect("a language model ends in a head")
+        self.walk(ids, None, past, cache, device, &[]).expect("a language model ends in a head")
     }
 }
 
 impl Reference<'_> {
     /// An encoder's hidden states for `ids`, or for `frames`.
     pub fn encode(&self, ids: &[u32], frames: Option<Tensor<3>>, device: &Device) -> Tensor<3> {
-        self.walk(ids, frames, 0, &mut self.0.fresh_cache(), device).expect_err("an encoder has no head")
+        self.walk(ids, frames, 0, &mut self.0.fresh_cache(), device, &[]).expect_err("an encoder has no head")
+    }
+
+    /// Every position's logits with LoRA deltas beside the named `Linear`
+    /// nodes: `(node, lora_A [r, in], lora_B [out, r], scaling)` adds
+    /// `scaling · (x·Aᵀ)·Bᵀ` to that node's output. The fine-tune loop's
+    /// forward ([`super::finetune`]): on an autodiff device the gradient
+    /// reaches A and B; the base weights are only read. A delta naming a
+    /// node that is not `Linear` never applies — targets are checked
+    /// against [`super::finetune::linear_targets`] before training.
+    pub fn forward_deltas(&self, ids: &[u32], cache: &mut GraphCache, device: &Device, deltas: &[(usize, Tensor<2>, Tensor<2>, f32)]) -> Tensor<2> {
+        let _rows = crate::models::AllRows::enter();
+        self.walk(ids, None, 0, cache, device, deltas).expect("a language model ends in a head")
     }
 
     #[allow(clippy::too_many_lines)]
-    fn walk(&self, ids: &[u32], frames: Option<Tensor<3>>, past: usize, cache: &mut GraphCache, device: &Device) -> Result<Tensor<2>, Tensor<3>> {
+    fn walk(
+        &self,
+        ids: &[u32],
+        frames: Option<Tensor<3>>,
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        deltas: &[(usize, Tensor<2>, Tensor<2>, f32)],
+    ) -> Result<Tensor<2>, Tensor<3>> {
         let g = self.0;
         let t = ids.len();
         let positions = |t: usize| {
@@ -63,7 +83,7 @@ impl Reference<'_> {
         };
         let mut slots: Vec<Option<Tensor<3>>> = vec![None; g.num_slots];
         let mut kept: Option<Tensor<4>> = None;
-        for n in &g.nodes {
+        for (node, n) in g.nodes.iter().enumerate() {
             let x = |k: usize| slots[n.inputs[k]].clone().expect("written before it is read");
             let y = match &n.block {
                 Block::Embed(e) => {
@@ -78,7 +98,17 @@ impl Reference<'_> {
                     burn::tensor::module::conv1d(x(0), c.weight(), c.bias(), o)
                 }
                 Block::Act(a) => a.apply(x(0)),
-                Block::Linear(l) => crate::nn::linear(l.inner(), x(0)),
+                Block::Linear(l) => {
+                    let input = x(0);
+                    let y = crate::nn::linear(l.inner(), input.clone());
+                    match deltas.iter().find(|(at, ..)| *at == node) {
+                        Some((_, a, b, scaling)) => {
+                            let delta = crate::nn::linear::project(crate::nn::linear::project(flat(input), a.clone().transpose()), b.clone().transpose());
+                            y.add(row(delta).mul_scalar(*scaling))
+                        }
+                        None => y,
+                    }
+                }
                 Block::Transpose => x(0).swap_dims(1, 2),
                 Block::PosEmbed { pos, types } => {
                     let x = x(0);
