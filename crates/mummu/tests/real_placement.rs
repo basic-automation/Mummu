@@ -3,6 +3,23 @@
 //! shrinks and grows between requests, makes room for a long prompt, and
 //! gives every byte back.
 //!
+//! The design's five placement checks (21 Dec 2026), and where each lives:
+//! load and unload twice and the card's memory is back within 256 MiB —
+//! here, over three cycles, tighter (128 MiB of driver memory, 1 MiB live);
+//! a swapped place gives the same scores as a fresh load — here, grown and
+//! shrunk against a graph placed straight at the same room, and against the
+//! host at every size; an all-host row and a mixed row agree within 1e-3
+//! for any set of experts — `nn::moe`'s
+//! `a_partly_resident_row_matches_the_reference`, every subset; a longer
+//! context leaves fewer experts before the prompt starts —
+//! `onboard::place`'s
+//! `a_longer_context_leaves_fewer_experts_before_the_prompt_starts`, and the
+//! long prompt here; two cards leave no stale copy — `nn::placement`'s
+//! `bytes_never_exceed_the_room_whatever_changes`, held against the fake
+//! cards' own record at every step. The first two want a real expert file:
+//! this test is that run, and it is ignored until a card and a file are
+//! there to run it on.
+//!
 //! ```text
 //! MUMMU_OLMOE_GGUF=olmoe-*.gguf cargo test -p mummu --release --features cuda \
 //!   --test real_placement -- --ignored --nocapture
@@ -129,6 +146,7 @@ fn a_placement_follows_the_room() {
     let busy = Own::now(&card);
     println!("held after each cycle: {first:?}, {second:?}, placed while busy {busy:?}");
     assert!(first.live < 64 << 20, "a model that is gone left {} MiB", first.live >> 20);
+    assert!(second.driver <= first.driver + 256, "loaded and unloaded twice, the card's memory is back within 256 MiB: {first:?} -> {second:?}");
     assert!(!second.leaked_since(first), "unloading gave the memory back");
     assert!(!busy.leaked_since(first), "so did a model placed while the machine was busy");
 
@@ -184,6 +202,18 @@ fn cycle(path: &std::path::Path, id: &str, ids: &[u32], host: &Device, card: &De
         let less = held(&g);
         assert!(less.2 <= 300, "{less:?}");
         same(&g, "shrunk");
+        // A place swapped into gives the scores a fresh load placed
+        // straight there gives: another graph, placed at the shrunk room
+        // from the start, beside the one that grew and shrank into it.
+        {
+            let mut fresh = onboard_gguf(path, host, Options::default()).unwrap().graph;
+            place::place_within(&mut fresh, id, card, 300 << 20).unwrap();
+            held(&fresh);
+            let (swapped, loaded) = (logits(&g, ids, card), logits(&fresh, ids, card));
+            let c = cosine(&swapped, &loaded);
+            println!("swapped against fresh: cosine {c:.6}");
+            assert!(c > 0.995, "a swapped place scores as a fresh load: {c}");
+        }
         // A prompt past the idle reserve, on whatever is free.
         place::limit(&mut g, u64::MAX);
         place::after_request(&mut g);

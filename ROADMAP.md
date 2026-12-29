@@ -9240,6 +9240,14 @@
   a longer context leaves fewer experts before the prompt starts; two cards leave no stale copy.
   Several exist by now with toys. List which do, add the rest, and run the first two on a real
   expert file.
+  Listed and the rest added 2026-12-29, item left open for the run: the list stands at the head
+  of `tests/real_placement.rs`. Already there — load/unload memory back (that test, tighter
+  than 256 MiB), all-host against mixed row within 1e-3 (`nn::moe`, now every subset of
+  experts, not four sets), two cards no stale copy (`nn::placement`'s room-whatever-changes).
+  Added — a longer context leaves fewer experts (`onboard::place`, reserve against shed), and
+  in the real-file test the 256 MiB bound named outright and a swapped place scored against a
+  fresh load placed straight at the shrunk room. Still owed: running the first two on a real
+  expert file and card (`real_placement`, ignored until then; release testing).
 - [ ] **Untested parts of merged placement and review fixes.** #197, #204, #205, #209 and #215 were
   merged without: a picture model in 16-bit on a full card, the idle prompt-batch race in a live
   server, attention picks on other models than Qwen, the speed gain of #205, and proof that some new
