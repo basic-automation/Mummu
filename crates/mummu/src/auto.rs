@@ -714,20 +714,37 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
     Ok((share(charged(l), QUALITY_LEFT.get()), Some(l)))
 }
 
-/// A race is decided after one pair when the two times differ by at least
-/// this share: a second pair, whose only role is to absorb drift between
-/// trials, has never reversed a gap that wide.
+/// A race is decided after one pair when the held setting beats the
+/// challenger by at least this share: a second pair, whose only role is to
+/// absorb drift between trials, has never reversed a gap that wide. The
+/// challenger ahead by that much decides nothing yet — one disturbed
+/// sample of the held setting reads exactly like that (24 Dec 2026:
+/// setting 2 read 103.4 ms against its own 28.9 ms before, and setting 3's
+/// 62.7 ms was taken) — so it always gets a confirming pair.
 pub const RACE_CLEAR_GAP: f64 = 0.15;
 
-/// Best-of-two times of settings `a` and `b` of `knob`, interleaved
-/// (a, b, a, b): load on a shared machine drifts between trials, so each
-/// pair sees the same conditions. Sequential: when the first pair already
-/// differs by [`RACE_CLEAR_GAP`], the second is not run.
+/// Most pairs a race runs while its answer is unproven: the held setting's
+/// own time moved by more than the claimed gain (against `held_before`, or
+/// between its two best samples), so the gain may be the disturbance.
+const RACE_MAX_PAIRS: usize = 4;
+
+/// Best times of settings `a` (held) and `b` (challenger) of `knob`,
+/// interleaved (a, b, a, b, ...): load on a shared machine drifts between
+/// trials, so each pair sees the same conditions. Also the race's own
+/// spread: how far the held setting's second-best sample sits above its
+/// best, as a share of the best (`f64::INFINITY` on one sample). A gain
+/// inside that spread is not proven, however the best samples read.
+///
+/// Pairs repeat, up to [`RACE_MAX_PAIRS`], while the challenger is ahead
+/// but unproven: its gain does not clear the spread, or the held setting
+/// reads slower than `held_before` (its time when last measured, where
+/// known) by more than the gain — the held setting is timed again rather
+/// than the setting taken from one disturbed sample.
 ///
 /// `inside` ([`Knob::raced_inside`]): the work timed is the one the setting
 /// speeds up ([`AutoModel::run_affected`]), after one untimed run of each
 /// side so that the setting's own per-shape races are not in the timing.
-fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) -> Result<(f64, f64), String> {
+fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool, held_before: Option<f64>) -> Result<(f64, f64, f64), String> {
     let run = |m: &M| -> Result<f64, String> {
         if !inside {
             return Ok(timed(m)?.0);
@@ -742,17 +759,46 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) 
             run(m)?;
         }
     }
-    let (mut ta, mut tb) = (f64::MAX, f64::MAX);
-    for pair in 0..2 {
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    for pair in 0..RACE_MAX_PAIRS {
         m.set_knob(knob, a);
-        ta = ta.min(run(m)?);
+        sa.push(run(m)?);
         m.set_knob(knob, b);
-        tb = tb.min(run(m)?);
-        if pair == 0 && (ta - tb).abs() >= ta.max(tb) * RACE_CLEAR_GAP {
-            break;
+        sb.push(run(m)?);
+        let (ta, tb) = (best(&sa), best(&sb));
+        if ta < tb && tb - ta >= tb * RACE_CLEAR_GAP {
+            break; // the held setting clear ahead: nothing to confirm
+        }
+        if pair == 0 {
+            continue; // the challenger ahead, or no clear gap: a second pair
+        }
+        let gain = ta / tb - 1.0;
+        if gain <= 0.0 {
+            break; // the challenger not ahead after two pairs
+        }
+        let moved = held_before.map_or(0.0, |h| (ta - h) / h);
+        if gain > spread(&sa) && moved <= gain {
+            break; // proven: past the race's spread, held setting steady
         }
     }
-    Ok((ta, tb))
+    Ok((best(&sa), best(&sb), spread(&sa)))
+}
+
+/// The least of a race side's samples.
+fn best(samples: &[f64]) -> f64 {
+    samples.iter().copied().fold(f64::MAX, f64::min)
+}
+
+/// How far a race side's second-best sample sits above its best, as a
+/// share of the best: the best two agreeing is what proves the best.
+/// One sample proves nothing.
+fn spread(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    match sorted[..] {
+        [best, second, ..] if best > 0.0 => (second - best) / best,
+        _ => f64::INFINITY,
+    }
 }
 
 /// How [`search_knob`] orders its two checks per setting.
@@ -784,7 +830,8 @@ impl JudgeOrder {
 ///
 /// Settings are tried mildest first. An unacceptable one ends the search
 /// (more aggressive only gets worse). An acceptable one is raced against
-/// the incumbent and becomes it when [`KNOB_SPEED_MARGIN`] faster. If the
+/// the incumbent and becomes it when [`KNOB_SPEED_MARGIN`] faster by a
+/// gain past the race's own spread ([`race`]). If the
 /// mildest setting is not faster at all, the family is skipped. `order`
 /// only changes which check runs first ([`JudgeOrder`]), never the pick.
 ///
@@ -816,6 +863,11 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
     // Race-first: outputs of settings raced but not yet judged, in order.
     let mut pending: Vec<(usize, Output)> = Vec::new();
     let inside = m.knobs().get(knob).is_some_and(|k| k.raced_inside);
+    // The incumbent's time when last measured, on the work races time: the
+    // sample's for an ordinary knob, the affected work's for an inside one
+    // (unknown until its first race). A race whose held setting reads far
+    // slower than this is repeated, not taken ([`race`]).
+    let mut held_s = if inside { None } else { Some(INCUMBENT_S.with(std::cell::Cell::get)).filter(|t| t.is_finite()) };
     // The incumbent's (PPL loss, sigma) vs `base`: setting 0 is the reference.
     // Earlier knobs' picks are applied, so setting 0 here already carries
     // their accumulated loss: start from it, not from zero.
@@ -901,10 +953,11 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
             // show a prefill arm's gain); quality tied or better.
             cur = s;
             cur_loss = loss.unwrap_or(cur_loss);
+            held_s = None; // taken unraced: its time is not known
             proven(cur, cur_loss.0);
             continue;
         }
-        let (tc, t) = match race(m, knob, cur, s, inside) {
+        let (tc, t, race_spread) = match race(m, knob, cur, s, inside, held_s) {
             Ok(r) => r,
             Err(e) => {
                 if trace {
@@ -914,9 +967,13 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
                 continue;
             }
         };
-        // The trade (user rule, 2026-12-19): % speed vs % quality.
+        held_s = Some(tc);
+        // The trade (user rule, 2026-12-19): % speed vs % quality. The gain
+        // must also clear the race's own spread: inside it, the faster
+        // reading may be one disturbed sample of the held setting.
         let gain = tc / t - 1.0;
-        let take = take_faster(gain, dq, SPEED_GIVEN_UP.get());
+        let proven_gain = gain > race_spread;
+        let take = proven_gain && take_faster(gain, dq, SPEED_GIVEN_UP.get());
         let trade = dq.filter(|d| *d > 0.0 && t < tc);
         if let Some(d) = trade {
             if trace {
@@ -928,7 +985,7 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
                     if take { "faster" } else { "better quality" },
                 );
             }
-            if !take && gain >= KNOB_SPEED_MARGIN {
+            if !take && proven_gain && gain >= KNOB_SPEED_MARGIN {
                 SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
             }
         }
@@ -956,6 +1013,7 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
             }
             cur = s;
             cur_loss = loss.unwrap_or(cur_loss);
+            held_s = Some(t);
             // The affected work's time is not the sample's.
             if !inside {
                 INCUMBENT_S.with(|c| c.set(t));
@@ -5040,6 +5098,88 @@ mod knob_tests {
         let mut m = Inside(Trade { s: 0, ms: [8_000, 20_000] });
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    /// One knob, exact at both settings, each setting's samples scripted
+    /// in milliseconds (the last repeats): a disturbed sample is a slow
+    /// entry in the held setting's script.
+    struct Disturbed {
+        s: usize,
+        script: [Vec<u64>; 2],
+        runs: [std::cell::Cell<usize>; 2],
+    }
+
+    impl Disturbed {
+        fn new(held: Vec<u64>, challenger: Vec<u64>) -> Self {
+            Self { s: 0, script: [held, challenger], runs: [std::cell::Cell::new(0), std::cell::Cell::new(0)] }
+        }
+    }
+
+    impl AutoModel for Disturbed {
+        fn weights_id(&self) -> String {
+            "disturbed".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            let n = self.runs[self.s].get();
+            self.runs[self.s].set(n + 1);
+            let ms = self.script[self.s][n.min(self.script[self.s].len() - 1)];
+            clock::spend(std::time::Duration::from_millis(ms));
+            Ok(Output::Logits { rows: vec![1.0, 0.0, 0.0, 1.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    /// 24 Dec 2026 replayed: the held setting reads 103 ms once against
+    /// the challenger's 63, its own time 29. One pair must not take the
+    /// challenger; the confirming pair times the held setting again.
+    #[test]
+    fn a_setting_is_not_taken_from_one_disturbed_sample() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+        // Held script: the base run, the disturbed race sample, then true.
+        let mut m = Disturbed::new(vec![29, 103, 29], vec![63]);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        assert!(m.runs[0].get() >= 3, "held setting timed again: {}", m.runs[0].get());
+    }
+
+    /// The disturbance outlasts a pair, but the held setting's own time
+    /// moved by more than the claimed gain against its last measurement:
+    /// the race repeats until it reads true again.
+    #[test]
+    fn a_held_setting_that_moved_more_than_the_gain_is_raced_again() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        INCUMBENT_S.with(|c| c.set(0.029));
+        let mut m = Disturbed::new(vec![29, 103, 103, 29], vec![63]);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+    }
+
+    /// Best samples favour the challenger by 3%, but the held setting's
+    /// own samples disagree by a third and never settle: a gain inside
+    /// the race's spread is not taken.
+    #[test]
+    fn a_gain_inside_the_races_spread_is_not_taken() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+        let mut m = Disturbed::new(vec![40, 40, 30, 41, 42], vec![29]);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        assert!((spread(&[0.029, 0.0291]) - 0.1 / 29.0).abs() < 1e-9);
+        assert_eq!(spread(&[0.029]), f64::INFINITY);
     }
 
     #[test]
