@@ -336,9 +336,11 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         let mut done = resumed.as_ref().map_or(0, |r| r.at);
         let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
         let mut recorder = reuse.map(|r| r.recorder(prompt_len, prefill_chunk_len(), &cache));
-        // Alone, in the widest pieces the model takes; with others in the
-        // batch, in the usual ones.
-        let chunk = if self.seqs.is_empty() { crate::reuse::prompt_piece(model, recorder.as_ref()) } else { prefill_chunk_len() };
+        // In the widest pieces the model takes, alone or joining others:
+        // admission is charged for that piece beside the live state
+        // (`place::prompt_bytes`), and the prefill runs whole on this
+        // thread either way, so narrower pieces would only add forwards.
+        let chunk = crate::reuse::prompt_piece(model, recorder.as_ref());
         let mut logits = None;
         while done < prompt_len {
             if abandoned() {
@@ -513,7 +515,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         }
         for (slot, seq) in self.seqs.iter().enumerate() {
             let (mut cache, mut at) = (model.new_cache(), 0);
-            for part in seq.fed.chunks(prefill_chunk_len()) {
+            for part in seq.fed.chunks(model.prompt_piece()) {
                 model.forward_advance(part, at, &mut cache, &self.device);
                 at += part.len();
             }

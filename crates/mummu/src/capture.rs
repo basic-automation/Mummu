@@ -735,7 +735,7 @@ for left in (0..TRIES).rev() {
                     *max_ctx = lock(kv).shape().1;
                     let ids: Vec<u32> = prompt_ids.iter().chain(&seen).copied().collect();
                     let (mut cache, mut at) = (model.new_cache(), 0);
-                    for part in ids.chunks(crate::decode::prefill_chunk_len()) {
+                    for part in ids.chunks(model.prompt_piece()) {
                         if placed.is_empty() || at >= prompt_len {
                             model.forward_advance(part, at, &mut cache, device);
                         } else {

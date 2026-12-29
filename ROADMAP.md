@@ -11654,6 +11654,14 @@
   whole-prompt calls gain. This waited for `claude/kept-chats`, which is on main since #253. Whether
   #235's fixed 1,024 caused OLMoE's 5.5% loss at 4,096 tokens (22,624 to 21,379 tokens/s, 25 Dec
   2026) is likely but was never confirmed by a timing.
+  29 Dec 2026: most chat drivers already took the wide piece alone (bffe200c); the rest now do. A
+  chat joining a running batch reads its prompt wide (admission already charged for that piece), a
+  picture chat does, and a kept chat whose state cannot truncate no longer caps the piece at 1,024 —
+  the recorder cuts at each kept point instead, so the same states are kept and the forwards between
+  them widen with the interval on long prompts. Recovery rebuilds read wide too. Still at 1,024: a
+  chat whose MTP drafter reads every trunk row (nothing is reserved for it reading wider ones), and
+  the reuse judge's reading. The OLMoE timing is still owed at release testing, so this stays open.
+- [ ] **Decide by timing whether LFM2.5 and OLMoE keep setting choices made on a disturbed sample.**
 - [x] **Decide by timing whether LFM2.5 and OLMoE keep setting choices made on a disturbed sample.**
   OLMoE took the integer setting on a 1.2% margin (0.72% loss) and LFM2.5 on a sample in which
   setting 2 read 28.9 ms and then 103.4 ms beside setting 3's 62.7. Integer prompts have since been
