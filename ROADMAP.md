@@ -11919,6 +11919,7 @@
   - [ ] **Hyper-connection mix, slot lookup, shared expert gate.** `nn/hyper.rs` is still a chain of
     tensor operations, the slot lookup is slice, select, clamp and cat. The shared expert is covered
     by #259 where a whole row runs framed.
+- [x] **Free the room the drafting graph takes on Qwen4-35B.** It holds 622 MB on the card (room for
     2026-12-29: the chains are fused (`nn/hyper_gpu.rs`, CUDA card only, tensor ops elsewhere and
     under reference arithmetic): grouped norm, gate tail (sigmoid, multiply, stream sum, scale) and
     combine are one launch each around the mix's three products, which stay put (their weights may
@@ -11928,7 +11929,11 @@
     saved are worth anything on Qwen4 — that trace and the card test are release testing.
 - [ ] **Free the room the drafting graph takes on Qwen4-35B.** It holds 622 MB on the card (room for
   about 260 experts) and is priced as if it ran for every token, though the recorded one-chat path
-  never calls it.
+  never calls it. (2026-12-29: the drafting part is now priced as its expert rows already were —
+  nothing until drafting is measured, then as often as it was seen to run against the busiest row,
+  crossing included — so an undrafted path gives its room to experts and the prediction stops
+  charging for it; where everything fits it still goes to the card. The 622 MB coming back on a
+  real 35B is release testing.)
 - [ ] **Share the working memory of the recording's parts.** On an older build one recording of
   about 58 parts took 645 MiB; a later one with 64 parts showed 102 MiB. Check the present figure,
   and if it is large let the parts share it so that more experts fit.
