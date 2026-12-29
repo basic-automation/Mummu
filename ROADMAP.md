@@ -6242,6 +6242,19 @@
   as stored was 0.124 off (28 December, before the rounding fixes).
 - [ ] **Tests of #204's items 4 and 5 and of the verdict key may not prove the original faults.**
   They were never run with their fixes removed (24 December). Do that once, to see each fail.
+  *(2026-12-28, still open: read against removing each fix, since nothing is built or run until
+  release testing. Item 4 (`a_rejected_two_pass_head_leaves_no_copy`) asserts the 3-bit copy is
+  held after a two-pass run and after a one-pass run between race arms, then not held after
+  `settle_head` with the knob off — a no-op settle leaves it held and fails; the copy's presence
+  is now asserted before settling too, so the freeing cannot pass vacuously. Item 5
+  (`the_reserve_of_a_tower_is_what_it_loads_as`) asserts the reserve equals what the load holds
+  and, for the f16 file, twice its stored bytes — reserving the file's own size, the original
+  fault, fails both. The verdict key was the weak one: its only test was CUDA-only and ignored,
+  so the ordinary suite never proved it. `static_verdicts_are_per_device_without_a_card` now
+  runs host against wgpu in the ordinary suite — naming the device is all the key does — and
+  with the runtime name out of `verdict_key` the two keys are one and it fails. What remains is
+  the literal thing this item asks: remove each fix once in release testing and watch each test
+  fail.)*
 - [ ] **What the review fixes never tested.** A real 16-bit image tower on a full card; the
   idle-time batch race in a live server; the attention picks of #215 on models other than Qwen; any
   speed gain from #205 (listed on 24 December).

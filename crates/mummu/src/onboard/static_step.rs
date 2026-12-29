@@ -1145,6 +1145,23 @@ mod race_tests {
         }
     }
 
+    /// The same weights on two devices are raced on each. Host against wgpu
+    /// needs no card — naming the device is all the key does — so this runs
+    /// in the ordinary suite, where the CUDA pair below never does. With the
+    /// runtime name out of [`verdict_key`] (the original fault) the two keys
+    /// are one and both assertions fail.
+    #[test]
+    fn static_verdicts_are_per_device_without_a_card() {
+        let id = format!("static-device-{}", std::process::id());
+        let [host, wgpu] = [crate::backend::cpu_device(), crate::backend::wgpu_device()].map(|d| verdict_key(&id, "", &d));
+        assert_ne!(host, wgpu, "one verdict per device, not per weights");
+        crate::persist::write(&host, "0");
+        let ledger = Ledger::of(&id, &crate::backend::cpu_device());
+        assert_eq!((saved(&host, &ledger), saved(&wgpu, &ledger)), (Some(false), None), "raced on the host says nothing about the card");
+        crate::persist::remove(&host);
+        crate::persist::remove(&wgpu);
+    }
+
     /// The same weights on two devices are raced on each.
     #[cfg(feature = "cuda")]
     #[test]
