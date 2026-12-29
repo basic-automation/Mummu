@@ -10205,12 +10205,20 @@
   so Mummu enables it on CUDA only.
 - [ ] **Delete the packed Q4 kernels once nothing but tests uses them.** Suggested 28 December after
   host-twin-gemv left auto; wait for the quiet timing of expert-size Q4 weights above.
-- [ ] **A general Winograd path for size-3 convolutions.** Rejected first for 8-bit (error grows;
+- [x] **A general Winograd path for size-3 convolutions.** Rejected first for 8-bit (error grows;
   size-3 convolutions are about 14% of Kokoro's work); then F(2,3) measured 32 dB in a numpy test,
   above the 20 dB floor. It removes at most a third of those multiplies, roughly 4% overall before
   the transform costs. The user asked for it in Mummu anyway because other models may gain. Nothing
   with that name is in the code or the commits. Done when it is a raced arm of the shared
-  convolution with parity checked; ranked last.
+  convolution with parity checked; ranked last. Done 2026-12-29: F(2,3) is an arm of the shared
+  convolution (`nn::conv::run_winograd`, `G`-transformed weights prepared beside the taps), raced
+  as the `conv-winograd` knob (direct is setting 0, the judge scores the transform rounding) and
+  offered wherever audio graphs offer their conv settings. Float only, as the rejection said: an
+  int8 conv never takes it, so a model whose convs all settle in int8 races a tie and keeps
+  direct; depthwise, strided and dilated convs stay direct, as do shapes too small for the saved
+  multiplies to outweigh the transform adds. Parity is a test against the f64 definition (odd/even
+  lengths, every padding, grouped, channel subsets; SNR asserted above 30 dB), written not run
+  under the buildout rule — whether it ever wins a race, and on which model, is release testing.
 - [ ] **Strassen-type products for very large matrices, chosen by size.** The user (11 December):
   "have mummu intelligently turn it on when it makes a difference, not a flag", with the 8-bit
   overflow solved too. Estimates: pays from about 1,000 to 2,000 square, one level saves about 12%

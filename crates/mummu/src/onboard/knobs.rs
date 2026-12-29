@@ -72,6 +72,19 @@ pub fn settings<'a>(graphs: &[&'a Graph]) -> Vec<Setting<'a>> {
             out.push(Setting { name: "host-conv-kernel", count: k.settings, set, describe: Box::new(|s| if s == 0 { "smmla".into() } else { "sdot".into() }) });
         }
     }
+    // Winograd F(2,3) for the size-3 dense convs, raced like the kernel
+    // choice: direct is setting 0 and the judge scores the transform's
+    // rounding. It only runs in float, so a graph whose convs all settle
+    // in int8 races a tie and keeps direct.
+    for g in graphs.iter().copied().filter(sites).take(1) {
+        let (k, set) = crate::flex::switches::winograd_knob(&g.host);
+        out.push(Setting {
+            name: "conv-winograd",
+            count: k.settings,
+            set,
+            describe: Box::new(|s| if s == 0 { "direct".into() } else { "Winograd F(2,3)".into() }),
+        });
+    }
     let lstms: Vec<&'a MoeLayer<BiLstm>> = lstms(graphs).collect();
     if !lstms.is_empty() {
         let known = lstms.iter().all(|l| l.stats.is_some());
@@ -447,13 +460,19 @@ mod tests {
         assert_eq!(run(&g), exact);
         for s in settings(&[&g]) {
             assert!(s.count > 1, "{}", s.name);
+            // Winograd runs in float only; these convs are int8 by now,
+            // so it changes nothing here (its parity is checked where it
+            // runs, in `nn::conv`'s tests).
+            if s.name == "conv-winograd" {
+                continue;
+            }
             (s.set)(s.count - 1);
             assert!(apart(&exact, &run(&g)) > 0.0, "{}: {} changes something", s.name, (s.describe)(s.count - 1));
             (s.set)(0);
             assert_eq!(run(&g), exact, "{}", s.name);
         }
         // ARM offers a choice of kernel on top.
-        assert_eq!(settings(&[&g]).iter().map(|s| s.name).filter(|n| *n != "host-conv-kernel").collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
+        assert_eq!(settings(&[&g]).iter().map(|s| s.name).filter(|n| *n != "host-conv-kernel").collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "conv-winograd", "lstm.prune", "lstm.low_rank"]);
     }
 
     /// One pool for the model: every sequence layer a row of it, the run
