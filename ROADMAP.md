@@ -4506,6 +4506,18 @@
       model held 15296 of 16376 MiB for the rest of the run — recorded as explicitly **not measured**
       in the new `bench/BASELINE.md` feature-set table rather than left blank, since an empty cell
       reads as "unchanged".*
+      *(2026-12-29) **The second invocation is wired; the numbers are still owed.** `tools/gates.sh`
+      is the one command the shared test run / release testing calls: it discovers the gates
+      (`parity_*`, `*_gate`, `intelligibility_*`, `budget_*`; the qwen4exp recorder excluded — it
+      writes the fixture), runs both arms to completion even if the first fails, counts fixture
+      skips per arm (`--require-fixtures` makes them fail), and prints both arms' numbers for
+      `bench/BASELINE.md`. `cuda` joined the defaults since, so the arms hold it equal and flip
+      only `fusion` (default against `--no-default-features --features vulkan-spirv,cuda`;
+      `--plain` adds the 2026-08-28 column). `mummu-bench` forwards `cuda` now and its label names
+      it — a bench "default" previously lacked what a mummu "default" had. Item stays `[ ]`:
+      nothing was built or run for this (owner rule), so both arms' current numbers, and the
+      budget rows on the second set, remain **not measured** until release testing runs the
+      script on the reference card and records them.*
 - [x] **The GPU perf gates need a VRAM precondition that reports a SKIP, not a block or a flake.**
       *(2026-08-28)* This run could not measure the GPU budget rows on the second feature set: the
       production `mummu-serve` on this box now keeps a 27B **warm-resident by design**, so the card

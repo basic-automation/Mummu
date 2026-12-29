@@ -3,6 +3,9 @@ target/
 **/*.rs.bk
 *.pdb
 
+# gate transcripts (tools/gates.sh); the numbers go in bench/BASELINE.md
+/bench/gate-runs/
+
 # model weights / caches (fetched on demand, never committed)
 /models
 *.safetensors

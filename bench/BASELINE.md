@@ -134,6 +134,19 @@ and every GPU gate prints the set it was compiled under beside its numbers —
 mislabeled measurement once: the 2026-07-11 and 07-12 "f16" rows were f32 runs wearing an f16 label,
 and nothing in the transcript said so.
 
+**Running both sets is one command since 2026-12-29: `tools/gates.sh`.** It discovers the gates
+(`parity_*`, `*_gate`, `intelligibility_*`, `budget_*` test binaries — the qwen4exp recorder
+excluded, it writes the fixture), runs each arm to completion even if the first fails, counts
+fixture skips per arm so a skip cannot read as a pass (`--require-fixtures` makes skips fail, for
+release testing), and prints both arms' `[parity...]`/`[budget...]` lines for this table.
+`cuda` has since joined mummu's defaults, so the arms hold it equal and flip only `fusion`:
+default `fusion+vulkan-spirv+cuda` against `--no-default-features --features vulkan-spirv,cuda`
+(`--plain` adds the 2026-08-28 `vulkan-spirv`-only column). `mummu-bench` now forwards `cuda` too
+and its label names it — before, a bench "default" number lacked the feature a mummu "default"
+number had. The table below is still the 2026-08-28 measurement, under the sets of its day; the
+current arms' numbers are **not measured** until the next gate run on the reference card, and the
+unmeasured budget cells stay unmeasured until then — wiring is not a measurement.
+
 | Measured 2026-08-28, burn 0.22.0-pre.3 | fusion+vulkan-spirv | vulkan-spirv |
 | --- | --- | --- |
 | GGUF parity, qwen2 Q4_K_M, max abs delta logprob vs llama.cpp | 2.6619045283301324e-1 | 2.66160628951464e-1 |

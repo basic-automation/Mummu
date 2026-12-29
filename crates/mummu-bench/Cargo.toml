@@ -8,13 +8,17 @@ repository.workspace = true
 publish = false
 
 # The GPU feature set is forwarded rather than inherited so the budget gates
-# can be run BOTH ways from one tree (`--no-default-features --features
-# vulkan-spirv` against the default). The default set below is exactly
-# mummu's own default, so every existing invocation builds unchanged.
+# can be run BOTH ways from one tree (`tools/gates.sh`: the default against
+# `--no-default-features --features vulkan-spirv,cuda`, fusion the only
+# difference). The default set below is exactly mummu's own default —
+# `cuda` included since it joined mummu's defaults; before that the bench
+# default silently lacked it, so a "default" budget number and a "default"
+# parity number were not the same build.
 [features]
-default = ["fusion", "vulkan-spirv"]
+default = ["fusion", "vulkan-spirv", "cuda"]
 fusion = ["mummu/fusion"]
 vulkan-spirv = ["mummu/vulkan-spirv"]
+cuda = ["mummu/cuda"]
 
 [dependencies]
 mummu = { path = "../mummu", default-features = false }

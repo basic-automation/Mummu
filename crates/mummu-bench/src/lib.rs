@@ -19,11 +19,18 @@ pub mod switching;
 /// number under the wrong heading without the transcript saying so.
 #[must_use]
 pub fn gpu_feature_set() -> &'static str {
-    let set = match (cfg!(feature = "fusion"), cfg!(feature = "vulkan-spirv")) {
-        (true, true) => "fusion+vulkan-spirv",
-        (true, false) => "fusion",
-        (false, true) => "vulkan-spirv",
-        (false, false) => "plain-wgsl",
+    // Every forwarded feature is named, `cuda` included: it joined mummu's
+    // defaults after this label was written, and a label that omits it
+    // cannot tell the shipping default from the 2026-08-28 recorded set.
+    let set = match (cfg!(feature = "fusion"), cfg!(feature = "vulkan-spirv"), cfg!(feature = "cuda")) {
+        (true, true, true) => "fusion+vulkan-spirv+cuda",
+        (true, true, false) => "fusion+vulkan-spirv",
+        (true, false, true) => "fusion+cuda",
+        (true, false, false) => "fusion",
+        (false, true, true) => "vulkan-spirv+cuda",
+        (false, true, false) => "vulkan-spirv",
+        (false, false, true) => "cuda",
+        (false, false, false) => "plain-wgsl",
     };
     // Positive space: the label always names a set.
     debug_assert!(!set.is_empty(), "feature-set label is never empty");
@@ -31,6 +38,10 @@ pub fn gpu_feature_set() -> &'static str {
     debug_assert!(
         cfg!(feature = "fusion") || !set.contains("fusion"),
         "label claims fusion while the feature is off"
+    );
+    debug_assert!(
+        cfg!(feature = "cuda") || !set.contains("cuda"),
+        "label claims cuda while the feature is off"
     );
     set
 }
@@ -106,6 +117,7 @@ mod tests {
         let set = gpu_feature_set();
         assert_eq!(set.contains("fusion"), cfg!(feature = "fusion"));
         assert_eq!(set.contains("vulkan-spirv"), cfg!(feature = "vulkan-spirv"));
+        assert_eq!(set.contains("cuda"), cfg!(feature = "cuda"));
         assert_ne!(set, "");
     }
 

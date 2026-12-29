@@ -90,8 +90,9 @@ async fn olmoe_moe_cpu_decode_stays_inside_its_budget() {
     let text = tok.decode(&out, true).expect("decode");
 
     eprintln!(
-        "[budget/moe] OLMoE-1B-7B load {load_secs:.1}s (budget {LOAD_BUDGET_SECS}), \
-         decode {secs_per_token:.2} s/token (budget {DECODE_BUDGET_SECS_PER_TOKEN}); text: {text:?}"
+        "[budget/moe/{}] OLMoE-1B-7B load {load_secs:.1}s (budget {LOAD_BUDGET_SECS}), \
+         decode {secs_per_token:.2} s/token (budget {DECODE_BUDGET_SECS_PER_TOKEN}); text: {text:?}",
+        mummu_bench::gpu_feature_set()
     );
     assert!(
         text.contains('4') || text.to_lowercase().contains("four"),
