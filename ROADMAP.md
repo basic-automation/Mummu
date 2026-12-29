@@ -10738,9 +10738,13 @@
     and the placement timings at release testing and confirm Q8 now beats f32 by its byte ratio.
 - [ ] **Saved picks for packed Q4 weights predate the 36 times faster exact row.** They stay valid
   but may not be the fastest; race them again when the cache version next moves.
-- [ ] **A gain is booked as a gain in the quality ledger.** Only the f16 cache's entry is cut at
+- [x] **A gain is booked as a gain in the quality ledger.** Only the f16 cache's entry is cut at
   zero. If that choice is undone later the total can pass 3%. A small correction in auto, no speed
-  effect.
+  effect. (2026-12-29: every entry is cut at zero where it is booked, in `Ledger::debit` — knobs,
+  levels, placement, captured step and acceptance alike, as the f16 cache already was — and a gain
+  an older build saved below zero is read as no entry, so it stops crediting the others. Judging
+  is unchanged: a gain beyond one sigma still counts there, it just buys the other choices nothing.
+  Test written, not run: `a_gain_is_entered_at_zero`.)
 - [ ] **Windows machines cannot start from another machine's tune.** Nothing tells Mummu what the
   processor is there. Add name and core types from the registry, and a run on Windows.
 - [ ] **qwen2.5 was tuned twice on the processor (24 December).** 420 s, then 217 s at the next

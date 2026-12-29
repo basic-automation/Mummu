@@ -194,7 +194,8 @@ pub const RESOLVED_SIGMA: f64 = QUALITY_BUDGET / 3.0;
 /// that does not resolve the budget ([`RESOLVED_SIGMA`]). A tie is charged
 /// too: sigma decides who wins, not whether something was lost, and ties
 /// charged nothing add up to a loss nobody counted. A gain counts only
-/// beyond one sigma.
+/// beyond one sigma, and only in the judging: the ledger enters it at zero
+/// ([`crate::ledger`]), so no other choice spends against it.
 #[must_use]
 pub fn charged((loss, sigma): (f64, f64)) -> f64 {
     if sigma > RESOLVED_SIGMA {
