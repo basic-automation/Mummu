@@ -11834,9 +11834,17 @@
   round differently (LFM2.5: 3 different first rows of output, one per combination of attention and
   route pick). Within the quality budget, but not repeatable from one start to the next. Decide
   whether a saved tune should freeze every pick that changes rounding.
-- [ ] **Experts alone against grouped experts is exact on the processor only.** On the card the
+- [x] **Experts alone against grouped experts is exact on the processor only.** On the card the
   tiles of the matrix product differ, so the two agree only to rounding (noted 12 Dec 2026). Either
-  state the tolerance in a card test or accept the difference as a rule.
+  state the tolerance in a card test or accept the difference as a rule. (2026-12-29: both. The
+  rule is stated where exactness was claimed without qualification — `ExpertPool::run_seq`, the
+  layer-onboarding docs and `Conv::forward_channels` now say exact on the processor, rounding on a
+  card — and the tolerances are stated in card tests: sequence experts in
+  `gpu_experts_alone_agree_with_grouped_to_rounding` (twice the f16-factor bound over ci·k
+  products; a projection stays exact, its executor slices the whole call), routed experts already
+  in `gpu_moe_tiles_are_the_experts_one_by_one` (1e-3 of peak, summed from f16) and
+  `gpu_moe_routed_matches_per_expert` (1e-4 of scale). The card tests are written, not run here;
+  they run at release testing.)
 - [ ] **Quality of card kernels on the 35B files after #236, #245 and #259.** One chunk of
   Qwen3.6-35B gave perplexity 4.031 framed, 4.067 separate, 4.066 ordinary, with 1,056 framed
   launches counted. That is the only run in which framed kernels really worked on a 35B file. Four
