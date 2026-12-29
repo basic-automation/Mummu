@@ -60,6 +60,27 @@ pub fn band_mask(t: usize, past: usize, window: Option<usize>, device: &Device) 
         .reshape([1, 1, t, kcols])
 }
 
+/// Additive key-padding mask `[b, 1, 1, t]` for right-padded rows: row
+/// `i` holds `lens[i]` real tokens, and the padding past them gets the
+/// same large negative [`band_mask`] gives a future key, so no query of
+/// the row attends to it. Added to a band mask it is the whole mask of a
+/// padded batch (positions are shared: a real token sits at the index it
+/// would sit at alone).
+///
+/// # Panics
+///
+/// Panics if `lens` is empty, a length is 0, or a length exceeds `t`.
+#[must_use]
+pub fn key_padding_mask(lens: &[usize], t: usize, device: &Device) -> Tensor<4> {
+    assert!(!lens.is_empty() && lens.iter().all(|&n| (1..=t).contains(&n)), "key_padding_mask: lengths {lens:?} for t={t}");
+    let mut m = vec![0f32; lens.len() * t];
+    for (i, &n) in lens.iter().enumerate() {
+        m[i * t + n..(i + 1) * t].fill(-1e4);
+    }
+    let dtype = crate::backend::float_dtype(device);
+    Tensor::<2>::from_data(TensorData::new(m, [lens.len(), t]), (device, dtype)).reshape([lens.len(), 1, 1, t])
+}
+
 /// Which keys a row of queries sees, and what is done to its scores.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sight {
@@ -1394,6 +1415,20 @@ mod tests {
                 .iter()
                 .all(|&x| x == 0.0)
         );
+    }
+
+    #[test]
+    fn key_padding_mask_covers_only_the_padding() {
+        let device = crate::backend::cpu_device();
+        let m = key_padding_mask(&[2, 4, 1], 4, &device);
+        assert_eq!(m.dims(), [3, 1, 1, 4]);
+        let v = m.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(v, vec![0.0, 0.0, -1e4, -1e4, 0.0, 0.0, 0.0, 0.0, 0.0, -1e4, -1e4, -1e4]);
+        // With the band mask: a real query sees its real past, nothing else.
+        let both = band_mask(4, 0, None, &device).add(key_padding_mask(&[2], 4, &device));
+        let v = both.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(&v[..4], &[0.0, -1e4, -2e4, -2e4]);
+        assert_eq!(&v[4..8], &[0.0, 0.0, -2e4, -2e4]);
     }
 
     #[test]

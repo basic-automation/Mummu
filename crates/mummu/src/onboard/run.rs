@@ -174,26 +174,47 @@ pub(super) struct Positions {
     /// A QSA indexer's kept-cell mask for the NEXT attention node (taken
     /// by it, replacing `mask`).
     sparse: Option<Tensor<4>>,
+    /// A padded batch ([`Graph::hidden_batch`]): the right-padded rows'
+    /// ids flat, their count and width, and the key-padding mask every
+    /// attention node adds to its own. `None`: one sequence, as ever.
+    pad: Option<Pad>,
+}
+
+/// [`Positions::pad`]: `b` rows of `t` ids, right-padded by repeating
+/// each row's last token (a row that exists in the table; masked out as
+/// a key, and nobody pools it).
+#[derive(Clone)]
+pub(super) struct Pad {
+    ids: Vec<i32>,
+    b: usize,
+    t: usize,
+    mask: Tensor<4>,
 }
 
 impl Positions {
     const fn none() -> Self {
-        Self { tables: Vec::new(), masks: Vec::new(), sparse: None }
+        Self { tables: Vec::new(), masks: Vec::new(), sparse: None, pad: None }
     }
 
     /// The mask of `t` tokens after `past` through `window`. A single-token
-    /// step attends to every key it is given: no mask.
+    /// step attends to every key it is given: no mask. A padded batch's
+    /// mask is the band and the key-padding mask together.
     fn mask(&mut self, t: usize, past: usize, window: Option<usize>, device: &Device) -> Option<Tensor<4>> {
         if t < 2 {
             return None;
         }
         let of = crate::nn::in_reach(t, past, window);
-        if let Some((_, m)) = self.masks.iter().find(|(k, _)| *k == of) {
-            return Some(m.clone());
-        }
-        let m = crate::nn::band_mask(t, of.0, of.1, device);
-        self.masks.push((of, m.clone()));
-        Some(m)
+        let band = if let Some((_, m)) = self.masks.iter().find(|(k, _)| *k == of) {
+            m.clone()
+        } else {
+            let m = crate::nn::band_mask(t, of.0, of.1, device);
+            self.masks.push((of, m.clone()));
+            m
+        };
+        Some(match &self.pad {
+            None => band,
+            Some(p) => band.add(p.mask.clone().to_device(device)),
+        })
     }
 
     fn get(&mut self, rope: &super::ir::Rope, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
@@ -826,7 +847,7 @@ impl Graph {
         let end = span.end;
         // Where the rows nobody reads end, and what of them goes on.
         let tail = match cx {
-            Exec::Dynamic { ids, side: [], .. } if ids.len() > 1 && !super::teacher::active() && diag.seen.is_none() && !diag.whole => match until {
+            Exec::Dynamic { ids, pos, side: [], .. } if ids.len() > 1 && pos.pad.is_none() && !super::teacher::active() && diag.seen.is_none() && !diag.whole => match until {
                 Until::State => self.tail(),
                 Until::Logits if !crate::models::AllRows::active() => self.tail(),
                 _ => None,
@@ -949,7 +970,9 @@ impl Graph {
                         let r = rope.as_ref().expect("causal attention carries its RoPE");
                         let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
                         let sparse = pos.sparse.take();
-                        let causal_mask = sparse.is_none();
+                        // A padded batch's mask is no plain causal mask: the
+                        // fused kernel must not apply causality in its place.
+                        let causal_mask = sparse.is_none() && pos.pad.is_none();
                         let mask = sparse.or_else(|| pos.mask(ids.len(), *past, *window, device));
                         let (cos, sin, mask) = if nd == device {
                             (cos, sin, mask)
@@ -1013,6 +1036,10 @@ impl Graph {
                     (AttnKind::Borrowed, Exec::Static { steps, st, .. }) => {
                         let (store, kv) = st.kv_layer(*state);
                         attn.forward_static_borrowed(arg(0), *shape, &steps.steps[store], kv)
+                    }
+                    (AttnKind::Bidirectional, Exec::Dynamic { pos, .. }) => {
+                        let mask = pos.pad.as_ref().map(|p| p.mask.clone().to_device(nd));
+                        attn.forward_bidirectional(arg(0), *shape, mask.as_ref())
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
                     (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
@@ -1604,6 +1631,76 @@ impl Graph {
             Ok(_) => unreachable!("Until::Hidden never returns logits"),
         }
     }
+
+    /// Can several sequences go through together, right-padded, in one
+    /// forward ([`Self::hidden_batch`])? Only a graph whose every node is
+    /// per-row or attention over masked keys: an embedder's or reranker's
+    /// trunk. A recurrence (delta, short conv, PLE), a borrowed or cross
+    /// attention, a sparse indexer, a voice block — anything whose rows
+    /// are not independent — refuses, and its caller runs batch-1.
+    #[must_use]
+    pub fn batches(&self) -> bool {
+        self.modality != Modality::FeatureEncoder
+            && self.state.iter().all(|k| *k == StateKind::Kv)
+            && self.nodes.iter().all(|n| match &n.block {
+                Block::Embed(_)
+                | Block::PosEmbed { .. }
+                | Block::RmsNorm(_)
+                | Block::LayerNorm(_)
+                | Block::Linear(_)
+                | Block::Rotate { .. }
+                | Block::Experts(_)
+                | Block::Route(_)
+                | Block::Add
+                | Block::Div
+                | Block::Act(_)
+                | Block::Scale(_)
+                | Block::Narrow { .. }
+                | Block::Head(_) => true,
+                Block::Attn { kind, .. } => matches!(kind, AttnKind::Causal | AttnKind::Bidirectional),
+                _ => false,
+            })
+    }
+
+    /// The final hidden states of `rows` in one padded forward:
+    /// `[rows.len(), t, hidden]`, `t` the longest row, shorter rows
+    /// right-padded (masked as keys; their pad positions' states are
+    /// nobody's). A real token sits at the position it would sit at
+    /// alone, so a row's real states are its batch-1 states. `None`
+    /// when [`Self::batches`] refuses — the caller runs each row alone.
+    ///
+    /// One shot, no chunking: the caller bounds `rows.len() * t`.
+    ///
+    /// # Panics
+    /// An empty row.
+    #[must_use]
+    pub fn hidden_batch(&self, rows: &[&[u32]], device: &Device) -> Option<Tensor<3>> {
+        if rows.len() < 2 || !self.batches() {
+            return None;
+        }
+        assert!(rows.iter().all(|r| !r.is_empty()), "hidden_batch: empty row");
+        let (b, t) = (rows.len(), rows.iter().map(|r| r.len()).max().expect("rows"));
+        let lens: Vec<usize> = rows.iter().map(|r| r.len()).collect();
+        let mut ids = Vec::with_capacity(b * t);
+        for r in rows {
+            ids.extend(r.iter().map(|&i| i32::try_from(i).expect("token id fits i32")));
+            ids.resize(ids.len() + (t - r.len()), *ids.last().expect("row"));
+        }
+        // The walk reads `ids.len()` as the width: the first row, padded.
+        let first: Vec<u32> = ids[..t].iter().map(|&i| u32::try_from(i).expect("token id")).collect();
+        let mut cache = self.fresh_cache();
+        let pad = Pad { ids, b, t, mask: crate::nn::key_padding_mask(&lens, t, device) };
+        let out = self.on_pool(b * t, device, || {
+            crate::flex::switches::scoped(Some(Arc::clone(&self.host)), || {
+                let mut cx = Exec::Dynamic { ids: &first, past: 0, cache: &mut cache, pos: Positions { pad: Some(pad), ..Positions::none() }, embeds: None, side: &[] };
+                self.walk(&mut cx, device, &Until::Hidden)
+            })
+        });
+        match out {
+            Err(h) => Some(h),
+            Ok(_) => unreachable!("Until::Hidden never returns logits"),
+        }
+    }
 }
 
 impl Graph {
@@ -1784,6 +1881,10 @@ impl Drop for WithoutExperts {
 /// The run's token ids `[b, t]` on `device`.
 fn token_ids(cx: &Exec<'_>, device: &Device) -> Tensor<2, Int> {
     match cx {
+        Exec::Dynamic { pos, .. } if pos.pad.is_some() => {
+            let p = pos.pad.as_ref().expect("matched Some");
+            Tensor::<2, Int>::from_data(TensorData::new(p.ids.clone(), [p.b, p.t]), (device, crate::backend::int_dtype(device)))
+        }
         Exec::Dynamic { ids, .. } => {
             let t = ids.len();
             let ids: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();

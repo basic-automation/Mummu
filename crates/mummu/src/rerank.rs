@@ -420,9 +420,12 @@ impl Reranker {
     }
 
     /// Score every document against `query`, most relevant first (ties keep
-    /// the caller's order). `on_scored` sees each score as it lands and may
-    /// stop the pass early with `Break` — a cancelled request should not
-    /// keep the device busy for the rest of the list.
+    /// the caller's order). Pairs go through the trunk in padded batches
+    /// ([`pool::pooled_batch`]) where the graph batches, each alone where
+    /// it does not; a pair's score is its [`Self::score`] either way.
+    /// `on_scored` sees each score as its batch lands and may stop the
+    /// pass early with `Break` — a cancelled request should not keep the
+    /// device busy for the rest of the list.
     ///
     /// # Errors
     ///
@@ -435,22 +438,63 @@ impl Reranker {
         device: &Device,
         mut on_scored: impl FnMut(&Score) -> std::ops::ControlFlow<()> + Send,
     ) -> Result<Vec<Score>, String> {
+        let mut rows = Vec::with_capacity(documents.len());
+        for doc in documents {
+            rows.push(self.prompt_ids(query, doc.as_ref(), instruction)?.0);
+        }
+        let lens: Vec<usize> = rows.iter().map(Vec::len).collect();
         let mut out = Vec::with_capacity(documents.len());
-        for (index, doc) in documents.iter().enumerate() {
-            let (relevance, tokens) = self.score(query, doc.as_ref(), instruction, device).await?;
-            let s = Score {
-                index,
-                relevance,
-                tokens,
-            };
-            let flow = on_scored(&s);
-            out.push(s);
+        // Planned batches are the cancellation grain: `on_scored` is
+        // asked between them, in the caller's order within each.
+        for batch in pool::plan_batches(&lens, pool::BATCH_TOKENS) {
+            let group: Vec<&[u32]> = batch.iter().map(|&i| rows[i].as_slice()).collect();
+            let relevances = self.score_rows(&group, device).await?;
+            let mut flow = std::ops::ControlFlow::Continue(());
+            for (&index, relevance) in batch.iter().zip(relevances) {
+                let s = Score { index, relevance, tokens: lens[index] };
+                if flow.is_continue() {
+                    flow = on_scored(&s);
+                }
+                out.push(s);
+            }
             if flow.is_break() {
                 break;
             }
         }
         sort_by_relevance(&mut out);
         Ok(out)
+    }
+
+    /// `P(yes)` for every pair in `rows`, in order: one padded batch's
+    /// last-token states through the head.
+    async fn score_rows(&self, rows: &[&[u32]], device: &Device) -> Result<Vec<f32>, String> {
+        let hidden = pool::pooled_batch(&self.lm, rows, Pooling::LastToken, device);
+        let width = hidden.dims()[1];
+        let read = match &self.head {
+            Head::Vocabulary { yes, no } => self.lm.head_rows(hidden, &[*no, *yes], device),
+            Head::Labels { .. } => hidden,
+        };
+        let read = read
+            .into_data_async()
+            .await
+            .map_err(|e| format!("rerank readback: {e:?}"))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("rerank readback: {e:?}"))?;
+        let stride = match &self.head {
+            Head::Vocabulary { .. } => 2,
+            Head::Labels { .. } => width,
+        };
+        Ok(read
+            .chunks_exact(stride)
+            .map(|row| match &self.head {
+                Head::Vocabulary { .. } => share(row, 1),
+                Head::Labels { rows: weights, bias, yes } => {
+                    let one = |(w, b): (&[f32], &f32)| w.iter().zip(row).map(|(w, x)| w * x).sum::<f32>() + b;
+                    share(&weights.chunks(width).zip(bias).map(one).collect::<Vec<_>>(), *yes)
+                }
+            })
+            .collect())
     }
 }
 
