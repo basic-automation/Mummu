@@ -8328,13 +8328,25 @@
   drafting layer over the same `MtpInput` block. The loader reads `nextn` and `mtp.*` names since
   #168; check that one builder remains, and test a dense-trunk Qwen3.5 drafting layer converted to
   experts on real weights, which was never done (the only real file here has none).
-- [ ] **Kokoro parts still beside the shared expert path.** Noted 12 Dec 2026 when its layers became
+- [x] **Kokoro parts still beside the shared expert path.** Noted 12 Dec 2026 when its layers became
   experts. The spectral transforms are fixed bases, not learned layers, and stay outside on purpose.
   Only the forward direction of an LSTM keeps exact state across streamed pieces (the reverse one
   reads back to front); the frame mask per piece was missing on the full-precision expert path; each
   layer had its own pool instead of one for the model. Check against the converted-file loader of
   #270 which of these remain. Splitting an LSTM's gates into finer experts, and clustering by what
   runs together with an always-on expert, were parked.
+  *(2026-12-29, checked against the converted-file loader: the spectral transforms stay outside on
+  purpose (fixed bases, `Block::Stft`/`Istft`, the host excitation); the forward LSTM's exact carried
+  state stands and the reverse direction still cannot stream, which is inherent. The frame mask is on
+  the full-precision path everywhere a router may leave units out — styled blocks, stacks, the text
+  convs, `asr_res`, both LSTM directions — and the one part whose router was never run, a split
+  `F0_conv`/`N_conv` widened past one channel (such a file was refused at build despite `check_split`
+  asking its router), now runs masked like `asr_res`. Each layer no longer has its own pool:
+  `knobs::unify_pools` gathers every sequence layer of the three graphs into one pool for the model, a
+  row a layer, at load; a conv rebuilt at another expert count replaces its row in that pool
+  (`ExpertPool::replace_row`) instead of leaving for a pool of its own whose keep fraction then parted
+  from the model's. The text encoder's routed rows keep their routed pool. Splitting LSTM gates and
+  clustering stay parked. Tests written, not run; real-file parity is release testing.)*
 - [ ] **A possible panic when a later style stack drops int8.** `onboard/styled.rs` around line 287
   may panic if int8 is dropped for a later stack but kept for the first one (found by reading on 28
   Dec 2026, older code, not confirmed). Write the case as a test, then fix or close.

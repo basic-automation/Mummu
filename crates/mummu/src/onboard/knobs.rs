@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::ir::{Block, Graph};
-use super::layers::MoeLayer;
+use super::layers::{MoeLayer, Pooled};
 use super::styled::{GATE_QUANTILES, ResStack, StackCalib, Stacks, TEAL_SPARSITY};
 use crate::auto::{AutoModel, Knob, Output, QuantSite};
 use crate::nn::ExpertPool;
@@ -95,22 +95,59 @@ pub fn settings<'a>(graphs: &[&'a Graph]) -> Vec<Setting<'a>> {
     out
 }
 
-/// The expert pools of every layer that is one: `graphs`' feed-forward rows
-/// are not among them.
+/// The expert pools of every layer that is one, each once: `graphs`'
+/// feed-forward rows are not among them.
 #[must_use]
 pub fn pools(graphs: &[&Graph]) -> Vec<Arc<ExpertPool>> {
     let mut out: Vec<Arc<ExpertPool>> = Vec::new();
+    let mut push = |p: &Arc<ExpertPool>| {
+        if !out.iter().any(|q| Arc::ptr_eq(q, p)) {
+            out.push(Arc::clone(p));
+        }
+    };
     for n in graphs.iter().flat_map(|g| &g.nodes) {
         match &n.block {
-            Block::Linear(l) | Block::AdaIn(l) | Block::AdaNorm(l) => out.push(Arc::clone(l.pool())),
-            Block::Conv { layer, .. } => out.push(Arc::clone(layer.pool())),
-            Block::ConvT(l) => out.push(Arc::clone(l.pool())),
-            Block::Lstm { layer, .. } => out.push(Arc::clone(layer.pool())),
-            Block::Stacks(s) => out.extend(s.stacks.iter().flat_map(ResStack::pools).cloned()),
+            Block::Linear(l) | Block::AdaIn(l) | Block::AdaNorm(l) => push(l.pool()),
+            Block::Conv { layer, .. } => push(layer.pool()),
+            Block::ConvT(l) => push(l.pool()),
+            Block::Lstm { layer, .. } => push(layer.pool()),
+            Block::Gated { fc, .. } => push(fc.pool()),
+            Block::Stacks(s) => s.stacks.iter().flat_map(ResStack::pools).for_each(&mut push),
             _ => {}
         }
     }
     out
+}
+
+/// Gather every sequence layer of `graphs` into one [`ExpertPool`], a row
+/// a layer, and return it: one pool for the model, as a routed model's
+/// layers already share theirs, instead of a pool a layer whose settings
+/// (the keep fraction above all) then have to be kept in step by hand —
+/// and silently part when a layer is rebuilt into a pool of its own. The
+/// routed feed-forward rows of a text graph keep their own pool: their
+/// placement and knobs are the routed path's.
+pub fn unify_pools(graphs: &mut [&mut Graph]) -> Arc<ExpertPool> {
+    let mut layers: Vec<&mut dyn Pooled> = Vec::new();
+    for n in graphs.iter_mut().flat_map(|g| &mut g.nodes) {
+        match &mut n.block {
+            Block::Linear(l) | Block::AdaIn(l) | Block::AdaNorm(l) => layers.push(l),
+            Block::Conv { layer, .. } => layers.push(layer),
+            Block::ConvT(l) => layers.push(l),
+            Block::Lstm { layer, .. } => layers.push(layer),
+            Block::Stacks(s) => {
+                for r in &mut s.stacks {
+                    layers.extend(r.layers_mut());
+                }
+            }
+            Block::Gated { fc, .. } => layers.push(fc),
+            _ => {}
+        }
+    }
+    let pool = Arc::new(ExpertPool::new(layers.iter().map(|l| l.experts()).collect()));
+    for (row, l) in layers.into_iter().enumerate() {
+        l.set_pool(Arc::clone(&pool), row);
+    }
+    pool
 }
 
 /// The convs that can run in int8, those of one number together.
@@ -417,5 +454,34 @@ mod tests {
         }
         // ARM offers a choice of kernel on top.
         assert_eq!(settings(&[&g]).iter().map(|s| s.name).filter(|n| *n != "host-conv-kernel").collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
+    }
+
+    /// One pool for the model: every sequence layer a row of it, the run
+    /// unchanged, and a layer rebuilt at another expert count (int8 lane
+    /// groups for float channels) stays in it instead of leaving for a
+    /// pool of its own whose settings then part from the model's.
+    #[test]
+    fn every_layer_shares_one_pool() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = graph();
+        let before = run(&g);
+        assert!(pools(&[&g]).len() > 1, "a pool a layer to begin with");
+        let pool = unify_pools(&mut [&mut g]);
+        let gathered = pools(&[&g]);
+        assert_eq!(gathered.len(), 1, "one pool for the model");
+        assert!(Arc::ptr_eq(&gathered[0], &pool));
+        // Two LSTMs, the conv, and each stack's two layers of two convs
+        // and two norms.
+        assert_eq!(pool.num_layers(), 2 + 1 + 2 * 2 * 4);
+        assert_eq!(run(&g), before, "gathering changes no arithmetic");
+        for (_, site) in sites([&mut g]) {
+            site.quantise(None).unwrap();
+        }
+        assert_eq!(pools(&[&g]).len(), 1, "rebuilt layers stay in the one pool");
+        assert!(Arc::ptr_eq(&pools(&[&g])[0], &pool));
+        pool.set_keep_fraction(0.5);
+        assert_eq!(pool.keep_fraction(), 0.5);
+        let _ = run(&g);
+        pool.set_keep_fraction(1.0);
     }
 }

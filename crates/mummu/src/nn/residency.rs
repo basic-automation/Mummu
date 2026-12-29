@@ -800,12 +800,16 @@ impl ExpertPool {
         let seen = std::mem::take(&mut *self.card_uses.lock().unwrap_or_else(PoisonError::into_inner));
         for (layer, (counts, tokens)) in seen {
             let counts = counts.into_data().convert::<i64>().try_into_vec::<i64>().expect("the counts read back");
-            for (h, n) in self.hits[layer].iter().zip(counts) {
-                h.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+            for (e, n) in counts.into_iter().enumerate() {
+                self.hits_add(layer, e, u64::try_from(n).unwrap_or(0));
             }
             self.counted[layer].fetch_add(tokens, Ordering::Relaxed);
         }
-        let runs = self.hits.iter().map(|l| l.iter().map(|h| h.swap(0, Ordering::Relaxed)).collect()).collect();
+        let runs = self
+            .hits
+            .iter()
+            .map(|l| l.read().unwrap_or_else(PoisonError::into_inner).iter().map(|h| h.swap(0, Ordering::Relaxed)).collect())
+            .collect();
         (runs, self.counted.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect())
     }
 
