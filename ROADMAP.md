@@ -10597,6 +10597,15 @@
   a loaded machine and 4 to 12 s for 94 tokens; the recurrent part is not the cause. Find what those
   products do. Q8_0 from files has fast kernels since #272, so check whether the old format is still
   used at all.
+  - 29 December: found. The old format is still used (the pack's Q8 level, the float-linears and
+    k-quant precision knobs' Q8 settings, the onboard repack), and it had a host kernel — the i8-slab
+    loops in `nn/packed_gemv.rs` — but they were plain functions, compiled for the baseline (SSE2, no
+    FMA) while every other host kernel dispatches through `flex::elementwise::simd!` and the f32
+    product runs a dispatched GEMM. A quarter of the bytes at 4-wide mul/add is the 6.6 against 7.0.
+    (Q4's 1.3 was the packed twin, off since 28 December; Q4 on the host took the same i8 loops.)
+    All five i8 chunk kernels (GEMV, GEMM, row-batched, both ternary forms) now dispatch the same
+    way, arithmetic unchanged bit for bit. Left open for the timing: rerun `examples/q8-cpu-probe.rs`
+    and the placement timings at release testing and confirm Q8 now beats f32 by its byte ratio.
 - [ ] **Saved picks for packed Q4 weights predate the 36 times faster exact row.** They stay valid
   but may not be the fastest; race them again when the cache version next moves.
 - [ ] **A gain is booked as a gain in the quality ledger.** Only the f16 cache's entry is cut at

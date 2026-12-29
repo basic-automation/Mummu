@@ -1251,46 +1251,58 @@ mod flex_impl {
     use burn::tensor::quantization::QuantValue;
     use burn_flex::FlexTensor;
 
+    use crate::flex::elementwise::simd;
+
     /// The i8-slab GEMV over one activation row — the pre-VNNI baseline,
     /// kept as the fallback for non-Q4S weights and as the GEMM's per-row
     /// fallback. Rayon par-chunks: persistent pool threads (a scope-spawn
     /// per call measured its cost — mlp stayed at f32-slab speed), each
     /// owning a disjoint 32-aligned output range and walking every k. The
     /// k-inner loop is written so LLVM vectorizes the i8-widen + FMA.
+    ///
+    /// The chunk kernel goes through [`simd!`] like every other host kernel:
+    /// these loops were plain functions, so they compiled for the baseline
+    /// (SSE2, no FMA) while the f32 product they replace runs a dispatched
+    /// GEMM — a Q8 weight streamed a quarter of the bytes and still timed
+    /// 6.6 ms against f32's 7.0 for one feed-forward layer (22 December,
+    /// roadmap M-598). The dispatch changes no arithmetic: per element the
+    /// product `x[k]·scale` times the value, added in k order, so the
+    /// result stays bit-identical to the dequantize-then-matmul reference.
     fn i8_gemv(xs: &[f32], wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
         use rayon::prelude::*;
-        // Columns per register tile: two blocks, one 64-byte line of i8.
-        const TILE: usize = 64;
         let blocks = n / 32;
         let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4).next_multiple_of(2);
         out.par_chunks_mut(chunk_blocks * 32)
             .enumerate()
-            .for_each(|(t, chunk)| {
-                let c0 = t * chunk_blocks * 32;
-                // Each tile accumulates in registers over every k (the
-                // weight column tile streams once, the output is written
-                // once). Per element the arithmetic is unchanged — the
-                // product `x[k]·scale` times the value, added in k order —
-                // so the result is bit-identical to the plain loop and to
-                // the dequantize-then-matmul reference's per-k rounding.
-                for (ti, tile) in chunk.chunks_mut(TILE).enumerate() {
-                    let w = tile.len();
-                    let col = c0 + ti * TILE;
-                    let mut acc = [0f32; TILE];
-                    for k in 0..k_len {
-                        let xk = xs[k];
-                        let row = &wq[k * n + col..k * n + col + w];
-                        let srow = &scales[k * blocks + col / 32..];
-                        for (b, (src, dst)) in row.chunks_exact(32).zip(acc.chunks_exact_mut(32)).enumerate() {
-                            let xs_s = xk * srow[b];
-                            for j in 0..32 {
-                                dst[j] += xs_s * f32::from(src[j]);
-                            }
+            .for_each(|(t, chunk)| i8_gemv_chunk(xs, wq, scales, k_len, n, t * chunk_blocks * 32, chunk));
+    }
+
+    simd! {
+        /// One thread's output range of [`i8_gemv`], starting at column `c0`.
+        /// Each 64-column tile accumulates in registers over every k (the
+        /// weight column tile streams once, the output is written once).
+        fn i8_gemv_chunk(xs: &[f32], wq: &[i8], scales: &[f32], k_len: usize, n: usize, c0: usize, chunk: &mut [f32]) {
+            // Columns per register tile: two blocks, one 64-byte line of i8.
+            const TILE: usize = 64;
+            let blocks = n / 32;
+            for (ti, tile) in chunk.chunks_mut(TILE).enumerate() {
+                let w = tile.len();
+                let col = c0 + ti * TILE;
+                let mut acc = [0f32; TILE];
+                for k in 0..k_len {
+                    let xk = xs[k];
+                    let row = &wq[k * n + col..k * n + col + w];
+                    let srow = &scales[k * blocks + col / 32..];
+                    for (b, (src, dst)) in row.chunks_exact(32).zip(acc.chunks_exact_mut(32)).enumerate() {
+                        let xs_s = xk * srow[b];
+                        for j in 0..32 {
+                            dst[j] += xs_s * f32::from(src[j]);
                         }
                     }
-                    tile.copy_from_slice(&acc[..w]);
                 }
-            });
+                tile.copy_from_slice(&acc[..w]);
+            }
+        }
     }
 
     /// [`i8_gemv`] for `m` rows at once: each thread owns a column range,
@@ -1301,14 +1313,19 @@ mod flex_impl {
     /// arithmetic and its k order are [`i8_gemv`]'s: bit-identical rows.
     fn i8_gemm(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
         use rayon::prelude::*;
-        const TILE: usize = 64;
-        const ROWS: usize = 4;
-        let blocks = n / 32;
-        let tiles = n.div_ceil(TILE);
+        let tiles = n.div_ceil(64);
         // One task per column tile; each writes its own columns of `out`.
         let out_ptr = out.as_mut_ptr() as usize;
-        (0..tiles).into_par_iter().for_each(|t| {
-            let col = t * TILE;
+        (0..tiles).into_par_iter().for_each(|t| i8_gemm_tile(xs, m, wq, scales, k_len, n, t * 64, out_ptr));
+    }
+
+    simd! {
+        /// One 64-column tile of [`i8_gemm`], at column `col`, writing its
+        /// columns of every row through `out_ptr` (the `out` slice's base).
+        fn i8_gemm_tile(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, col: usize, out_ptr: usize) {
+            const TILE: usize = 64;
+            const ROWS: usize = 4;
+            let blocks = n / 32;
             let w = TILE.min(n - col);
             for r0 in (0..m).step_by(ROWS) {
                 let rows = ROWS.min(m - r0);
@@ -1357,7 +1374,7 @@ mod flex_impl {
                     dst.copy_from_slice(&acc[r][..w]);
                 }
             }
-        });
+        }
     }
 
     /// The i8-slab GEMV for the K-axis ternary layout (`super::is_kblock`):
@@ -1374,8 +1391,14 @@ mod flex_impl {
     ) {
         use rayon::prelude::*;
         let cols = n.div_ceil(rayon::current_num_threads().max(1)).max(128);
-        out.par_chunks_mut(cols).enumerate().for_each(|(t, chunk)| {
-            let c0 = t * cols;
+        out.par_chunks_mut(cols)
+            .enumerate()
+            .for_each(|(t, chunk)| i8_gemv_kblock_chunk(xs, wq, scales, k_len, n, t * cols, chunk));
+    }
+
+    simd! {
+        /// One thread's output range of [`i8_gemv_kblock`], at column `c0`.
+        fn i8_gemv_kblock_chunk(xs: &[f32], wq: &[i8], scales: &[f32], k_len: usize, n: usize, c0: usize, chunk: &mut [f32]) {
             let w = chunk.len();
             for k in 0..k_len {
                 let xk = xs[k];
@@ -1387,7 +1410,7 @@ mod flex_impl {
                     chunk[j] += prod;
                 }
             }
-        });
+        }
     }
 
     #[cfg(test)]
@@ -1416,6 +1439,36 @@ mod flex_impl {
                 assert_eq!(a, b, "k-block scales, m = {m}");
             }
         }
+
+        /// The dispatched chunk kernels ([`super::i8_gemv`], [`super::i8_gemm`])
+        /// keep the plain loop's arithmetic bit for bit — wider vectors, the
+        /// same per-element k order — including a 32-wide tail tile and a
+        /// partial row tile.
+        #[test]
+        fn dispatched_i8_kernels_equal_the_plain_loop() {
+            let (k, n, m) = (160usize, 96usize, 11usize);
+            let wq: Vec<i8> = (0..k * n).map(|i| ((i * 104729 % 255) as i32 - 127) as i8).collect();
+            let scales: Vec<f32> = (0..k * n / 32).map(|i| 0.01 + (i % 7) as f32 * 0.001).collect();
+            let xs: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.017).collect();
+            let mut want = vec![0f32; m * n];
+            for r in 0..m {
+                for j in 0..n {
+                    let mut acc = 0f32;
+                    for kk in 0..k {
+                        acc += xs[r * k + kk] * scales[kk * (n / 32) + j / 32] * f32::from(wq[kk * n + j]);
+                    }
+                    want[r * n + j] = acc;
+                }
+            }
+            let mut gemm = vec![0f32; m * n];
+            super::i8_gemm(&xs, m, &wq, &scales, k, n, &mut gemm);
+            assert_eq!(gemm, want, "i8_gemm");
+            for r in 0..m {
+                let mut row = vec![0f32; n];
+                super::i8_gemv(&xs[r * k..(r + 1) * k], &wq, &scales, k, n, &mut row);
+                assert_eq!(row, want[r * n..(r + 1) * n], "i8_gemv row {r}");
+            }
+        }
     }
 
     /// Rows the batched i8 loops below carry per pass over the weights.
@@ -1438,23 +1491,8 @@ mod flex_impl {
                 .map(|t| {
                     let b0 = t * chunk_blocks;
                     let nb = chunk_blocks.min(blocks - b0);
-                    let w = nb * 32;
-                    let mut acc = vec![0f32; mr * w];
-                    for k in 0..k_len {
-                        let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + w];
-                        let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
-                        for b in 0..nb {
-                            let src = &row[b * 32..b * 32 + 32];
-                            for r in 0..mr {
-                                let xs_s = xs[(r0 + r) * k_len + k] * srow[b];
-                                let dst = &mut acc[r * w + b * 32..r * w + b * 32 + 32];
-                                for j in 0..32 {
-                                    let prod = xs_s * f32::from(src[j]);
-                                    dst[j] += prod;
-                                }
-                            }
-                        }
-                    }
+                    let mut acc = vec![0f32; mr * nb * 32];
+                    i8_gemm_rows_chunk(xs, r0, mr, wq, scales, k_len, n, b0, nb, &mut acc);
                     acc
                 })
                 .collect();
@@ -1481,18 +1519,7 @@ mod flex_impl {
                     let c0 = t * cols;
                     let w = cols.min(n - c0);
                     let mut acc = vec![0f32; mr * w];
-                    for k in 0..k_len {
-                        let row = &wq[k * n + c0..k * n + c0 + w];
-                        let srow = &scales[(k / super::KBLOCK) * n + c0..(k / super::KBLOCK) * n + c0 + w];
-                        for r in 0..mr {
-                            let xk = xs[(r0 + r) * k_len + k];
-                            let dst = &mut acc[r * w..(r + 1) * w];
-                            for j in 0..w {
-                                let prod = xk * (srow[j] * f32::from(row[j]));
-                                dst[j] += prod;
-                            }
-                        }
-                    }
+                    i8_gemm_rows_kblock_chunk(xs, r0, mr, wq, scales, k_len, n, c0, &mut acc);
                     acc
                 })
                 .collect();
@@ -1501,6 +1528,50 @@ mod flex_impl {
                 let w = acc.len() / mr;
                 for r in 0..mr {
                     out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
+    simd! {
+        /// Rows `r0..r0 + mr` over the `nb` scale blocks from `b0`, into
+        /// `acc` (`mr` rows of `nb * 32`): [`i8_gemm_rows`]'s chunk kernel.
+        fn i8_gemm_rows_chunk(xs: &[f32], r0: usize, mr: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, b0: usize, nb: usize, acc: &mut [f32]) {
+            let blocks = n / 32;
+            let w = nb * 32;
+            for k in 0..k_len {
+                let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + w];
+                let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
+                for b in 0..nb {
+                    let src = &row[b * 32..b * 32 + 32];
+                    for r in 0..mr {
+                        let xs_s = xs[(r0 + r) * k_len + k] * srow[b];
+                        let dst = &mut acc[r * w + b * 32..r * w + b * 32 + 32];
+                        for j in 0..32 {
+                            let prod = xs_s * f32::from(src[j]);
+                            dst[j] += prod;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    simd! {
+        /// Rows `r0..r0 + mr` over the columns from `c0`, into `acc` (`mr`
+        /// rows as wide as `acc` allows): [`i8_gemm_rows_kblock`]'s chunk.
+        fn i8_gemm_rows_kblock_chunk(xs: &[f32], r0: usize, mr: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, c0: usize, acc: &mut [f32]) {
+            let w = acc.len() / mr;
+            for k in 0..k_len {
+                let row = &wq[k * n + c0..k * n + c0 + w];
+                let srow = &scales[(k / super::KBLOCK) * n + c0..(k / super::KBLOCK) * n + c0 + w];
+                for r in 0..mr {
+                    let xk = xs[(r0 + r) * k_len + k];
+                    let dst = &mut acc[r * w..(r + 1) * w];
+                    for j in 0..w {
+                        let prod = xk * (srow[j] * f32::from(row[j]));
+                        dst[j] += prod;
+                    }
                 }
             }
         }
