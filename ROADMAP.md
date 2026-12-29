@@ -7777,10 +7777,13 @@
   both goes unnoticed. Find or write down the original sentences and compare with them.
 - [ ] **Larger and multilingual Whisper models are not converted.** Only the three English models
   are, and none of the others is on disk. Convert them if the user wants them.
-- [ ] **Kokoro's excitation signal differs slightly from the original's calculation.**
+- [x] **Kokoro's excitation signal differs slightly from the original's calculation.**
   `audio::source::harmonics` upsamples without the fused multiply-add that PyTorch uses: 68 dB
   signal to noise against PyTorch, 147 dB with it. Far below what can be heard and not urgent, but a
-  small, clean fix. Not in main `4d797cb8`.
+  small, clean fix. Not in main `4d797cb8`. Done 2026-12-29: the phase interpolation is now
+  `lambda.mul_add(b, (1.0 - lambda) * a)` (`audio::source::upsampled`), with a test pinning the
+  fused rounding at phase-sized values. The 147 dB figure is the item's measurement, to be
+  confirmed when the excitation is next compared against PyTorch at release testing.
 - [ ] **Make tunes for the converted Kokoro.** Tunes made earlier for the dense `.pth` file belong
   to another file identity and another channel order, so main does not use them (its texts say so)
   and a user of the converted file tunes from nothing. Tune it on the machines at hand and offer the
