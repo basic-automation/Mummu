@@ -1427,12 +1427,26 @@ pub(crate) mod tests {
     }
 
     /// The same on a card, whole and in part, and after experts changed
-    /// places there.
+    /// places there: every type a converted file holds, at the widths
+    /// [`WIDTHS`] cuts them.
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_packed_rows_answer_as_their_values() {
-        let gpu = crate::backend::cuda_device();
+        packed_rows_on_a_card(&crate::backend::cuda_device());
+    }
+
+    /// The same on a wgpu card — a phone's GPU, a Mac, an AMD card —
+    /// which read the blocks as stored since the block kernels stopped
+    /// being the CUDA card's alone.
+    #[test]
+    #[ignore = "needs a wgpu device"]
+    fn wgpu_packed_rows_answer_as_their_values() {
+        packed_rows_on_a_card(&crate::backend::wgpu_device());
+    }
+
+    fn packed_rows_on_a_card(gpu: &Device) {
+        let gpu = gpu.clone();
         for mix in mixes() {
             for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (false, Activation::Gelu)] {
                 if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[5] {

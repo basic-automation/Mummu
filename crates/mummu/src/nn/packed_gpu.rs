@@ -15,6 +15,9 @@ use burn::backend::Backend;
 use burn::backend::backend_extension;
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
+#[cfg(feature = "vulkan-spirv")]
+use burn::backend::Vulkan;
+use burn::backend::Wgpu;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{DType, Device, FloatDType, Int, Tensor, TensorData};
 
@@ -39,7 +42,7 @@ fn columns(row: &PackedRow, e: usize) -> usize {
 /// Has `device` the kernels of a [`PackedBank`]?
 #[must_use]
 pub fn runs_on(device: &Device) -> bool {
-    super::kquant_gpu::supported(device) && !crate::backend::is_flex(device)
+    super::kquant_gpu::blocks_supported(device) && !crate::backend::is_flex(device)
 }
 
 /// Bytes expert `e` of `row` takes on a card.
@@ -99,7 +102,7 @@ impl Held {
 }
 
 /// `x · w` as a bank runs it, `w` on `device`.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 pub(super) fn product_of(w: &Mat, device: &Device) -> impl Fn(Tensor<2>) -> Tensor<2> + use<> {
     let mut guard = SiteGuard::default();
     let held = Held::of(w.clone(), w.gathered(), [w.out(), w.inp()], device, &mut guard).expect("lands");
@@ -188,7 +191,7 @@ impl PackedBank {
     /// land.
     pub fn upload(row: &Arc<PackedRow>, experts: &[usize], device: &Device) -> Result<Self, String> {
         if !runs_on(device) {
-            return Err("experts stored end to end run on the host and on a CUDA card; this device has no kernels for them".into());
+            return Err("experts stored end to end run on the host and on a CUDA, wgpu or Vulkan card; this device has no kernels for them".into());
         }
         if experts.is_empty() || experts.iter().any(|&e| e >= row.len()) {
             return Err(format!("experts {experts:?} of {}", row.len()));
@@ -342,7 +345,9 @@ impl PackedBank {
     /// Has [`Self::framed`] kernels for its experts?
     #[must_use]
     pub fn frames(&self) -> bool {
-        self.gate.is_some() && self.all_blocks() && super::framed_gpu::gated(self.row.act) && !super::refarith::enabled()
+        // The framed launches are the CUDA card's; elsewhere the bank runs
+        // its three products apart ([`Self::apart`]).
+        super::kquant_gpu::supported(&self.device) && self.gate.is_some() && self.all_blocks() && super::framed_gpu::gated(self.row.act) && !super::refarith::enabled()
     }
 
     /// Is every expert of the row here, in room of its own?
@@ -534,7 +539,11 @@ pub(super) fn route_of(active: &[super::residency::Routed<'_>], rows: usize, dev
     Tensor::from_data(TensorData::new(v, [rows, 2 * k]), (device, DType::F32))
 }
 
-#[backend_extension(Cuda: cfg(feature = "cuda"))]
+#[backend_extension(
+    Wgpu,
+    Vulkan: cfg(feature = "vulkan-spirv"),
+    Cuda: cfg(feature = "cuda"),
+)]
 #[allow(clippy::too_many_arguments)]
 /// What a bank of experts end to end runs beside the products of a dense
 /// part.
@@ -560,20 +569,18 @@ pub trait PackedOps: Backend {
     fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self>;
 }
 
-#[cfg(feature = "cuda")]
 mod cube_impl {
     use super::{LANE, PackedOps};
     use crate::nn::tile_gpu::Cores;
+    #[cfg(feature = "cuda")]
     use crate::nn::tile_gpu::cube_impl::product;
+    #[cfg(feature = "cuda")]
     use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
-    use burn_cubecl::{
-        CubeBackend, CubeRuntime,
-        kernel::cast,
-        ops::numeric::empty_device_dtype,
-        tensor::CubeTensor,
-    };
+    #[cfg(feature = "cuda")]
+    use burn_cubecl::kernel::cast;
+    use burn_cubecl::{CubeBackend, CubeRuntime, ops::numeric::empty_device_dtype, tensor::CubeTensor};
     use crate::nn::kquant_gpu::cube_impl::into_contiguous;
     use cubecl::prelude::*;
     use half::f16;
@@ -692,6 +699,15 @@ mod cube_impl {
         }
 
         fn packed_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, route: FloatTensor<Self>, owner: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], cores: Cores) -> FloatTensor<Self> {
+            // The tiles are register-level `mma`: the CUDA card's alone,
+            // and [`super::PackedBank::level`] never offers them elsewhere.
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (x, gate, up, down, route, owner, codes, outs, cores);
+                panic!("packed tiles run on the CUDA card only");
+            }
+            #[cfg(feature = "cuda")]
+            {
             let x = into_contiguous(x);
             if cores == Cores::Int {
                 let mid = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), None, (codes[0], codes[1]), outs[0], DType::F16);
@@ -701,6 +717,7 @@ mod cube_impl {
             let sums = cores == Cores::F16Sums;
             let mid = product(&cast(x, DType::F16), &gate, Some(&up), None, (codes[0], codes[1]), sums, outs[0], DType::F16);
             product(&weigh(mid, route, owner), &down, None, None, (codes[2], codes[2]), sums, outs[1], DType::F32)
+            }
         }
 
         fn packed_row(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
@@ -749,7 +766,7 @@ mod cube_impl {
     }
 }
 
-#[cfg(all(feature = "fusion", feature = "cuda"))]
+#[cfg(feature = "fusion")]
 mod fusion_impl {
     use super::PackedOps;
     use crate::nn::tile_gpu::Cores;

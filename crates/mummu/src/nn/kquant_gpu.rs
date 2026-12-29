@@ -31,6 +31,9 @@ use burn::backend::backend_extension;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
+#[cfg(feature = "vulkan-spirv")]
+use burn::backend::Vulkan;
+use burn::backend::Wgpu;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use cubecl_environment::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes};
 use std::mem::MaybeUninit;
@@ -38,10 +41,23 @@ use std::sync::Arc;
 
 use super::kquant::{KQuantWeight, Kind};
 
-/// Does `device` hold native k-quant sites on the accelerator?
+/// Is `device` the CUDA card? The tile, framed and attention kernels are
+/// its alone (register-level `mma`, plane shapes a phone GPU need not
+/// have), so their gates ask this, not [`blocks_supported`].
 #[must_use]
 pub fn supported(device: &Device) -> bool {
     cfg!(feature = "cuda") && format!("{device:?}").contains("Cuda")
+}
+
+/// Does `device` run the block kernels of this module — every kind a
+/// converted file holds (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0), read as
+/// stored? The kernels are plain CubeCL over u32 words, so a wgpu or
+/// Vulkan card (a phone's GPU, a Mac, an AMD card) runs them as the CUDA
+/// card does; what it does not get is the CUDA-only tile/framed launches
+/// above. Before this, such a device dequantized every expert to f32.
+#[must_use]
+pub fn blocks_supported(device: &Device) -> bool {
+    supported(device) || format!("{device:?}").contains("Wgpu") || format!("{device:?}").contains("Vulkan")
 }
 
 /// The kernel's comptime code for a kind.
@@ -655,7 +671,11 @@ pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D
 /// of two rounds nothing.
 pub(super) const HALF_RANGE: f32 = 64.0;
 
-#[backend_extension(Cuda: cfg(feature = "cuda"))]
+#[backend_extension(
+    Wgpu,
+    Vulkan: cfg(feature = "vulkan-spirv"),
+    Cuda: cfg(feature = "cuda"),
+)]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),
 /// `code` its kind ([`code`]).
 pub trait KQuantGpuOps: Backend {
@@ -712,7 +732,6 @@ pub trait KQuantGpuOps: Backend {
     fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
 
-#[cfg(feature = "cuda")]
 pub(super) mod cube_impl {
     use crate::nn::GELU_TANH;
     use super::{HALF_RANGE, KQuantGpuOps, block_values, block_words};
@@ -1764,7 +1783,7 @@ pub(super) mod cube_impl {
     }
 }
 
-#[cfg(all(feature = "fusion", feature = "cuda"))]
+#[cfg(feature = "fusion")]
 mod fusion_impl {
     use super::KQuantGpuOps;
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -2394,6 +2413,17 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod upload_tests {
     use super::*;
+
+    /// The host runs no block kernel; a wgpu card runs them all, and is
+    /// still not the CUDA card the tile/framed gates ask for.
+    #[test]
+    fn block_kernels_run_where_the_card_is_not_cuda() {
+        let host = crate::backend::cpu_device();
+        assert!(!blocks_supported(&host) && !supported(&host));
+        let wgpu = crate::backend::wgpu_device();
+        assert!(blocks_supported(&wgpu) && !supported(&wgpu), "{wgpu:?}");
+        assert!(super::super::packed_gpu::runs_on(&wgpu));
+    }
 
     /// Weights laid out where an upload wants them are the words laid out
     /// before it, for every kind of block, and so are they for a reader.
