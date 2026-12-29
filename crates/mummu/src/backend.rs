@@ -1791,6 +1791,20 @@ pub fn persistent_memory(device: &burn::tensor::Device) -> Option<u64> {
     None
 }
 
+/// The part of [`persistent_memory`] that live tensors use. `None`: the
+/// allocator does not say. A freed persistent allocation stays reserved
+/// until a cleanup, so reserved alone cannot tell a leak from a recording
+/// that was let go; what is live can.
+#[must_use]
+pub fn persistent_in_use(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        return client.memory_report().ok().map(|r| r.persistent.usage.bytes_in_use);
+    }
+    let _ = device;
+    None
+}
+
 /// Run `f` with `device`'s allocations persistent: each one exact-size and
 /// its own driver allocation, freed only by an explicit cleanup — on the
 /// host, as is.

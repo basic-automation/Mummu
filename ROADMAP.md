@@ -6213,13 +6213,20 @@
 - [x] **`models::qwen35::tests::routed_mtp_speculation_equals_plain` is gone.** It failed under load
   in mid-December and passed alone, and was never repaired by name. The test no longer exists on
   main (checked at the end of 28 December).
-- [ ] **The memory check of moving experts.** It demanded the same card memory before and after and
+- [x] **The memory check of moving experts.** It demanded the same card memory before and after and
   gave false alarms: 488 bytes less, 1,024 to 1,048 bytes more, twice around 26 December and in
   trains 83, 89 and 90, each costing about half an hour. #269's version allows half an expert
   instead; it reached main inside #270 (28 December). Still to check: the exact size of one expert
   in this test (if half of it is under 1,024 bytes the check is still too tight; the test prints
   it), and that a leak inside the 16 MB working pool could go unseen, a gap the old check had too.
-  The pull request counts as merged with it.
+  The pull request counts as merged with it. *(2026-12-28: both checked. One expert of the toy is
+  6,912 bytes on the card — gate, up and down, 32 by 64 each in Q8_0 device blocks of 36 bytes per
+  32 values — so the half-expert allowance is 3,456 bytes, clear of the 1,048 seen; the test now
+  asserts that instead of printing it and hoping, so a smaller toy fails by name. And the check
+  reads live bytes beside reserved in both pools (`backend::persistent_in_use` is new), so a tensor
+  leaked inside a page the working pool already holds is seen; the test leaves a whole expert in
+  the working pool as well as among what stays, and a host test covers the predicate. Written, not
+  run: no build or test until before release, and the card leg needs a CUDA device.)*
 - [ ] **Limits of `a_converted_model_is_what_its_converter_says` per stored type.** The limits (0.1
   and 0.005) were set for 16-bit experts. An 8-bit output matrix alone gives a mean difference of
   about 0.05 against 32-bit floats. Set limits per type from a measurement, not by widening. Note
