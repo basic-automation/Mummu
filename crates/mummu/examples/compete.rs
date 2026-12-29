@@ -1,7 +1,8 @@
 //! Competitor-matrix workload for one GGUF on one device, emitting JSON.
 //!
-//! `compete <gguf> <cpu|cuda> [ppl <text-file> | prompt <text>]` (`prompt`: what
-//! `tg128` continues, in place of its usual text; long prompts are not timed)
+//! `compete <gguf> <cpu|cuda> [ppl <text-file>] [questions <file>] | prompt <text>`
+//! (`prompt`: what `tg128` continues, in place of its usual text; long prompts
+//! are not timed)
 //!
 //! Runs the same workloads `llama-bench` does (`tg128`, `pp128`, `pp512`,
 //! `pp4096`) on a graph tuned by [`mummu::auto::tune_graph`] exactly as real
@@ -10,9 +11,15 @@
 //! alternates Mummu and llama.cpp runs and takes medians across processes, so
 //! machine load lands on both alike.
 //!
-//! With `ppl <file>` it also reports perplexity over the file the way
-//! `llama-perplexity -c 512` does: 512-token chunks, the text tokenized with BOS, first token of each chunk replaced by BOS,
-//! positions `ctx/2..ctx-2` scored (token-aligned with llama.cpp; `xkl` checks it).
+//! Quality is scored by what a person gets (the rule of 11 Dec 2026): with
+//! `questions <file>` the model answers the multiple-choice sets in the file
+//! (the `convert::judge` sets, asked in its own chat turn, most likely
+//! letter), and the table's quality row is right answers. With `ppl <file>`
+//! it also reports perplexity over the file the way `llama-perplexity -c 512`
+//! does: 512-token chunks, the text tokenized with BOS, first token of each
+//! chunk replaced by BOS, positions `ctx/2..ctx-2` scored (token-aligned
+//! with llama.cpp; `xkl` checks it) — closeness to a reference, kept as a
+//! diagnostic only, never the quality score.
 
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -94,7 +101,19 @@ fn main() {
     };
     let only_tg = a.get(3).map(String::as_str) == Some("prompt");
     let start = if only_tg { a[4].clone() } else { "Once upon a time".to_string() };
-    let ppl_file = (a.get(3).map(String::as_str) == Some("ppl")).then(|| a[4].clone());
+    // Quality inputs, either or both, in any order after the device.
+    let (mut ppl_file, mut questions_file) = (None, None);
+    if !only_tg {
+        let mut i = 3;
+        while i + 1 < a.len() {
+            match a[i].as_str() {
+                "ppl" => ppl_file = Some(a[i + 1].clone()),
+                "questions" => questions_file = Some(a[i + 1].clone()),
+                other => panic!("unknown argument {other}: want ppl <file>, questions <file> or prompt <text>"),
+            }
+            i += 2;
+        }
+    }
 
     let t = now();
     let ob = mummu::onboard::onboard_gguf(&path, &dev, mummu::onboard::Options::default()).expect("load");
@@ -199,6 +218,38 @@ fn main() {
         })
     });
 
+    // Answers, not closeness: the question sets asked through the tuned
+    // graph exactly as a user would be answered. The pick compares the
+    // letters' log-probabilities; raw logits order them the same.
+    let questions = questions_file.map(|f| {
+        use mummu::convert::judge;
+        let sets = judge::read_sets(std::path::Path::new(&f)).expect("questions file");
+        let file = mummu::gguf::GgufFile::open(&path).expect("model file");
+        let asker = judge::Asker::new(&file).expect("asker");
+        let t = now();
+        let got = judge::answers(&asker, &sets, None, |ids| {
+            let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+            let mut c = g.new_cache();
+            logits(g.forward(&ids, 0, &mut c, &dev))
+        })
+        .expect("answers");
+        let (mut right, mut n) = (0usize, 0usize);
+        let per_set: serde_json::Map<String, serde_json::Value> = sets
+            .keys()
+            .map(|name| {
+                let (r, total) = (judge::right(&sets, &got, name), sets[name].len());
+                right += r;
+                n += total;
+                (name.clone(), serde_json::json!({ "right": r, "n": total }))
+            })
+            .collect();
+        serde_json::json!({
+            "file": f, "right": right, "n": n,
+            "pct": 100.0 * right as f64 / n.max(1) as f64,
+            "sets": per_set, "seconds": t.elapsed().as_secs_f64(),
+        })
+    });
+
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let j = serde_json::json!({
         "engine": "mummu",
@@ -218,6 +269,7 @@ fn main() {
         "ttft512_ms": ttft512 * 1e3,
         "peak_rss_mib": vm_hwm_mib(),
         "vram_mib": if which == "cuda" { vram_mib() } else { None },
+        "questions": questions,
         "ppl": ppl,
         "loadavg": load.split_whitespace().next().unwrap_or(""),
     });

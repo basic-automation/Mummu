@@ -16,6 +16,10 @@
 //! Env: `QUESTIONS`, `LIMIT` (held-out queries, default 200), `DISTRACTORS`,
 //! `DEVICE=cuda`; `CONVERT_WEIGHTS=bf16` keeps large matrices bf16 on the
 //! device (a written file is then judged rebuilt dense, not as banks).
+//!
+//! Also prints one `RANK_JSON {...}` line (whole, and converted when judged)
+//! so the regular session (`bench/compete.sh --rank <dir>`) can put ranking
+//! in the nightly table: search scored by ranking, the rule of 11 Dec 2026.
 use std::path::Path;
 
 use mummu::convert::{encoder, rank, train};
@@ -31,8 +35,20 @@ fn main() {
     let held: Vec<rank::Item> = items.iter().filter(|i| i.held).take(env("LIMIT").unwrap_or(200)).cloned().collect();
     eprintln!("{:?}; {} held-out queries of {} candidates each", r.kind, held.len(), held.first().map_or(0, |i| i.docs.len()));
     let whole = r.scores(&held, None);
-    println!("whole:     {}  ({:.0}s)", rank::metrics(&held, &whole), t0.elapsed().as_secs_f32());
-    let Some(moe) = a.get(2) else { return };
+    let whole_m = rank::metrics(&held, &whole);
+    println!("whole:     {}  ({:.0}s)", whole_m, t0.elapsed().as_secs_f32());
+    let rank_json = |converted: Option<rank::Metrics>| {
+        let m = |x: rank::Metrics| serde_json::json!({ "top1_pct": 100.0 * x.top1, "mrr": x.mrr, "n": x.n });
+        println!("RANK_JSON {}", serde_json::json!({
+            "model": a[1], "kind": format!("{:?}", r.kind), "questions": questions,
+            "candidates": held.first().map_or(0, |i| i.docs.len()),
+            "whole": m(whole_m), "converted": converted.map(m),
+        }));
+    };
+    let Some(moe) = a.get(2) else {
+        rank_json(None);
+        return;
+    };
     let t1 = std::time::Instant::now();
     let conv = match r.kind {
         rank::Kind::Encoder => {
@@ -85,7 +101,9 @@ fn main() {
         }
     };
     let same = whole.iter().zip(&conv).filter(|(w, c)| rank::rank_of(c, argmax(w)) == 1).count();
-    println!("converted: {}  ({:.0}s); first pick same as whole {:.1}%", rank::metrics(&held, &conv), t1.elapsed().as_secs_f32(), 100.0 * same as f64 / held.len().max(1) as f64);
+    let conv_m = rank::metrics(&held, &conv);
+    println!("converted: {}  ({:.0}s); first pick same as whole {:.1}%", conv_m, t1.elapsed().as_secs_f32(), 100.0 * same as f64 / held.len().max(1) as f64);
+    rank_json(Some(conv_m));
 }
 
 fn argmax(v: &[f32]) -> usize {
