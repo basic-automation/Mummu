@@ -10871,7 +10871,13 @@
 - [ ] **Two small checks left from merged work.** Clippy was not run for #188 and #202. The nightly
   test queue files any test filter containing "gpu" as a card job, even `--skip gpu`, so
   processor-only runs wait for the card; rename the filter or fix the match. The CUDA suites that
-  #179 skipped have been covered by later shared runs in full.
+  #179 skipped have been covered by later shared runs in full. 29 December 2026: the match is
+  fixed in the repo as `tools/test-queue-classify.sh` -- a --skip value never files a run as a
+  card job, a positive gpu filter still does, and its `--self-test` covers both spellings; the
+  queue itself lives outside the repo, so it still has to call the script (or copy the rule)
+  before processor-only runs stop waiting. Clippy is still owed: no build runs until release
+  testing, and by then clippy on main covers #188's and #202's files as they now stand, which
+  is the check that matters.
 - [ ] **Point the timing sessions at converted files.** The session scripts still name dense models
   for Mummu's side. Mummu must get the v3 files and llama.cpp keep the originals. Until then no
   nightly comparison is valid under the mixtures-only rule.
