@@ -8,7 +8,7 @@
 
 use burn::module::{Module, Param};
 use burn::nn::Linear;
-use burn::tensor::{DType, Device, Tensor, activation};
+use burn::tensor::{DType, Device, Tensor, TensorData, activation};
 #[cfg(test)]
 use burn::{nn::LinearConfig, tensor::{Distribution, Int}};
 #[cfg(test)]
@@ -454,12 +454,17 @@ pub struct Gate {
     /// they are plainly added, every weight one, and the scores only choose
     /// (a split layer, whose parts sum to the whole with every expert on).
     pub weighted: bool,
+    /// Experts taken out of the choice, `[e]`, empty for none: a selection
+    /// that emptied an expert at a level (`onboard::skip_experts`) removes
+    /// it here, so the router picks the next best instead and the expert
+    /// costs nothing — it is never chosen, loaded or run.
+    pub off: Vec<bool>,
 }
 
 impl Gate {
     #[must_use]
     pub const fn softmax(renormalize: bool) -> Self {
-        Self { score: Score::Softmax, renormalize, bias: None, weighted: true }
+        Self { score: Score::Softmax, renormalize, bias: None, weighted: true, off: Vec::new() }
     }
 
     /// The weights of a softmax's choice without a bias, which the routing
@@ -471,7 +476,7 @@ impl Gate {
             (true, true) => Shares::Renormalized,
             (true, false) => Shares::Scores,
         };
-        (self.score == Score::Softmax && self.bias.is_none()).then_some(shares)
+        (self.score == Score::Softmax && self.bias.is_none() && self.off.iter().all(|&o| !o)).then_some(shares)
     }
 }
 
@@ -538,8 +543,23 @@ fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>,
         (1..=e).contains(&top_k),
         "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
     );
+    assert!(gate.off.is_empty() || gate.off.len() == e, "MoE forward: {} experts marked off of {e}", gate.off.len());
+    let live = e - gate.off.iter().filter(|&&o| o).count();
+    assert!(top_k <= live, "MoE forward: top_k ({top_k}) over the {live} experts still on");
 
     let logits = logits.cast(DType::F32);
+    // An expert that is off is masked before scoring and again before the
+    // choice, so neither its score nor a choice bias can bring it back:
+    // the router picks the next best instead, and the weights are the
+    // scores of a choice it was never in.
+    let mask = gate.off.iter().any(|&o| o).then(|| {
+        let m: Vec<f32> = gate.off.iter().map(|&o| if o { f32::NEG_INFINITY } else { 0.0 }).collect();
+        Tensor::<2>::from_data(TensorData::new(m, [1, e]), &logits.device())
+    });
+    let logits = match &mask {
+        Some(m) => logits.add(m.clone()),
+        None => logits,
+    };
     let probs = match gate.score {
         Score::Softmax => activation::softmax(logits, 1),
         Score::Sigmoid => activation::sigmoid(logits),
@@ -548,7 +568,12 @@ fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>,
         None => probs.topk_with_indices(top_k, 1), // both [bt, k]
         Some(b) => {
             let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
-            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
+            let choice = probs.clone().add(b);
+            let choice = match &mask {
+                Some(m) => choice.add(m.clone()),
+                None => choice,
+            };
+            let (_, idx) = choice.topk_with_indices(top_k, 1);
             (probs.gather(1, idx.clone()), idx)
         }
     };

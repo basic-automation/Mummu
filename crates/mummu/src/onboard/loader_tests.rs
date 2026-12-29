@@ -2095,7 +2095,7 @@ fn ungated_layer(d: &Device, within: f64) {
                 top_k,
                 by: By::Router(Router {
                     linear: crate::nn::linear_from(tensor(&router, [hidden, e]), Some(crate::import::device_tensor(router_bias.clone(), [e], d))),
-                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false },
+                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false, off: Vec::new() },
                 }),
             },
         };

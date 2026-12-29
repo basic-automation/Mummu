@@ -2626,7 +2626,7 @@ mod layer_tests {
                         top_k: k,
                         by: By::Router(Router {
                             linear: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
-                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None, weighted: true },
+                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None, weighted: true, off: Vec::new() },
                         }),
                     },
                 };

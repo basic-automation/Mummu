@@ -296,6 +296,7 @@ impl Reader<'_> {
                             renormalize: route.renormalize,
                             bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
                             weighted: route.weighted,
+                            off: Vec::new(),
                         },
                     }),
                     Chosen::Block { .. } => None,
