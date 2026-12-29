@@ -80,12 +80,24 @@ pub enum Mixer {
     DeltaNet,
 }
 
-/// The expert every token of a routed layer runs.
+/// The experts every token of a routed layer runs: `count` of them side by
+/// side in the one `_shexp` part, `width` units between them, each as wide
+/// as the next ([`Self::each`]). The count is the header's
+/// `expert_shared_count`; a file that does not say it holds one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedExpert {
     pub width: usize,
+    pub count: usize,
     /// Scaled per token by a sigmoid of its own.
     pub gated: bool,
+}
+
+impl SharedExpert {
+    /// One of its experts' units.
+    #[must_use]
+    pub const fn each(&self) -> usize {
+        self.width / self.count
+    }
 }
 
 /// How a routed layer chooses its experts ([`crate::nn::Gate`]).
@@ -1260,7 +1272,7 @@ impl Features {
                             if u.shared_bias {
                                 t("ffn_up_shexp.bias", Vector, &[s.width]);
                             }
-                            t("ffn_down_shexp.weight", Matrix, &[self.shared_columns(l, s.width), e]);
+                            t("ffn_down_shexp.weight", Matrix, &[self.shared_down(l, s), e]);
                         }
                     } else if packed.is_some() {
                         t("ffn_gate_exps.weight", Matrix, &[e, width]);
@@ -1272,7 +1284,7 @@ impl Features {
                         t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
                     }
                     if let Some(s) = shared.filter(|_| ungated.is_none()) {
-                        ffn(&mut t, "_shexp", s.width, self.shared_columns(l, s.width));
+                        ffn(&mut t, "_shexp", s.width, self.shared_down(l, s));
                         if s.gated {
                             t("ffn_gate_inp_shexp.weight", Vector, &[e]);
                         }
@@ -1323,6 +1335,14 @@ impl Features {
     #[must_use]
     pub fn shared_columns(&self, l: usize, width: usize) -> usize {
         width.next_multiple_of(self.down_block(l)[1])
+    }
+
+    /// Columns block `l`'s always-on down matrix has: each of its experts'
+    /// units rounded up to whole blocks, expert after expert, as the routed
+    /// ones lie.
+    #[must_use]
+    pub fn shared_down(&self, l: usize, s: SharedExpert) -> usize {
+        s.count * self.shared_columns(l, s.each())
     }
 
     /// Where every tensor of the model is in `f`, nothing left over.
@@ -1593,12 +1613,22 @@ impl Look<'_> {
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
-                // Beside experts without a gate, the one every token runs has
-                // none either: up (with its bias) and down.
+                // Beside experts without a gate, the ones every token runs have
+                // none either: up (with its bias) and down. How many share the
+                // part is the header's count; their units divide evenly.
                 let shared = match ungated {
-                    Some(_) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| SharedExpert { width, gated: false }),
-                    None => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") }),
+                    Some(_) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| (width, false)),
+                    None => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| (width, has("ffn_gate_inp_shexp.weight"))),
                 };
+                let shared = shared
+                    .map(|(width, gated)| {
+                        let count = self.m.size("expert_shared_count").unwrap_or(1);
+                        if count == 0 || width == 0 || !width.is_multiple_of(count) {
+                            return Err(format!("blk.{l} runs {width} units every token, expert_shared_count {count} does not make them up"));
+                        }
+                        Ok(SharedExpert { width, count, gated })
+                    })
+                    .transpose()?;
                 let ungated = ungated.map(|_| Ungated { up_bias: has("ffn_up_exps.bias"), down_bias: has("ffn_down.bias"), router_bias: has("ffn_gate_inp.bias"), shared_bias: has("ffn_up_shexp.bias") });
                 let named = |s: &str| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented"));
                 // What the header says goes before what its family usually has.
@@ -1680,7 +1710,8 @@ impl Look<'_> {
         if let Some(says) = self.m.get(SHARED).filter(|s| ungated.is_none() || s.as_array().is_some()) {
             let says = says.as_array().map_or_else(|| uint(says), |v| v.get(l).and_then(uint));
             let has = shared.map_or(0, |s| s.width);
-            if says != Some(has) {
+            // The length may name the whole part or one of its experts.
+            if says != Some(has) && shared.is_none_or(|s| says != Some(s.each())) {
                 return Err(format!("{SHARED} says {says:?} for blk.{l}, whose units that always run are {has}"));
             }
         }

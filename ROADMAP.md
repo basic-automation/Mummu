@@ -8381,11 +8381,17 @@
   that writes tokens; for encoders and draft layers they were skipped twice (12 and 13 Dec 2026)
   because they need a step that takes features instead of a token and likely only matter on a
   graphics card. Reopen when a profile shows drafting on the card dominated by launches.
-- [ ] **Loading a file with more than one shared expert per layer.** Shared experts are described
+- [x] **Loading a file with more than one shared expert per layer.** Shared experts are described
   generally since #259 (any number, each with or without a gate), but the file reader knows only one
   per layer, and layers with and without chosen experts are stored in separate pools. No supported
   file needs more today. Done means the reader takes a count from the file and one pool type holds
-  both kinds.
+  both kinds. Done 29 Dec 2026: the reader takes `expert_shared_count` (absent: one; a count the
+  part's units do not make up is refused by name), the `_shexp` part divides into that many experts
+  of equal width, each down slice rounded to whole blocks as the routed ones lie, and the pool holds
+  gated and plain always-on experts in one list a row. Without a sigmoid gate they run packed like
+  the routed ones; with one they are cut from plain-float matrices, and a gated part of several in
+  native blocks is refused by name rather than dequantised to cut it. No real file with more than
+  one has been compared yet; that is release testing's.
 - [ ] **The same model can word its answer differently from one start to the next.** Races held at
   the first prompt pick kernels that round differently. LFM2.5 showed three different first rows of
   scores, one per combination of attention pick and prompt route (26 Dec 2026). It stays inside the

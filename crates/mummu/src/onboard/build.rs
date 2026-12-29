@@ -9,7 +9,7 @@ use burn::module::Param;
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 use burn::tensor::Tensor;
 
-use super::features::{Attention, CROSS_NORM, Chosen, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
+use super::features::{Attention, CROSS_NORM, Chosen, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, SharedExpert, bias_of};
 use super::ir::{AttnKind, Block, By, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, RouteLayer, Routed, Router, Slot, StateKind, Tag};
 use super::weights::{End, Weights};
 use crate::nn::hyper::HyperConnection;
@@ -60,7 +60,7 @@ enum Ffn {
     /// to its output whichever experts ran (experts without a gate).
     /// `plain`: the expert without a gate every token runs, beside experts
     /// without one.
-    Routed { router: Option<Router>, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Tensor<1>>, plain: Option<Arc<dyn crate::nn::ExpertExec>> },
+    Routed { router: Option<Router>, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Tensor<1>>, plain: Vec<Arc<dyn crate::nn::ExpertExec>> },
 }
 
 #[derive(Clone)]
@@ -125,23 +125,51 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    /// The expert of `width` units every token of layer `l` runs, stored as
-    /// the ones it is routed to: `ffn_{gate,up,down}_shexp`.
-    fn plain_shared(&mut self, l: usize, width: usize, of: End) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
-        let one = self.src.packed_experts(l, "shexp", &[width], of)?;
-        one.into_iter().next().ok_or_else(|| format!("blk.{l} has no shared expert"))
+    /// The experts every token of layer `l` runs, stored as the ones it is
+    /// routed to: `ffn_{gate,up,down}_shexp`, cut at their widths.
+    fn plain_shared(&mut self, l: usize, x: SharedExpert, of: End) -> Result<Vec<Arc<dyn crate::nn::ExpertExec>>, String> {
+        let experts = self.src.packed_experts(l, "shexp", &vec![x.each(); x.count], of)?;
+        if experts.len() != x.count {
+            return Err(format!("blk.{l} has {} shared experts, the header says {}", experts.len(), x.count));
+        }
+        Ok(experts)
     }
 
-    /// The gated part every token runs, its down matrix rounded up to whole
-    /// blocks of units: the other two get as many, the last ones zeros.
-    fn shared(&mut self, l: usize, width: usize, act: Activation) -> Result<SwiGluMlp, String> {
-        let wide = self.x.shared_columns(l, width);
-        let mut filled = |p: &str| {
-            let name = format!("blk.{l}.ffn_{p}_shexp.weight");
-            if wide == width { self.src.matrix(&name) } else { self.src.matrix_filled(&name, wide) }
-        };
-        let (gate, up) = (filled("gate")?, filled("up")?);
-        Ok(SwiGluMlp { gate_proj: Linear { weight: gate, bias: None }, up_proj: Linear { weight: up, bias: None }, down_proj: self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?, act })
+    /// The gated parts every token runs, each down matrix rounded up to whole
+    /// blocks of units: the other two get as many, the last ones zeros. More
+    /// than one is cut from the part's matrices where they are plain floats;
+    /// in native blocks a part of several is refused by name rather than
+    /// dequantised to cut it (without a sigmoid gate it runs packed instead,
+    /// [`Self::plain_shared`]).
+    fn shared(&mut self, l: usize, x: SharedExpert, act: Activation) -> Result<Vec<SwiGluMlp>, String> {
+        let (width, each) = (x.width, x.each());
+        if x.count == 1 {
+            let wide = self.x.shared_columns(l, width);
+            let mut filled = |p: &str| {
+                let name = format!("blk.{l}.ffn_{p}_shexp.weight");
+                if wide == width { self.src.matrix(&name) } else { self.src.matrix_filled(&name, wide) }
+            };
+            let (gate, up) = (filled("gate")?, filled("up")?);
+            return Ok(vec![SwiGluMlp { gate_proj: Linear { weight: gate, bias: None }, up_proj: Linear { weight: up, bias: None }, down_proj: self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?, act }]);
+        }
+        let e = self.x.hidden;
+        let rounded = self.x.shared_columns(l, each);
+        let gate = self.src.matrix(&format!("blk.{l}.ffn_gate_shexp.weight"))?;
+        let up = self.src.matrix(&format!("blk.{l}.ffn_up_shexp.weight"))?;
+        let down = self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?.weight;
+        let plain = |p: &Param<Tensor<2>>, dims: [usize; 2]| crate::nn::kquant::site(&p.id).is_none() && p.val().dims() == dims && !matches!(p.val().dtype(), burn::tensor::DType::QFloat(_));
+        if !plain(&gate, [e, width]) || !plain(&up, [e, width]) || !plain(&down, [x.count * rounded, e]) {
+            return Err(format!("blk.{l} has {} gated shared experts in blocks no cut here takes apart", x.count));
+        }
+        let cut = |p: &Param<Tensor<2>>, dim: usize, at: usize, len: usize| Param::from_tensor(p.val().narrow(dim, at, len));
+        Ok((0..x.count)
+            .map(|i| SwiGluMlp {
+                gate_proj: Linear { weight: cut(&gate, 1, i * each, each), bias: None },
+                up_proj: Linear { weight: cut(&up, 1, i * each, each), bias: None },
+                down_proj: Linear { weight: cut(&down, 0, i * rounded, each), bias: None },
+                act,
+            })
+            .collect())
     }
 
     fn streams(&mut self, prefix: &str, inject: bool) -> Result<HyperConnection, String> {
@@ -274,14 +302,20 @@ impl Reader<'_> {
                 },
                 shared: shared
                     .iter()
-                    .filter(|x| ungated.is_none() && !(packed && !x.gated))
-                    .map(|x| Ok::<_, String>((self.shared(l, x.width, act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
-                    .collect::<Result<_, _>>()?,
+                    .filter(|x| ungated.is_none() && !((packed || x.count > 1) && !x.gated))
+                    .map(|x| {
+                        let gate = x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?;
+                        Ok::<_, String>(self.shared(l, *x, act)?.into_iter().map(|m| (m, gate.clone())).collect::<Vec<_>>())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                 bias: ungated.filter(|u| u.down_bias).map(|_| self.src.vector(&b("ffn_down.bias"))).transpose()?,
                 plain: match (ungated, shared) {
-                    (Some(u), Some(x)) => Some(self.plain_shared(l, x.width, End { act, gated: false, bias: u.shared_bias })?),
-                    (None, Some(x)) if packed && !x.gated => Some(self.plain_shared(l, x.width, End { act, gated: true, bias: false })?),
-                    _ => None,
+                    (Some(u), Some(x)) => self.plain_shared(l, x, End { act, gated: false, bias: u.shared_bias })?,
+                    (None, Some(x)) if (packed || x.count > 1) && !x.gated => self.plain_shared(l, x, End { act, gated: true, bias: false })?,
+                    _ => Vec::new(),
                 },
             },
         };
@@ -796,7 +830,7 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             for (row, &l) in routed.iter().enumerate() {
                 if let Ffn::Routed { bias, plain, .. } = &parts[l].ffn {
                     pool.set_bias(row, bias.clone());
-                    pool.set_plain_always(row, plain.iter().cloned().collect());
+                    pool.set_plain_always(row, plain.clone());
                 }
             }
             Some(Arc::new(pool))

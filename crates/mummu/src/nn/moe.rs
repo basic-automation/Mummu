@@ -1094,6 +1094,15 @@ fn is_wgpu(device: &Device) -> bool {
     super::linear::is_wgpu(device)
 }
 
+/// An expert every token of a layer runs, of either kind a file holds:
+/// gated ([`AlwaysOn`], scaled by its own sigmoid where it has one) or
+/// plain (an executor added as it stands). One pool row holds both.
+#[derive(Clone)]
+enum Shared {
+    Gated(AlwaysOn),
+    Plain(std::sync::Arc<dyn ExpertExec>),
+}
+
 /// The tiered expert bank of one model: `[layer][expert]` executors,
 /// hot-swappable, with routing hit counters. Shared (`Arc`) between the
 /// model that runs it and the planner that re-tiers it.
@@ -1106,16 +1115,13 @@ pub struct ExpertPool {
     pub(super) hits: Vec<std::sync::RwLock<Vec<std::sync::atomic::AtomicU64>>>,
     /// Per row, the tokens `hits` was counted over.
     pub(super) counted: Vec<std::sync::atomic::AtomicU64>,
-    /// Per layer, the experts every token runs beside the routed ones
-    /// ([`AlwaysOn`]).
-    always: Vec<std::sync::RwLock<Vec<AlwaysOn>>>,
+    /// Per layer, the experts every token runs beside the routed ones, of
+    /// either kind in the one list ([`Shared`]).
+    always: Vec<std::sync::RwLock<Vec<Shared>>>,
     /// Per layer, what is added to its output whichever experts ran
     /// (`[hidden]`): the down bias of a feed-forward part split without a
     /// gate, which belongs to no expert ([`PlainExpert`]).
     biases: Vec<std::sync::RwLock<Option<Tensor<1>>>>,
-    /// Per layer, experts without a gate every token runs, added plainly
-    /// ([`Self::set_plain_always`]).
-    plain_always: Vec<std::sync::RwLock<Vec<std::sync::Arc<dyn ExpertExec>>>>,
     /// The launches the race of the recorded step picked ([`Self::set_framed`]).
     apart: std::sync::atomic::AtomicBool,
     /// A sequence layer's keep-fraction (f32 bits, [`Self::run_seq`]): the
@@ -1225,7 +1231,6 @@ impl ExpertPool {
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             always,
             biases: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
-            plain_always: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
             apart: std::sync::atomic::AtomicBool::new(false),
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -1247,21 +1252,24 @@ impl ExpertPool {
         }
     }
 
-    /// The experts every token of `layer` runs.
+    /// The gated experts every token of `layer` runs.
     #[must_use]
     pub fn always(&self, layer: usize) -> Vec<AlwaysOn> {
-        self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|x| if let Shared::Gated(a) = x { Some(a.clone()) } else { None }).collect()
     }
 
-    /// Has `layer` an expert every token runs?
+    /// Has `layer` a gated expert every token runs?
     #[must_use]
     pub fn has_always(&self, layer: usize) -> bool {
-        !self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+        self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|x| matches!(x, Shared::Gated(_)))
     }
 
-    /// Every token of `layer` runs `experts` beside those it is routed to.
+    /// Every token of `layer` runs `experts` beside those it is routed to,
+    /// in place of the gated ones it had; its plain ones stand.
     pub fn set_always(&self, layer: usize, experts: Vec<AlwaysOn>) {
-        *self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+        let mut held = self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|x| matches!(x, Shared::Plain(_)));
+        held.extend(experts.into_iter().map(Shared::Gated));
     }
 
     /// Every output row of `layer` gets `bias` added, whichever experts ran.
@@ -1276,15 +1284,18 @@ impl ExpertPool {
     }
 
     /// Every token of `layer` runs `experts`, which have no gate, beside the
-    /// routed ones: their outputs are added plainly, with no router weight.
+    /// routed ones: their outputs are added plainly, with no router weight,
+    /// in place of the plain ones it had; its gated ones stand.
     pub fn set_plain_always(&self, layer: usize, experts: Vec<std::sync::Arc<dyn ExpertExec>>) {
-        *self.plain_always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+        let mut held = self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.retain(|x| matches!(x, Shared::Gated(_)));
+        held.extend(experts.into_iter().map(Shared::Plain));
     }
 
     /// What [`Self::set_plain_always`] gave `layer`.
     #[must_use]
     pub fn plain_always(&self, layer: usize) -> Vec<std::sync::Arc<dyn ExpertExec>> {
-        self.plain_always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|x| if let Shared::Plain(a) = x { Some(std::sync::Arc::clone(a)) } else { None }).collect()
     }
 
     /// `sum [rows, hidden]` with what `layer` adds whichever experts ran:

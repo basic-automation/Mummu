@@ -53,7 +53,7 @@ const fn routed(shared: Option<SharedExpert>) -> FeedForward {
 
 const EXPERTS: FeedForward = routed(None);
 
-const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
+const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, count: 1, gated: true });
 
 /// The tokens a layer of [`Toy::windowed`] sees.
 pub const WINDOW: usize = 5;
@@ -186,7 +186,7 @@ impl Toy {
     /// and without a shared expert, which has no gate.
     pub fn mixture() -> Self {
         let mut t = Self::hybrid("nobody", EXPERTS, GdnGate::Silu);
-        let shared = Some(SharedExpert { width: 32, gated: false });
+        let shared = Some(SharedExpert { width: 32, count: 1, gated: false });
         t.x.layers.insert(0, layer(Mixer::ShortConv { kernel: 3 }, routed(shared)));
         t.x.layers.push(layer(Mixer::Attention(attention(None)), routed(shared)));
         t
@@ -349,7 +349,7 @@ impl Toy {
             top_k,
             by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
-            shared: Some(SharedExpert { width: 12, gated: false }),
+            shared: Some(SharedExpert { width: 12, count: 1, gated: false }),
             ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
         };
         t.x.expert_widths = vec![widths.to_vec()];
@@ -397,7 +397,7 @@ impl Toy {
     fn sharing(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             if let FeedForward::Routed { shared, .. } = &mut l.ffn {
-                *shared = Some(SharedExpert { width: 64, gated: false });
+                *shared = Some(SharedExpert { width: 64, count: 1, gated: false });
             }
         }
         self
@@ -451,13 +451,25 @@ impl Toy {
             top_k,
             by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
-            shared: Some(SharedExpert { width: shared, gated: false }),
+            shared: Some(SharedExpert { width: shared, count: 1, gated: false }),
             ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
         };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("qwen3", vec![layer(attn, ffn(64, 20)), layer(attn, ffn(48, 12))]);
         t.x.output = Output::Tied;
         t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 12]];
+        t
+    }
+
+    /// [`Self::ungated`] with three experts every token runs in each layer,
+    /// 24 units between them: the header's count says how the part divides.
+    pub fn shared_many(top_k: usize) -> Self {
+        let mut t = Self::ungated(top_k);
+        for l in &mut t.x.layers {
+            if let FeedForward::Routed { shared, .. } = &mut l.ffn {
+                *shared = Some(SharedExpert { width: 24, count: 3, gated: false });
+            }
+        }
         t
     }
 
@@ -603,6 +615,9 @@ impl Toy {
         if ungated {
             let all: Vec<i32> = x.expert_widths.iter().flatten().map(|&w| i32::try_from(w).expect("small")).collect();
             g = g.kv_i32_array(&k("expert_feed_forward_lengths"), &all);
+        }
+        if let Some(count) = x.layers.iter().find_map(|l| if let FeedForward::Routed { shared: Some(s), .. } = l.ffn { Some(s.count) } else { None }) {
+            g = g.kv_u32(&k("expert_shared_count"), n(count));
         }
         let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
         let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
