@@ -713,10 +713,14 @@ mod cube_impl {
 
     /// The (split, grid) pairs worth timing for a K-axis weight: every
     /// combination that divides `k_len` and keeps the shared partials
-    /// within 32 KiB.
-    fn kblock_candidates(k_len: usize, per_word: usize) -> Vec<usize> {
+    /// within 32 KiB. A single row needs the split for parallelism, so
+    /// only wide splits are offered; a batch brings its own parallelism
+    /// (row tiles across the grid), so the small splits — down to none —
+    /// are candidates too and the race decides where the crossover sits.
+    fn kblock_candidates(k_len: usize, per_word: usize, m: usize) -> Vec<usize> {
+        let splits: &[usize] = if m > 1 { &[1, 2, 4, 8, 16] } else { &[4, 8, 16] };
         let mut out = Vec::new();
-        for split in [4usize, 8, 16] {
+        for &split in splits {
             for grid in [1usize, 2, 4, 8] {
                 if k_len.is_multiple_of(split * grid) && 32 * split * per_word * 4 <= 32 << 10 {
                     out.push(kblock_config(split, grid));
@@ -724,6 +728,19 @@ mod cube_impl {
             }
         }
         out
+    }
+
+    /// The launch shape used before a shape's race has settled: a split
+    /// of 16 over 8 workgroups for one row (the widest the shape allows
+    /// otherwise), and for a batch the split of 4 on one grid slice that
+    /// batches ran at fixed before they were raced.
+    fn default_config(candidates: &[usize], m: usize) -> usize {
+        let want = if m > 1 { kblock_config(4, 1) } else { kblock_config(16, 8) };
+        if candidates.contains(&want) {
+            want
+        } else {
+            candidates.last().copied().unwrap_or(1)
+        }
     }
 
     /// Candidate split factors, ordered by a CAPACITY prior.
@@ -763,11 +780,13 @@ mod cube_impl {
         KBlocks,
     }
 
-    /// The packed-GEMV problem the split is chosen for: output width `n`,
-    /// `n_words` packed weight words, contraction length `k_len`, and the
-    /// `per_word` element count implied by the quantization scheme.
+    /// The packed-GEMV problem the split is chosen for: batch `m`, output
+    /// width `n`, `n_words` packed weight words, contraction length
+    /// `k_len`, and the `per_word` element count implied by the
+    /// quantization scheme.
     #[derive(Clone, Copy)]
     struct GemvShape {
+        m: usize,
         n: usize,
         n_words: usize,
         k_len: usize,
@@ -793,6 +812,7 @@ mod cube_impl {
         later: impl FnOnce() -> (u64, MakeRun),
     ) -> usize {
         let GemvShape {
+            m,
             n,
             n_words,
             k_len,
@@ -830,23 +850,23 @@ mod cube_impl {
             }
             out
         });
+        // The batch enters the key bucketed to a power of two, as the
+        // prompt races key their tokens: batches of about a size share a
+        // race instead of every prompt length racing its own.
         let shape = nn_launch::Shape {
-            kernel: "packed-gemv-v1",
+            kernel: "packed-gemv-v2",
             device: format!("{device:?}"),
-            dims: [n, k_len, per_word, layout as usize, 0, 0, 0, 0],
+            dims: [n, k_len, per_word, layout as usize, m.next_power_of_two(), 0, 0, 0],
         };
         let config = |c: usize| [u32::try_from(c).expect("split and grid fit u32"), 0, 0];
-        // A split of 16 over 8 workgroups where the shape allows it, the
-        // widest it allows otherwise.
-        let wide = kblock_config(16, 8);
-        let default = if candidates.contains(&wide) { wide } else { candidates.last().copied().unwrap_or(1) };
+        let default = default_config(&candidates, m);
         let race = move |client: &ComputeClient<R>, t: &nn_launch::Timer<'_>, run: &dyn Fn(usize)| {
             // `sync` blocks until the device drains, which is what makes
             // these numbers comparable: a launch alone returns immediately.
             let best = t.fastest(candidates.iter().map(|&c| config(c)), 3, &|c| run(c[0] as usize), &|| {
                 let _ = cubecl::future::block_on(client.sync());
             })?;
-            eprintln!("[mummu] gemv split for [{k_len} x {n}] (per_word {per_word}, {layout:?}): {:#x} at {:.3} ms", best.0[0], best.1);
+            eprintln!("[mummu] gemv split for [{m} x {k_len} x {n}] (per_word {per_word}, {layout:?}): {:#x} at {:.3} ms", best.0[0], best.1);
             Some(best)
         };
         let (c, _) = nn_launch::pick(&shape, || config(default), &|t| race(client, t, &|c| drop(launch(c))), || {
@@ -971,11 +991,13 @@ mod cube_impl {
         out
     }
 
-    /// Rows of x one workgroup carries through the K-axis kernel: 1 for the
-    /// decode GEMV, 4 for a batch (deriving it from the shape is the
-    /// roadmap's rows-per-launch item).
+    /// Rows of x one workgroup carries through the K-axis kernel: the
+    /// next power of two at or above the batch, at most 8 — one tile for
+    /// a short span, so its weight words are read once for the whole span
+    /// instead of once per 4 rows, and never more registers of
+    /// accumulators (`rows * per_word` per thread) than the cap allows.
     fn kblock_rows(m: usize) -> usize {
-        if m == 1 { 1 } else { 4 }
+        m.next_power_of_two().min(8)
     }
 
     pub(super) fn q4s_gemv_cube<R: CubeRuntime>(
@@ -1025,34 +1047,26 @@ mod cube_impl {
                 Layout::KBlocks => launch_kblocks(&client, &x, &view, config),
             }
         };
-        // A batch of rows has the parallelism the single-row GEMV had to
-        // split K for: one fixed shape, no tuning pass.
-        if layout == Layout::KBlocks && x.meta.shape()[0] > 1 {
-            let split = 4;
-            return launch(kblock_config(
-                if k_len.is_multiple_of(split) {
-                    split
-                } else {
-                    1
-                },
-                1,
-            ));
-        }
-        // Launch shape (split-K in the workgroup, grid split): autotuned per shape.
+        // Launch shape (split-K in the workgroup, grid split): autotuned
+        // per shape, a batch through the same race as a single row — a
+        // batch has parallelism a single row had to split K for, but
+        // where the split stops paying is a measurement, not arithmetic.
         // Forced to 1 when it does not divide k, so odd shapes keep the
         // exact split-1 path.
+        let m = x.meta.shape()[0];
         let mut split = gemv_split_for(
             &client,
             &x.device,
             &w_scales,
             GemvShape {
+                m,
                 n: width,
                 n_words,
                 k_len,
                 per_word,
             },
             layout,
-            (layout == Layout::KBlocks).then(|| kblock_candidates(k_len, per_word)),
+            (layout == Layout::KBlocks).then(|| kblock_candidates(k_len, per_word, m)),
             &launch,
             || {
                 let like = [&x, &w_vals, &w_scales].map(Like::new);
@@ -1164,6 +1178,53 @@ mod cube_impl {
     impl<R: CubeRuntime> Q4GemvOps for CubeBackend<R> {
         fn q4s_gemv(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self> {
             q4s_gemv_cube::<R>(x, &w)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{default_config, kblock_candidates, kblock_config, kblock_rows};
+
+        /// Rows per launch follow the batch: the next power of two at or
+        /// above it, capped at 8.
+        #[test]
+        fn rows_follow_the_batch_up_to_eight() {
+            for (m, rows) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (8, 8), (9, 8), (64, 8), (1024, 8)] {
+                assert_eq!(kblock_rows(m), rows, "m = {m}");
+            }
+        }
+
+        /// A batch is offered the small splits its own parallelism may
+        /// make best, a single row only the wide ones; every candidate
+        /// divides `k_len` and fits the shared partials.
+        #[test]
+        fn a_batch_races_the_small_splits_too() {
+            let (k_len, per_word) = (5120, 16);
+            let single = kblock_candidates(k_len, per_word, 1);
+            let batch = kblock_candidates(k_len, per_word, 64);
+            for c in &batch {
+                let (split, grid) = (c & 0xff, c >> 8);
+                assert!(k_len.is_multiple_of(split * grid), "config {c:#x} divides k");
+                assert!(32 * split * per_word * 4 <= 32 << 10, "config {c:#x} fits shared");
+            }
+            for split in [1, 2] {
+                assert!(batch.contains(&kblock_config(split, 1)), "batch offers split {split}");
+                assert!(!single.contains(&kblock_config(split, 1)), "single row skips split {split}");
+            }
+            // An odd k keeps the exact split-1 launch among a batch's
+            // candidates, so the race can always fall back to it.
+            assert!(kblock_candidates(96, per_word, 8).contains(&kblock_config(1, 1)));
+        }
+
+        /// Before its race settles a batch runs the split it ran at fixed,
+        /// a single row the widest shape.
+        #[test]
+        fn the_default_before_the_race_is_the_old_fixed_shape() {
+            let batch = kblock_candidates(5120, 16, 64);
+            assert_eq!(default_config(&batch, 64), kblock_config(4, 1));
+            let single = kblock_candidates(5120, 16, 1);
+            assert_eq!(default_config(&single, 1), kblock_config(16, 8));
+            assert_eq!(default_config(&[], 64), 1);
         }
     }
 }
