@@ -11,6 +11,7 @@
 //! prints for llama.cpp on the same `IDS.txt`; `secs[0]` is the first time the
 //! process meets that length. `KOKORO_RAW=1` leaves the output stage out and
 //! `KOKORO_PCM_DIR=dir` saves `s{i}.pcm.f32`, for comparing samples;
+//! `KOKORO_APP=n`: as an app starts it, see [`app`].
 //! `KOKORO_SEED=n` fixes the noise (default: the sentence's number).
 
 use std::path::Path;
@@ -54,6 +55,10 @@ fn main() {
     } else {
         mummu::backend::cpu_device()
     };
+    if let Some(limit) = std::env::var("KOKORO_APP").ok().map(|v| v.parse().expect("KOKORO_APP")) {
+        app(&a, &lines, speed, &device, t0, limit);
+        return;
+    }
     let mut model = mummu::init::tuning_first(|| Kokoro::load(Path::new(&a[1]), &device)).expect("load");
     if std::env::var_os("KOKORO_RAW").is_some() {
         model.set_post_processing(false);
@@ -161,6 +166,60 @@ struct Row {
     first_audio_s: Vec<f64>,
     /// Durations, prosody + decoder, vocoder.
     stages: Vec<[f64; 3]>,
+}
+
+/// `KOKORO_APP=n`: an app's launch. The load does not wait for a tune: a
+/// model with nothing known speaks on safe settings while the tune runs
+/// behind it. The second and third line are spoken at once, then the tune
+/// has `n` seconds to end, then both are spoken again. Memory at each point;
+/// `most` is the most resident and swapped memory seen together, every 50 ms
+/// (a phone swaps, which the peak of the resident part hides).
+fn app(a: &[String], lines: &[Vec<u32>], speed: f32, device: &burn::tensor::Device, t0: Instant, limit: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    let kib = |key| status(key).split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let look = move || {
+        MOST.fetch_max(kib("VmRSS:") + kib("VmSwap:"), Relaxed);
+    };
+    std::thread::spawn(move || {
+        loop {
+            look();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let at = |what: &str, tuned: bool, more: serde_json::Value| {
+        look();
+        println!(
+            "APP_JSON {}",
+            serde_json::json!({
+                "at": what, "s": t0.elapsed().as_secs_f64(), "tuned": tuned, "peak_mib": kib("VmHWM:") / 1024,
+                "now_mib": kib("VmRSS:") / 1024, "swap_mib": kib("VmSwap:") / 1024, "most_mib": MOST.load(Relaxed) / 1024, "more": more,
+            })
+        );
+    };
+    let mut model = Kokoro::load(Path::new(&a[1]), device).expect("load");
+    let voice = read_voice(Path::new(&a[2])).expect("voice");
+    at("loaded", model.is_tuned(), serde_json::Value::Null);
+    let speak = |m: &Kokoro, what: &str| {
+        for (i, ids) in lines[1..].iter().take(2).enumerate() {
+            let t = Instant::now();
+            let s = m.synth(ids, Kokoro::style_row(&voice, ids.len()), speed, Some(i as u64)).expect("synth");
+            let more = serde_json::json!({ "took_s": t.elapsed().as_secs_f64(), "audio_s": s.pcm.len() as f64 / f64::from(SAMPLE_RATE) });
+            at(&format!("{what} {}", i + 1), m.is_tuned(), more);
+        }
+    };
+    speak(&model, "sentence");
+    let t = Instant::now();
+    while !model.is_tuned() && t.elapsed().as_secs() < limit {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = model.poll_tune().expect("tune");
+    }
+    at("tune over or time up", model.is_tuned(), serde_json::Value::Null);
+    speak(&model, "again");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    at("at rest", model.is_tuned(), serde_json::Value::Null);
+    // Not through the tune's thread, which may still run.
+    std::process::exit(0);
 }
 
 /// `KOKORO_PIPELINE=N`: sentence i+1's front end runs on an N-thread pool

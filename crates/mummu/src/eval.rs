@@ -78,7 +78,7 @@ pub fn whisper_dir() -> Option<PathBuf> {
 /// [`asr`]'s; `None`: not looked for yet.
 static ASR: Mutex<Option<Option<Arc<Whisper>>>> = Mutex::new(None);
 
-/// Let go of [`asr`]'s Whisper (~170 MiB) once a tune is over; the next
+/// Let go of [`asr`]'s Whisper (~170 MiB) once a clip is judged; the next
 /// caller loads it again. Whoever still holds it keeps it.
 pub(crate) fn forget_asr() {
     let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -87,7 +87,16 @@ pub(crate) fn forget_asr() {
     }
 }
 
-/// The process's Whisper (loaded on the CPU, kept until a tune ends), or
+/// What [`asr`] would take: its weights and, about as much again, what it
+/// computes on 30 s of audio. 0 without one, or with it loaded.
+pub(crate) fn asr_bytes() -> u64 {
+    if ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
+        return 0;
+    }
+    whisper_dir().and_then(|d| std::fs::metadata(d.join("model.safetensors")).ok()).map_or(0, |m| 2 * m.len())
+}
+
+/// The process's Whisper (loaded on the CPU, kept until a tune has judged with it), or
 /// `None` when no checkpoint is found or it fails to load. `MUMMU_ASR=off`
 /// disables it.
 #[must_use]

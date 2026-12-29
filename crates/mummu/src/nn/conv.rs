@@ -420,14 +420,22 @@ impl Floats {
         std::sync::Arc::new(Self { kept: std::sync::RwLock::new(Some(std::sync::Arc::new(taps))), reload, groups, depthwise })
     }
 
+    /// Not read before something asks.
+    fn unread(cig: usize, groups: usize, reload: Reload) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { kept: std::sync::RwLock::new(None), reload: Some(reload), groups, depthwise: cig == 1 })
+    }
+
     fn held(&self) -> Option<std::sync::Arc<Taps>> {
         self.kept.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn load(&self) -> std::sync::Arc<Taps> {
+    fn from_file(&self) -> Tensor<3> {
         let load = self.reload.as_ref().expect("only taps that can be read again are let go");
-        let w = load().unwrap_or_else(|e| panic!("a conv's weights cannot be read again: {e}"));
-        std::sync::Arc::new(Taps::of(&w, self.groups).materialised())
+        load().unwrap_or_else(|e| panic!("a conv's weights cannot be read: {e}"))
+    }
+
+    fn load(&self) -> std::sync::Arc<Taps> {
+        std::sync::Arc::new(Taps::of(&self.from_file(), self.groups).materialised())
     }
 
     /// The taps for one look: read again if they were let go, not kept.
@@ -634,6 +642,15 @@ impl Conv {
             f.reload = Some(reload);
         }
         self
+    }
+
+    /// A conv of weight `[co, ci/g, k]` that `reload` reads once something
+    /// asks: one that goes straight to int8 never holds its floats beside
+    /// the other layers'. [`crate::auto::QuantSite::settle`] reads those of
+    /// one that stays in full precision.
+    #[must_use]
+    pub fn unread([co, cig]: [usize; 2], bias: Option<Tensor<1>>, spec: ConvSpec, reload: Reload) -> Self {
+        Self { spec, ci: cig * spec.groups, co, taps: Floats::unread(cig, spec.groups, reload), bias, int8: None, calib: None, amax: None }
     }
 
     /// Are the float weights in memory?
@@ -843,7 +860,10 @@ impl Conv {
 
     /// The PyTorch-layout weight `[co, ci/g, k]` on the host.
     fn weight_host(&self) -> Vec<f32> {
-        self.host_of(&self.taps.read())
+        match self.taps.held() {
+            Some(t) => self.host_of(&t),
+            None => host(self.taps.from_file()),
+        }
     }
 
     fn host_of(&self, taps: &Taps) -> Vec<f32> {
@@ -927,6 +947,8 @@ impl crate::auto::QuantSite for Conv {
     fn settle(&mut self) {
         if self.int8.is_some() {
             self.taps.let_go();
+        } else {
+            drop(self.taps.get());
         }
     }
 }
@@ -1485,8 +1507,19 @@ mod general_tests {
         c.quantise(None).unwrap();
         assert_eq!(vec3(c.forward(x.clone())), int8);
         c.release();
-        assert_eq!(vec3(c.forward(x)), full);
+        assert_eq!(vec3(c.forward(x.clone())), full);
         assert!(copy.holds_floats());
+        // One that was never read is the same conv, and settles either way.
+        let again = w.clone();
+        let mut c = Conv::unread([8, 8], None, spec, std::sync::Arc::new(move || Ok(again.clone())));
+        assert!(!c.holds_floats() && c.int8_capable());
+        c.quantise(None).unwrap();
+        assert!(!c.holds_floats());
+        assert_eq!(vec3(c.forward(x.clone())), int8);
+        c.release();
+        c.settle();
+        assert!(c.holds_floats());
+        assert_eq!(vec3(c.forward(x.clone())), full);
         // Without a way to read them again they stay.
         let mut c = Conv::new(w, None, spec);
         c.quantise(None).unwrap();
