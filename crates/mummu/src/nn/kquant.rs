@@ -2033,12 +2033,14 @@ mod simd {
             })
             .collect();
         let jobs = &*jobs;
-        crate::flex::team::each(tasks.len(), |t| {
-            let (i, o0, n) = tasks[t];
+        // In pieces a free thread can take over: a thread that loses its
+        // core mid-task holds up the job by a quarter of its rows at most.
+        crate::flex::team::each_units(tasks.len(), |t| tasks[t].2, |t, rows| {
+            let (i, o0, _) = tasks[t];
             let (w, a, y) = (jobs[i].w, jobs[i].a, ys[i]);
-            whole(f, w, a, o0, n, &mut |r, o, v| {
+            whole(f, w, a, o0 + rows.start, rows.len(), &mut |r, o, v| {
                 debug_assert!(r < a.rows());
-                // SAFETY: tasks own disjoint output columns of their job's
+                // SAFETY: pieces own disjoint output columns of their job's
                 // `y`, which outlives the parallel loop.
                 unsafe { *(y as *mut f32).add(r * w.out + o) = v };
             });
@@ -2249,11 +2251,11 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32],
     let first = |each: usize| {
         let per = simd::share(mid, sites.len(), each * threads);
         let spans = mid.div_ceil(per);
-        crate::flex::team::each(sites.len() * spans, |t| {
-            let (e, o0) = (t / spans, t % spans * per);
-            let n = per.min(mid - o0);
+        crate::flex::team::each_units(sites.len() * spans, |t| per.min(mid - t % spans * per), |t, taken| {
+            let (e, o0) = (t / spans, t % spans * per + taken.start);
+            let n = taken.len();
             let [gate, up, _] = &sites[e];
-            // SAFETY: each task owns rows `[o0, o0 + n)` of expert `e`'s
+            // SAFETY: each piece owns rows `[o0, o0 + n)` of expert `e`'s
             // activation, and `act` outlives the job.
             let g = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(e * mid + o0), n) };
             let mut u = vec![0f32; n];
@@ -2268,10 +2270,10 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32],
     let yp = y.as_mut_ptr() as usize;
     let second = |each: usize| {
         let per = simd::share(out, 1, each * threads);
-        crate::flex::team::each(out.div_ceil(per), |t| {
-            let o0 = t * per;
-            let n = per.min(out - o0);
-            // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
+        crate::flex::team::each_units(out.div_ceil(per), |t| per.min(out - t * per), |t, taken| {
+            let o0 = t * per + taken.start;
+            let n = taken.len();
+            // SAFETY: each piece owns outputs `[o0, o0 + n)`; `y` outlives the job.
             let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
             for ((s, a), &w) in sites.iter().zip(&mids).zip(weights) {
                 simd::span(&s[2].w, a, o0, n, &mut |_, o, v| {
