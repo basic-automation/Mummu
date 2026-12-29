@@ -595,7 +595,13 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
     out.ppl_loss(base).map_or_else(|| out.distance(base), |l| share(charged(l), QUALITY_LEFT.get()))
 }
 
-/// Prefix of the persisted knob picks (bump when their meaning changes).
+/// Prefix of the persisted knob picks. Bump only when the judging or the
+/// saved form changes for every knob at once, so no saved pick can be
+/// trusted; a knob whose own settings change meaning gets an entry in
+/// [`KNOB_VERSIONS`] instead, and a changed number of settings is caught
+/// by the stamp saved with its pick ([`stale`]). Either way only that
+/// knob is raced again, not the whole model: every machine tuning Kokoro
+/// once more after an update was the cost of the one key.
 /// v9: `weights-precision` plus `ffn-router-sample` and keep-all as a timed
 /// candidate, in one bump. v10: `moe-miss-split` / placement target the
 /// GPU for a host-run row pool and the host for a sequence pool
@@ -619,6 +625,19 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// main's host prefill arms. v23: that switch has a third setting, the
 /// integer tensor cores. v24: a fourth one before it, sums in f16.
 pub const KNOBS_KEY: &str = "knobs-v24";
+
+/// Knobs whose settings have changed meaning since they were first
+/// offered, and how many times: bump a knob's entry here (add it at 1)
+/// when what its settings do changes under the same name and number, so
+/// its saved pick is raced again and no other knob's is. A knob not
+/// listed is at version 0, as every pick saved before stamps is taken to
+/// be.
+const KNOB_VERSIONS: &[(&str, u32)] = &[];
+
+/// The version of `name`'s meaning now ([`KNOB_VERSIONS`]).
+fn knob_version(name: &str) -> u32 {
+    KNOB_VERSIONS.iter().find(|(n, _)| *n == name).map_or(0, |(_, v)| *v)
+}
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -1036,6 +1055,13 @@ struct KnobCache {
     state: Option<String>,
     /// Chosen setting per knob name.
     picks: Vec<(String, usize)>,
+    /// What each pick was tuned under: knob name, the version of its
+    /// meaning ([`knob_version`]) and how many settings it had. A pick
+    /// whose stamp no longer matches the knob as offered is raced again
+    /// alone ([`stale`]). Empty in tunes saved before stamps: those
+    /// picks stand as they are, and are stamped when next saved.
+    #[serde(default)]
+    stamps: Vec<(String, u32, usize)>,
     /// Tuned on a loaded machine: used like any other, and redone when a
     /// server on a quiet one has nothing to do ([`KnobTuning`]).
     busy: bool,
@@ -1156,6 +1182,9 @@ struct Partial {
     /// Some of it was timed on a loaded machine.
     busy: bool,
     picks: Vec<(String, usize)>,
+    /// As [`KnobCache::stamps`], for the picks settled so far.
+    #[serde(default)]
+    stamps: Vec<(String, u32, usize)>,
     /// Seconds the knob after them has had so far ([`knob_limit`]).
     #[serde(default)]
     spent: f64,
@@ -1172,6 +1201,18 @@ fn knobs_key(id: &str) -> String {
 /// Saved picks as the knobs are now ([`crate::flex::switches::still_offered`]).
 fn offered(picks: &mut [(String, usize)]) {
     picks.iter_mut().for_each(|(n, s)| *s = crate::flex::switches::still_offered(n, *s));
+}
+
+/// The stamp of each of `knobs` as they are now ([`KnobCache::stamps`]).
+fn stamps_of(knobs: &[Knob]) -> Vec<(String, u32, usize)> {
+    knobs.iter().map(|k| (k.name.clone(), knob_version(&k.name), k.settings)).collect()
+}
+
+/// Was `k`'s pick saved under another meaning, or another number of
+/// settings, than it has now? Then it is raced again, alone. No stamp
+/// (a tune saved before stamps) is not stale: the pick stands.
+fn stale(stamps: &[(String, u32, usize)], k: &Knob) -> bool {
+    stamps.iter().find(|(n, _, _)| n == &k.name).is_some_and(|(_, v, settings)| *v != knob_version(&k.name) || *settings != k.settings)
 }
 
 /// The picks saved under `id`, unless they are known to have been timed on
@@ -1235,6 +1276,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         // Those for this hardware too: raced again if they were timed on a
         // busy machine, or do not hold.
         hints.clone_from(&c.picks);
+        hints.retain(|(n, _)| knobs.iter().any(|k| &k.name == n && !stale(&c.stamps, k)));
         if c.from != crate::known::SIMILAR {
             let picks: Vec<usize> = knobs.iter().filter_map(|k| c.picks.iter().find(|(n, _)| *n == k.name).map(|(_, s)| *s)).collect();
             if picks_hold(m, &knobs, &picks, quant)? {
@@ -1251,6 +1293,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     if let Some(c) = cached.as_mut().filter(|c| !now.guess && !c.guess.is_empty()) {
         if elsewhere(&c.guess, &now) {
             hints.clone_from(&c.picks);
+            hints.retain(|(n, _)| knobs.iter().any(|k| &k.name == n && !stale(&c.stamps, k)));
         } else {
             // The timing agrees with the guess: they are what they would be.
             c.guess.clear();
@@ -1260,13 +1303,16 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
     }
     let cached = cached.filter(|c| settled(c.passing(&now)));
-    // Picks of knobs the cache has, should another one be missing.
-    let mut had: Vec<(String, usize)> = cached.as_ref().map(|c| c.picks.clone()).unwrap_or_default();
+    // Picks of knobs the cache has, should another one be missing or have
+    // changed since its pick was saved: those keep theirs, and only the
+    // missing or changed knob is raced.
+    let mut had: Vec<(String, usize)> =
+        cached.as_ref().map(|c| c.picks.iter().filter(|(n, _)| knobs.iter().any(|k| &k.name == n && !stale(&c.stamps, k))).cloned().collect()).unwrap_or_default();
     let had_busy = cached.as_ref().is_some_and(|c| c.provisional() || elsewhere(&c.guess, &now));
     if let Some(mut c) = cached {
         let picks: Option<Vec<usize>> = knobs
             .iter()
-            .map(|k| c.picks.iter().find(|(n, _)| *n == k.name).map(|(_, s)| if *s < k.settings { *s } else { 0 }))
+            .map(|k| c.picks.iter().find(|(n, _)| *n == k.name).filter(|_| !stale(&c.stamps, k)).map(|(_, s)| if *s < k.settings { *s } else { 0 }))
             .collect();
         if let Some(mut picks) = picks {
             had.clear();
@@ -1288,6 +1334,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
                     if all {
                         c.loss = Some(l);
                         c.picks = knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect();
+                        c.stamps = stamps_of(&knobs);
                         if let Ok(j) = serde_json::to_string(&c) {
                             crate::persist::write(&key, &j);
                         }
@@ -1314,6 +1361,15 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
                     m.set_knob(i, *s);
                     if trace && *s > 0 {
                         eprintln!("mummu::auto: knob {} at {} (cached)", knobs[i].name, m.describe_knob(i, *s));
+                    }
+                }
+                // Picks saved before stamps stand as they are; stamp them
+                // as tuned under the knobs as they are now, so a later
+                // change to one knob is caught and raced alone.
+                if knobs.iter().any(|k| !c.stamps.iter().any(|(n, _, _)| n == &k.name)) {
+                    c.stamps = stamps_of(&knobs);
+                    if let Ok(j) = serde_json::to_string(&c) {
+                        crate::persist::write(&key, &j);
                     }
                 }
                 debit(Some(loss));
@@ -1362,6 +1418,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let stopped = stopped.and_then(|p| {
         if elsewhere(&p.guess, &now) {
             hints.clone_from(&p.picks);
+            hints.retain(|(n, _)| knobs.iter().any(|k| &k.name == n && !stale(&p.stamps, k)));
             return None;
         }
         Some(p)
@@ -1371,9 +1428,16 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         Some(p) if !p.picks.is_empty() && p.guess != now.plan => SEVERAL.into(),
         _ => now.plan.clone(),
     };
-    let (settled, settled_busy, spent) = stopped.map_or_else(Default::default, |p| (p.picks, p.busy, p.spent));
+    let (settled, settled_busy, spent, settled_stamps) = stopped.map_or_else(Default::default, |p| (p.picks, p.busy, p.spent, p.stamps));
     let save = |picks: &[usize], busy: bool, spent: f64| {
-        let so_far = Partial { on: on.clone(), busy, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), spent, guess: guess.clone() };
+        let so_far = Partial {
+            on: on.clone(),
+            busy,
+            picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(),
+            stamps: stamps_of(&knobs[..picks.len()]),
+            spent,
+            guess: guess.clone(),
+        };
         if let Ok(j) = serde_json::to_string(&so_far) {
             crate::persist::note(&partial, &j);
         }
@@ -1386,7 +1450,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     for (i, k) in knobs.iter().enumerate() {
         let known = had.iter().find(|(n, s)| *n == k.name && *s < k.settings).map(|(_, s)| (*s, had_busy));
         let known = known.or_else(|| {
-            let same = |(n, s): &&(String, usize)| *n == k.name && *s < k.settings && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name);
+            let same = |(n, s): &&(String, usize)| *n == k.name && *s < k.settings && !stale(&settled_stamps, k) && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name);
             settled.get(i).filter(same).map(|(_, s)| (*s, settled_busy))
         });
         crate::init::room_for(0);
@@ -1478,7 +1542,17 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         };
         eprintln!("mummu::auto: knobs tuned in {:.1} s{how}", t0.elapsed().as_secs_f64());
     }
-    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss, on, distance, from: String::new(), guess };
+    let c = KnobCache {
+        state,
+        picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(),
+        stamps: stamps_of(&knobs),
+        busy,
+        loss,
+        on,
+        distance,
+        from: String::new(),
+        guess,
+    };
     if let Ok(j) = serde_json::to_string(&c) {
         crate::persist::write(&key, &j);
         crate::persist::remove(&partial);
@@ -1896,10 +1970,15 @@ pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(us
 }
 
 /// The setting auto chose (and cached on this machine) for knob `knob` of
-/// the weights tuned under `id` (`None`: not tuned here yet).
+/// the weights tuned under `id` (`None`: not tuned here yet, or the knob's
+/// settings have changed meaning since, so the pick is not this knob's).
 #[must_use]
 pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
-    saved_knobs(id, "")?.picks.iter().find(|(n, _)| n == knob).map(|(_, s)| *s)
+    let c = saved_knobs(id, "")?;
+    if c.stamps.iter().find(|(n, _, _)| n == knob).is_some_and(|(_, v, _)| *v != knob_version(knob)) {
+        return None;
+    }
+    c.picks.iter().find(|(n, _)| n == knob).map(|(_, s)| *s)
 }
 
 /// Has [`tune_knobs`] cached a choice for the weights tuned under `id` on
@@ -2337,7 +2416,11 @@ impl KnobTuning {
         let left = Ledger::of(&self.id, &self.device).left(ledger::KNOBS);
         let cached = saved_knobs(&key, crate::backend::runtime_name(&self.device))
             .filter(|c| c.picks.iter().all(|(_, s)| *s == 0) || c.loss.is_some_and(|l| ledger::still_fits(l, left)));
-        let pick = |k: &Knob| cached.as_ref().and_then(|c| c.picks.iter().find(|(n, _)| *n == k.name)).map(|(_, s)| if *s < k.settings { *s } else { 0 });
+        // A knob changed since its pick was saved has no pick: exact
+        // until its race, and the race is still to do.
+        let pick = |k: &Knob| {
+            cached.as_ref().filter(|c| !stale(&c.stamps, k)).and_then(|c| c.picks.iter().find(|(n, _)| *n == k.name)).map(|(_, s)| if *s < k.settings { *s } else { 0 })
+        };
         for (k, set) in &knobs {
             set(pick(k).unwrap_or(0));
         }
@@ -5247,7 +5330,7 @@ mod knob_tests {
             format!("{KNOBS_KEY}-{}-{}", self.weights_id(), crate::persist::cpu_fingerprint())
         }
         fn save(&self, pick: usize, loss: Option<f64>) {
-            let c = KnobCache { state: None, picks: vec![("k".into(), pick)], busy: false, loss, on: String::new(), distance: None, guess: String::new(), from: String::new() };
+            let c = KnobCache { state: None, picks: vec![("k".into(), pick)], stamps: Vec::new(), busy: false, loss, on: String::new(), distance: None, guess: String::new(), from: String::new() };
             crate::persist::write(&self.key(), &serde_json::to_string(&c).unwrap());
         }
         fn entry(&self) -> f64 {
@@ -5383,6 +5466,60 @@ mod knob_tests {
         // Exact picks lose nothing: no judgement either.
         m.save(0, None);
         assert_eq!((tune_knobs(&mut m).unwrap(), m.samples.get(), m.entry()), (vec![0], 2, 0.0));
+    }
+
+    /// An update that changes one knob races that knob alone: the other
+    /// keeps its saved pick, even one a race would now take back. A tune
+    /// saved before stamps stands as it is, and is stamped as it stands.
+    #[test]
+    fn only_a_changed_knob_is_tuned_again() {
+        struct Two {
+            s: [usize; 2],
+            samples: std::cell::Cell<usize>,
+        }
+        impl AutoModel for Two {
+            fn weights_id(&self) -> String {
+                "changed-knob".into()
+            }
+            fn run_sample(&self) -> Result<Output, String> {
+                self.samples.set(self.samples.get() + 1);
+                // `a` at 1 is slower than exact now; `b` is faster the
+                // higher it goes. Neither loses anything.
+                let us = 10_000 + 5_000 * self.s[0] as u64 - 2_000 * self.s[1] as u64;
+                clock::spend(std::time::Duration::from_micros(us));
+                Ok(Output::Logits { rows: vec![0.0, 0.0], vocab: 2 })
+            }
+            fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+                Vec::new()
+            }
+            fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+            fn knobs(&self) -> Vec<Knob> {
+                vec![Knob { name: "a".into(), settings: 2, raced_inside: false }, Knob { name: "b".into(), settings: 3, raced_inside: false }]
+            }
+            fn set_knob(&mut self, knob: usize, s: usize) {
+                self.s[knob] = s;
+            }
+        }
+        let key = format!("{KNOBS_KEY}-changed-knob-{}", crate::persist::cpu_fingerprint());
+        let save = |picks: Vec<(String, usize)>, stamps: Vec<(String, u32, usize)>| {
+            let c = KnobCache { state: None, picks, stamps, busy: false, loss: Some(0.0), on: String::new(), distance: Some(0.0), guess: String::new(), from: String::new() };
+            crate::persist::write(&key, &serde_json::to_string(&c).unwrap());
+        };
+        // `b` had two settings when its pick was saved; it has three now.
+        save(vec![("a".into(), 1), ("b".into(), 0)], vec![("a".into(), 0, 2), ("b".into(), 0, 2)]);
+        let mut m = Two { s: [0, 0], samples: std::cell::Cell::new(0) };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1, 2], "`a` kept, `b` raced to its new setting");
+        assert_eq!(saved_knobs("changed-knob", "").unwrap().stamps, [("a".into(), 0, 2), ("b".into(), 0, 3)]);
+        // As an older version wrote it, without stamps: used as it is,
+        // without a run, and stamped for next time.
+        save(vec![("a".into(), 1), ("b".into(), 0)], Vec::new());
+        let old = crate::persist::read(&key).unwrap().replace(",\"stamps\":[]", "");
+        assert!(!old.contains("stamps"));
+        crate::persist::write(&key, &old);
+        let mut m = Two { s: [0, 0], samples: std::cell::Cell::new(0) };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1, 0]);
+        assert_eq!(m.samples.get(), 0, "no race, no judgement");
+        assert_eq!(saved_knobs("changed-knob", "").unwrap().stamps, [("a".into(), 0, 2), ("b".into(), 0, 3)]);
     }
 
     #[test]
@@ -5577,7 +5714,7 @@ mod device_tests {
         assert_eq!(tune("guess-other", "y", false, true), (1, true, false), "raced there, for good");
         assert_eq!(mark("guess-other"), "");
         // A stopped race on two guesses is of neither.
-        let partial = Partial { on: "a".into(), busy: false, picks: vec![("k".into(), 1)], spent: 0.0, guess: "x".into() };
+        let partial = Partial { on: "a".into(), busy: false, picks: vec![("k".into(), 1)], stamps: Vec::new(), spent: 0.0, guess: "x".into() };
         crate::persist::write(&format!("{}-partial", knobs_key("guess-moved")), &serde_json::to_string(&partial).unwrap());
         assert_eq!(tune("guess-moved", "y", true, true).0, 1);
         assert_eq!(mark("guess-moved"), SEVERAL);
