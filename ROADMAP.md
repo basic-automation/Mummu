@@ -4463,7 +4463,7 @@
       side of it, which is the only claim a reformat is entitled to make. Still no `rustfmt.toml` and
       deliberately so — adding one would turn future drift into a house-style argument instead of a
       one-command fix.*
-- [ ] **The parity and budget gates need a compile-only CI leg.** The 35-target breakage above
+- [x] **The parity and budget gates need a compile-only CI leg.** Done 2026-12-29: compile-only CI leg added (.github/workflows/check.yml); untested until release testing. The 35-target breakage above
   *(2026-12-28, still open: The repository still has no CI workflow. The shared test run builds and tests each merge, but nothing checks all targets on GitHub.)*
       survived several runs precisely because `cargo test` (which compiles only what it runs) and
       `cargo build` (default targets) both stayed green while `--all-targets` was red. A cheap
