@@ -499,7 +499,7 @@ pub fn warm_host(g: &Graph) -> usize {
     let mut warm = Warm(0);
     for n in &g.nodes {
         if let Block::Head(Head::Linear(h)) = &n.block
-            && crate::flex::head::enabled()
+            && g.host.bounded_head()
         {
             let w = h.weight.val();
             if Warm::packed(&w) {

@@ -8285,6 +8285,25 @@
     backend (`chunk_plan`), from a measurement on one machine: on a busy PC chunks were about 3x
     faster at 3 to 6 tokens and 2x at 64, with noisy reversals at 8 and 16, so the processor's
     threshold stayed at 4. On cards launch cost dominates: chunk 64 and at most about 4 steps one by
+    one. It should be a timed race like the others.
+  - [x] **Bounded output layer switched on without a race.** `flex/head.rs` with `MUMMU_HEAD_BOUND`
+    and `MUMMU_HEAD_TOPK` (1,024) applies to a whole process and changes the probabilities of the
+    full vocabulary; its own comment records a case where it lost badly (469 ms against 68 ms). It
+    should be a per-model choice judged by auto, or be deleted where the two-pass output layer
+    replaced it. Done 2026-12-29: it is a per-model choice now, not deleted — the two-pass layer
+    serves native k-quant heads read for the best token only, the bounded walk a packed-Q4 head
+    read for a request's candidates, so neither replaces the other. `host-head-bounded` joins
+    auto's knobs where the head fits it (plain packed-Q4 linear on flex), timed as a best-token
+    request runs it and never judged by (the judge reads every logit; the walk's unevaluated
+    coordinates are sentinels), exactly the two-pass head's terms; the pick persists per model
+    with the other knob picks and untuned means dense. Both variables are gone: the width is the
+    sampler's own 1,024 cap as a constant, narrowed per request as before, and a best-token
+    request now walks at k = 1 (the running maximum prunes; the 469 ms case was k = 1,024's
+    threshold deep in the bulk). Serve no longer switches it on at load. Not yet measured on a
+    real model: whether the race takes it anywhere, and what it then saves, is release testing;
+    a head auto quantizes to Q4 during the same tune is offered the knob from the next tune on,
+    since the offer is read off the weights as they stand.
+  - [ ] **Hand-chosen constants.** Named by the audit of December 2026 as needing a measurement or a
     one. It should be a timed race like the others. Done 2026-12-29: `recurrence_raced` races the
     sequential loop against chunk lengths 2 to 128 per machine, device, dtype and shape (batch,
     heads, head width, span bucket) through the launch-race machinery, persisted like the kernel
@@ -8296,9 +8315,6 @@
     overrides are gone with it. Untested until release testing: which plan wins on which machine
     is exactly what the race now measures there.
   - [ ] **Bounded output layer switched on without a race.** `flex/head.rs` with `MUMMU_HEAD_BOUND`
-    and `MUMMU_HEAD_TOPK` (1,024) applies to a whole process and changes the probabilities of the
-    full vocabulary; its own comment records a case where it lost badly (469 ms against 68 ms). It
-    should be a per-model choice judged by auto, or be deleted where the two-pass output layer
     replaced it.
   - [x] **Hand-chosen constants.** Named by the audit of December 2026 as needing a measurement or a
     derivation: `IDLE` = 600 s, `HOTNESS_ALPHA` = 0.3, `MAX_WINDOW` = 8 drafted tokens, session span

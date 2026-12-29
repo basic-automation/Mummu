@@ -39,8 +39,12 @@
 //! documented boundary: exact for greedy and for `top_k <= head_k()`
 //! sampling; larger sampler `top_k` truncates to the computed candidates).
 //! Anything that reads the FULL softmax (the parity harness's logprob
-//! legs) must keep the dense head: this path defaults OFF in the library
-//! and is switched on by serve ([`set_enabled`]).
+//! legs, auto's judge) must keep the dense head. Whether the walk runs
+//! at all is one model's pick, raced by auto against the dense head
+//! (`flex::switches::bounded_head_knob`): it prunes by this model's row
+//! norms, so on one model it streams a fraction of the head and on
+//! another it evaluates nearly every row and loses to dense — no
+//! process-wide switch can say which. Untuned, the dense head runs.
 //!
 //! ## The hot set (P4.5)
 //!
@@ -91,29 +95,14 @@ const BATCH: usize = 64;
 /// Far below any real logit; softmax weight underflows to exactly 0.
 pub const SENTINEL: f32 = -1.0e30;
 
-/// Is the bounded head enabled?
-///
-/// Default OFF in the library (the parity harness reads full-vocab
-/// logprobs, which sentinels would perturb); serve calls [`set_enabled`] at
-/// startup. Whether auto should judge it per model is the roadmap's
-/// bounded-output-layer item.
+/// How many exact top logits the bounded head returns when a request
+/// does not say: 1024, `decode::sample_id`'s own candidate cap, so
+/// default sampling consults nothing the head did not compute. A
+/// constant, not a setting: a request that reads fewer candidates
+/// narrows it ([`RequestTopK`], and a best-token request reads one),
+/// and nothing may widen it past what the sampler consults.
 #[must_use]
-pub fn enabled() -> bool {
-    SWITCH.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Programmatic enablement (serve's startup call).
-pub fn set_enabled(v: bool) {
-    SWITCH.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// How many exact top logits the bounded head returns (1024 —
-/// `decode::sample_id`'s own candidate cap, so default sampling consults
-/// nothing the head did not compute).
-#[must_use]
-pub fn head_k() -> usize {
+pub const fn head_k() -> usize {
     1024
 }
 
@@ -150,20 +139,16 @@ impl Drop for RequestTopK {
     }
 }
 
-/// Whether a caller scoped the k it needs ([`RequestTopK`]).
-///
-/// Without one the bounded head walks to [`head_k`]'s safe default, which
-/// costs more than the dense head (see `REQUEST_TOPK`), so a caller that
-/// cannot say which k it needs keeps the dense head.
-#[must_use]
-pub fn request_k_active() -> bool {
-    REQUEST_TOPK.load(std::sync::atomic::Ordering::Relaxed) != 0
-}
-
-/// The k the next head evaluation uses: the request override when one is
-/// active, else the env default.
+/// The k the next head evaluation uses: one where only the best token
+/// is read ([`crate::models::BestOnly`] — the threshold is then the
+/// running maximum and the bound prunes hardest, where [`head_k`]'s
+/// threshold sits deep in the bulk and prunes almost nothing), else
+/// the request override when one is active, else [`head_k`].
 #[must_use]
 pub fn effective_k() -> usize {
+    if crate::models::BestOnly::active() {
+        return 1;
+    }
     match REQUEST_TOPK.load(std::sync::atomic::Ordering::Relaxed) {
         0 => head_k(),
         k => k,
@@ -710,6 +695,13 @@ mod tests {
     #[test]
     fn request_topk_overrides_and_resets() {
         assert_eq!(effective_k(), head_k());
+        {
+            // A best-token request reads one candidate whatever the
+            // request scope says: k = 1 is where the bound prunes.
+            let _best = crate::models::BestOnly::carry(true);
+            let _wide = RequestTopK::set(2000);
+            assert_eq!(effective_k(), 1);
+        }
         {
             let _a = RequestTopK::set(2000);
             assert_eq!(effective_k(), 2000);

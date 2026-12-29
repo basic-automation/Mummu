@@ -3631,6 +3631,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
         .chain(sides.into_iter().flat_map(|side| crate::flex::switches::host_knobs(&graph.host, side, has_gdn)))
         .chain(graph.two_pass_head_fits().then(|| crate::flex::switches::two_pass_head_knob(&graph.host)))
+        .chain(graph.bounded_head_fits().then(|| crate::flex::switches::bounded_head_knob(&graph.host)))
         .collect();
     let routed = graph.nodes.iter().find_map(|n| n.block.routed().map(|r| (Arc::clone(&r.pool), r.way().top_k)));
     if let Some((pool, k)) = routed {

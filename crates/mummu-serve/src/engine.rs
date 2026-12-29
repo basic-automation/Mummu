@@ -568,12 +568,11 @@ fn load_any(
     device: &Device,
     backend: BackendChoice,
 ) -> Result<(Stored, Tokenizer, mummu::auto::Races, placement::Background), String> {
-    // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
-    // greedy reads the argmax and the sampler consults only its top-k
-    // candidates, both of which the bounded head reproduces exactly — the
-    // full-softmax consumers that need the dense head are the parity
-    // harness's, and it never sets this.
-    mummu::flex::head::set_enabled(true);
+    // The bounded-exact host lm_head (SPEC P4.3/P4.4) is not serve's to
+    // switch on: whether its bound prunes this model's head or walks
+    // nearly every row is auto's per-model race
+    // (`host-head-bounded`), run by the tune below and persisted with
+    // the other picks. Untuned, the dense head runs.
     let dir = spec.dir(models_root);
     let mut eot = None;
     let (mut lm, tokenizer, weights) = match &spec.format {
@@ -2076,7 +2075,7 @@ fn token_bytes_for(source: &SourceId, model: &str, tok: &Tokenizer) -> Arc<mummu
 /// vocab), sampling reads its `top_k`, and a constrained decode needs a
 /// window wide enough for the grammar to find an admissible token.
 /// Overlapping requests combine via `fetch_max`, and the drop falls back to
-/// the safe env default.
+/// the safe default width.
 fn head_k_for(req: &GenerationRequest<'_>) -> usize {
     match &req.format {
         Some(_) => CONSTRAINED_HEAD_K,

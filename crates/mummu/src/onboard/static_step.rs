@@ -323,7 +323,7 @@ impl Graph {
     /// host head.
     #[must_use]
     pub fn static_bounded_head(&self) -> bool {
-        crate::flex::head::enabled()
+        self.host.bounded_head()
             && self.nodes.iter().any(|n| matches!(&n.block, Block::Head(super::ir::Head::Linear(l)) if crate::backend::is_flex(&l.weight.val().device())))
     }
 
