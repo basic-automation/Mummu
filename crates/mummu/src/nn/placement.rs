@@ -140,130 +140,85 @@ impl Row {
 }
 
 /// Seconds a row of one class costs per token.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rates {
     /// Every expert resident (nothing crosses).
     pub full_s: f64,
     /// None resident: the host's work and both crossings.
     pub host_s: f64,
-    /// A partly resident row: `a + b·hits + c·misses + d·hits²/k`. The last
-    /// term is the bend a straight line cannot show: past some share on the
-    /// device a row gets slower again, where host and device share one
-    /// memory (phones, integrated GPUs). `d` is 0 where no bend was timed.
-    pub mixed: [f64; 4],
+    /// A partly resident row, timed at these `(hits, seconds)` and priced
+    /// between them: past a balance point more experts on the device can
+    /// slow the row again, and a split can beat the whole row, where host
+    /// and device share one memory (phones, integrated GPUs). A line
+    /// through the points can say neither. Sorted by hits; empty: never
+    /// timed in part.
+    pub mixed: Vec<(f64, f64)>,
 }
 
 impl Rates {
     /// Nothing timed yet.
-    pub const UNKNOWN: Self = Self { full_s: f64::MAX, host_s: 0.0, mixed: [f64::MAX, 0.0, 0.0, 0.0] };
+    pub const UNKNOWN: Self = Self { full_s: f64::MAX, host_s: 0.0, mixed: Vec::new() };
 
     /// Was everything timed that a plan for a row of `units` can use? What
     /// was not (no room at the time, a failed upload) is never planned, so
     /// it has to be timed again once there is room.
     #[must_use]
     pub fn complete(&self, units: usize) -> bool {
-        self.host_s > 0.0 && self.full_s < f64::MAX && (units <= 1 || self.mixed[0] < f64::MAX)
+        self.host_s > 0.0 && self.full_s < f64::MAX && (units <= 1 || !self.mixed.is_empty())
     }
 
-    /// Seconds of `row` with `hits` of its experts' runs on the device.
+    /// Seconds of a partly resident row with `hits` of its experts' runs on
+    /// the device: between the timed points, and no dearer or cheaper
+    /// than the nearest of them outside their range.
     #[must_use]
-    pub fn partial_s(&self, row: &Row, hits: f64) -> f64 {
-        let k = row.k as f64;
-        let [a, b, c, d] = self.mixed;
-        a + b * hits + c * (k - hits).max(0.0) + if k > 0.0 { d * hits * hits / k } else { 0.0 }
+    pub fn partial_s(&self, _row: &Row, hits: f64) -> f64 {
+        let Some(&first) = self.mixed.first() else { return f64::MAX };
+        let mut prev = first;
+        if hits <= prev.0 {
+            return prev.1;
+        }
+        for &p in &self.mixed[1..] {
+            if hits <= p.0 {
+                return if p.0 > prev.0 { prev.1 + (p.1 - prev.1) * (hits - prev.0) / (p.0 - prev.0) } else { p.1 };
+            }
+            prev = p;
+        }
+        prev.1
     }
 
-    /// Seconds one more hit saves at `hits` of `k` runs: a miss not run at
-    /// home, less what the bend charges for crowding the device. At or
-    /// below 0, more experts on the device make the row slower.
+    /// Seconds one more hit saves at `hits`: the fall of the timed segment
+    /// there. At or below 0, more experts on the device make the row
+    /// slower, or no segment was timed there.
     #[must_use]
-    pub fn miss_saving(&self, hits: f64, k: f64) -> f64 {
-        let [_, b, c, d] = self.mixed;
-        c - b - if k > 0.0 { 2.0 * d * hits / k } else { 0.0 }
+    pub fn miss_saving(&self, hits: f64) -> f64 {
+        if self.mixed.len() < 2 {
+            return 0.0;
+        }
+        let seg = self.mixed.windows(2).find(|w| hits < w[1].0).unwrap_or(&self.mixed[self.mixed.len() - 2..]);
+        let ((ha, sa), (hb, sb)) = (seg[0], seg[1]);
+        if hb > ha { (sa - sb) / (hb - ha) } else { 0.0 }
     }
 
-    /// `[a, b, c, d]` through timed points `(hits, seconds)` of a row
-    /// running `k` experts: a line in hits, bent up (`d > 0`) where the
-    /// points say more hits stop helping. Least squares either way, every
-    /// slope at least 0; a bend that fits worse than the line, or bends
-    /// down, is not taken.
+    /// The timed points themselves, sorted by hits, points at one hit
+    /// count taken at their median seconds: a partly resident row is
+    /// priced between them, not by a line through them.
     #[must_use]
-    pub fn fit(points: &[(f64, f64)], k: f64) -> [f64; 4] {
-        // seconds = (a + c·k) + (b - c)·hits + (d/k)·hits²: a curve in
-        // hits. `a` and `c` are not separable at one k; what plans need is
-        // the curve, so the fixed part is `a` and the slope is split as
-        // b = 0 or c = 0.
-        let line = |points: &[(f64, f64)]| {
-            let n = points.len().max(1) as f64;
-            let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
-            let sxx: f64 = points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
-            let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
-            let slope = if sxx > 0.0 { sxy / sxx } else { 0.0 };
-            ((my - slope * mx).max(0.0), slope)
-        };
-        let split = |at0: f64, slope: f64, d: f64| {
-            if slope <= 0.0 {
-                // Each hit saves `-slope`: that is what a miss costs.
-                let c = -slope;
-                [(at0 - c * k).max(0.0), 0.0, c, d]
-            } else {
-                [at0, slope, 0.0, d]
+    pub fn fit(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut pts: Vec<(f64, f64)> = points.iter().copied().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut j = i + 1;
+            while j < pts.len() && pts[j].0 == pts[i].0 {
+                j += 1;
             }
-        };
-        let (at0, slope) = line(points);
-        let bent = Self::bend(points, k).filter(|&[a, b, c, d]| {
-            // Taken only where it says the timed points better than the line.
-            let err = |f: &dyn Fn(f64) -> f64| points.iter().map(|p| (f(p.0) - p.1).powi(2)).sum::<f64>();
-            err(&|h| a + b * h + c * (k - h).max(0.0) + d * h * h / k.max(1.0)) < err(&|h| at0 + slope * h)
-        });
-        bent.unwrap_or_else(|| split(at0, slope, 0.0))
-    }
-
-    /// The bent fit of [`Self::fit`], where the points bend up at all:
-    /// `seconds = α + β·hits + γ·hits²` with `γ > 0`, spelled as
-    /// `[a, b, c, d]`. `None` with fewer than three hit counts timed, or
-    /// where the spelling would need a negative part.
-    fn bend(points: &[(f64, f64)], k: f64) -> Option<[f64; 4]> {
-        let mut hs: Vec<f64> = points.iter().map(|p| p.0).collect();
-        hs.sort_by(f64::total_cmp);
-        hs.dedup();
-        if hs.len() < 3 || k <= 0.0 {
-            return None;
+            let mut secs: Vec<f64> = pts[i..j].iter().map(|p| p.1).collect();
+            secs.sort_by(f64::total_cmp);
+            out.push((pts[i].0, secs[secs.len() / 2]));
+            i = j;
         }
-        // Normal equations for [1, h, h²], solved by elimination.
-        let mut m = [[0.0; 4]; 3];
-        for &(h, s) in points {
-            let v = [1.0, h, h * h];
-            for i in 0..3 {
-                for j in 0..3 {
-                    m[i][j] += v[i] * v[j];
-                }
-                m[i][3] += v[i] * s;
-            }
-        }
-        for i in 0..3 {
-            let piv = (i..3).max_by(|&x, &y| m[x][i].abs().total_cmp(&m[y][i].abs()))?;
-            if m[piv][i].abs() < 1e-18 {
-                return None;
-            }
-            m.swap(i, piv);
-            for r in i + 1..3 {
-                let f = m[r][i] / m[i][i];
-                for c in i..4 {
-                    m[r][c] -= f * m[i][c];
-                }
-            }
-        }
-        let mut x = [0.0; 3];
-        for i in (0..3).rev() {
-            x[i] = (m[i][3] - (i + 1..3).map(|j| m[i][j] * x[j]).sum::<f64>()) / m[i][i];
-        }
-        let [alpha, beta, gamma] = x;
-        if !(gamma > 0.0 && alpha.is_finite() && beta.is_finite()) {
-            return None;
-        }
-        let (a, b, c) = if beta <= 0.0 { (alpha + beta * k, 0.0, -beta) } else { (alpha, beta, 0.0) };
-        (a >= 0.0).then_some([a, b, c, gamma * k])
+        out
     }
 }
 
@@ -366,9 +321,10 @@ fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
         let counted: f64 = on.iter().map(|&e| row.p(usize::from(e))).sum();
         let alike = row.k as f64 * on.len() as f64 / row.units.max(1) as f64;
         let hits = alike + HIT_DISCOUNT * (counted - alike);
-        // The fit may say a part beats the whole; the whole does the same
-        // launch without the host's half.
-        rates.partial_s(row, hits).max(rates.full_s.min(rates.host_s))
+        // Between the timed points, which may say a part beats the whole
+        // where host and device share one memory: the points, not the
+        // whole row, are the floor.
+        rates.partial_s(row, hits)
     }
 }
 
@@ -496,7 +452,7 @@ impl Problem<'_> {
         // A row can be split where its part of the trunk is on the device.
         let there = |i: usize| self.links.iter().find(|l| l.row == Some(i)).is_none_or(|l| plan.rows[l.part].is_some());
         let routed: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].units > 1 && self.rows[i].levels.is_empty() && there(i)).collect();
-        let able = |i: usize| rates[self.rows[i].class].mixed[0] < f64::MAX;
+        let able = |i: usize| !rates[self.rows[i].class].mixed.is_empty();
         let whole: Vec<usize> = routed.iter().copied().filter(|&i| plan.rows[i].is_some()).collect();
         let split: Vec<usize> = routed.iter().copied().filter(|&i| able(i) && !whole[..whole.len() / 2].contains(&i)).collect();
         let mut rows = plan.rows.clone();
@@ -749,7 +705,7 @@ pub const HOST_MARGIN: f64 = 1.5;
 #[must_use]
 pub fn busier(row: &Row, rates: &Rates, on: &[u16], upload_bps: f64) -> Vec<u16> {
     let hits: f64 = on.iter().map(|&e| row.p(usize::from(e))).sum();
-    let miss_s = rates.miss_saving(hits, row.k as f64).max(0.0) * HIT_DISCOUNT * row.calls;
+    let miss_s = rates.miss_saving(hits).max(0.0) * HIT_DISCOUNT * row.calls;
     if row.uses.is_none() || miss_s <= 0.0 || upload_bps <= 0.0 {
         return on.to_vec();
     }
@@ -962,9 +918,9 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn rates() -> Rates {
-        // A resident row 1 ms, a host row 4 ms; a mixed row pays 1.2 ms
-        // for being mixed, then 0.05 a hit and 0.7 a miss.
-        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [1.2e-3, 0.05e-3, 0.7e-3, 0.0] }
+        // A resident row 1 ms, a host row 4 ms; a mixed row was timed at
+        // 4 ms with no hits and 1.4 ms with all four of its runs hitting.
+        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: vec![(0.0, 4.0e-3), (4.0, 1.4e-3)] }
     }
 
     fn row(units: usize, k: usize) -> Row {
@@ -1111,12 +1067,12 @@ mod tests {
     #[test]
     fn a_plan_never_loses_to_the_host_by_its_own_numbers() {
         // Being mixed costs more than the few hits save.
-        let r = Rates { mixed: [3.98e-3, 0.0, 0.1e-3, 0.0], ..rates() };
+        let r = Rates { mixed: vec![(0.0, 4.38e-3), (4.0, 3.98e-3)], ..rates() };
         let rows = vec![skewed(16, 4, 4, 0.9, 0); 4];
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[8 * MIB] };
-        let s = p.solve(Arm::Hot, &[r]);
+        let s = p.solve(Arm::Hot, &[r.clone()]);
         assert_eq!(s.slots(&rows), 0, "a row that does not pay holds nothing: {s:?}");
-        assert!(p.candidates(&[r]).iter().all(|c| c.predicted_s <= 4.0 * r.host_s + 1e-12));
+        assert!(p.candidates(&[r.clone()]).iter().all(|c| c.predicted_s <= 4.0 * r.host_s + 1e-12));
     }
 
     #[test]
@@ -1145,7 +1101,9 @@ mod tests {
         let rows = |calls| vec![part(4, 0, 1.0), part(16, 2, calls), row(16, 4)];
         let links = [Link { part: 0, row: Some(2) }, Link { part: 1, row: None }];
         let dear = Rates { host_s: 20.0e-3, ..rates() };
-        let plan = |calls| Problem { rows: &rows(calls), links: &links, cross_s: 1.0e-5, rooms: &[20 * MIB] }.solve(Arm::Whole, &[rates(), rates(), dear]);
+        let plan = |calls| {
+            Problem { rows: &rows(calls), links: &links, cross_s: 1.0e-5, rooms: &[20 * MIB] }.solve(Arm::Whole, &[rates(), rates(), dear.clone()])
+        };
         let idle = plan(0.0);
         assert!(idle.rows[0].is_some() && idle.rows[1].is_none() && idle.rows[2].is_some(), "{idle:?}");
         // Main part and experts on the card, one crossing in, and the
@@ -1218,7 +1176,7 @@ mod tests {
         let links = [Link { part: 0, row: Some(1) }];
         for (card, on) in [(0.09e-3, true), (0.4e-3, false)] {
             for host_s in [0.7e-3, 1.3e-3, 1.9e-3] {
-                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, mixed: [f64::MAX, 0.0, 0.0, 0.0] }];
+                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, ..Rates::UNKNOWN }];
                 // Room for the part, none for the row.
                 let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[2 * MIB] };
                 let plan = p.solve(Arm::Mixed, &rates);
@@ -1251,7 +1209,7 @@ mod tests {
     #[test]
     fn parts_of_rows_take_evidence() {
         let (units, k) = (256, 8);
-        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: [0.478e-3, 0.0, 0.0622e-3, 0.0] };
+        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: vec![(0.0, 0.9756e-3), (8.0, 0.478e-3)] };
         // A quarter of the experts take 13 of every 16 runs.
         let plan = |tokens: u64| {
             let mut u = Usage::default();
@@ -1260,7 +1218,7 @@ mod tests {
             let rows: Vec<Row> = (0..4).map(|l| Row { uses: u.per_token(l), ..row(units, k) }).collect();
             let sum: f64 = (0..units).map(|e| rows[0].p(e)).sum();
             assert!((sum - k as f64).abs() < 1e-9, "still {k} runs a token: {sum}");
-            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[units as u64 * MIB] }.solve(Arm::Mixed, &[r]);
+            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[units as u64 * MIB] }.solve(Arm::Mixed, &[r.clone()]);
             (p.whole(&rows), p.slots(&rows))
         };
         assert_eq!(plan(256), (1, 0), "one answer");
@@ -1304,15 +1262,15 @@ mod tests {
     fn forty_rows_solve_fast_and_fill_the_room() {
         let unit = 8 * MIB;
         let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
-        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3, 0.0] };
+        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: vec![(0.0, 2.5e-3), (8.0, 0.5e-3)] };
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[10 << 30] };
         let t = thread_time();
-        let plan = p.solve(Arm::Mixed, &[r]);
+        let plan = p.solve(Arm::Mixed, &[r.clone()]);
         let took = thread_time() - t;
         let used = held_bytes(&plan.rows, &rows, 0);
         assert!(used <= 10 << 30 && used > (10 << 30) - (64 / 16) * unit * 2, "{used}");
         for arm in [Arm::Whole, Arm::Hot, Arm::Host] {
-            assert!(plan.predicted_s <= p.solve(arm, &[r]).predicted_s + 1e-9, "{arm:?}");
+            assert!(plan.predicted_s <= p.solve(arm, &[r.clone()]).predicted_s + 1e-9, "{arm:?}");
         }
         eprintln!("40 rows solved in {took:?}");
         assert!(cfg!(debug_assertions) || took.as_millis() < 100, "{took:?}");
@@ -1412,29 +1370,48 @@ mod tests {
     }
 
     #[test]
-    fn the_mixed_line_goes_through_its_points() {
-        let r = Rates { mixed: Rates::fit(&[(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)], 8.0), ..rates() };
+    fn a_split_row_is_priced_between_its_timed_points() {
+        let r = Rates { mixed: Rates::fit(&[(8.0, 1.2), (0.0, 4.0), (4.0, 2.6)]), ..rates() };
         let row = row(16, 8);
-        for (h, s) in [(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)] {
+        for (h, s) in [(0.0, 4.0), (2.0, 3.3), (4.0, 2.6), (6.0, 1.9), (8.0, 1.2)] {
             assert!((r.partial_s(&row, h) - s).abs() < 1e-9, "{h}: {}", r.partial_s(&row, h));
         }
+        // Points at one hit count are taken at their median.
+        assert_eq!(Rates::fit(&[(2.0, 1.0), (2.0, 3.0), (2.0, 2.0), (6.0, 0.5)]), [(2.0, 2.0), (6.0, 0.5)]);
     }
 
-    /// Timed points that turn up again fit a bend, not a line: past the
-    /// turn more hits make the row slower, which a line cannot say.
+    /// Past the balance point more experts on the device slow the row, and
+    /// at the balance point a split beats the whole row: both are in the
+    /// timed points, so both are in the price.
     #[test]
-    fn a_split_row_that_slows_down_again_fits_a_bend() {
-        let points: Vec<(f64, f64)> = (0..=4).map(|i| { let h = 2.0 * i as f64; (h, 3.0 - 0.3 * h + 0.05 * h * h) }).collect();
-        let r = Rates { mixed: Rates::fit(&points, 8.0), ..rates() };
+    fn a_split_row_can_beat_the_whole_and_then_slow_again() {
+        let r = Rates { full_s: 1.0, host_s: 4.0, mixed: Rates::fit(&[(0.0, 4.0), (4.0, 0.8), (8.0, 1.2)]) };
         let row = row(16, 8);
-        assert!(r.mixed[3] > 0.0, "{r:?}");
+        assert!(r.partial_s(&row, 4.0) < r.full_s, "the balance point beats the whole row");
+        assert!(r.partial_s(&row, 8.0) > r.partial_s(&row, 4.0), "past it the row slows again");
+        assert!(r.miss_saving(2.0) > 0.0 && r.miss_saving(6.0) < 0.0, "a hit stops paying past the balance point");
+        // Half the experts resident, half the runs hitting: the plan is
+        // priced at the balance point, below the whole row.
+        let held = [Some((0, (0..8).collect::<Vec<u16>>()))];
+        assert!((predict(&[row], &[r], &held) - 0.8).abs() < 1e-9);
+    }
+
+    /// Timed points that turn up again are priced as they stand, not by a
+    /// line through them: past the turn more hits make the row slower,
+    /// which a line cannot say.
+    #[test]
+    fn a_split_row_that_slows_down_again_keeps_its_points() {
+        let points: Vec<(f64, f64)> = (0..=4).map(|i| { let h = 2.0 * i as f64; (h, 3.0 - 0.3 * h + 0.05 * h * h) }).collect();
+        let r = Rates { mixed: Rates::fit(&points), ..rates() };
+        let row = row(16, 8);
+        assert_eq!(r.mixed, points, "{r:?}");
         for (h, want) in points {
             assert!((r.partial_s(&row, h) - want).abs() < 1e-9, "{h}: {}", r.partial_s(&row, h));
         }
         assert!(r.partial_s(&row, 8.0) > r.partial_s(&row, 4.0), "more on the device, slower");
-        assert!(r.miss_saving(0.0, 8.0) > 0.0 && r.miss_saving(8.0, 8.0) < 0.0);
-        // Points on a line stay a line.
-        assert_eq!(Rates::fit(&[(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)], 8.0)[3], 0.0);
+        assert!(r.miss_saving(0.0) > 0.0 && r.miss_saving(8.0) < 0.0);
+        // Points on a line stay the points they were timed at.
+        assert_eq!(Rates::fit(&[(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)]), [(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)]);
     }
 
     /// A partly resident row is priced at the share it keeps as topics
@@ -1446,9 +1423,9 @@ mod tests {
         let priced = predict(&rows, &[rates()], &held);
         // Counted hits 3.48 of 4, alike 1: priced at 1 + 0.73/0.87 · 2.48.
         let hits = 1.0 + HIT_DISCOUNT * 2.48;
-        let want = (1.2 + 0.05 * hits + 0.7 * (4.0 - hits)) * 1e-3;
+        let want = (4.0 - 0.65 * hits) * 1e-3;
         assert!((priced - want).abs() < 1e-12, "{priced} against {want}");
-        assert!(priced > (1.2 + 0.05 * 3.48 + 0.7 * 0.52) * 1e-3, "dearer than the counted share");
+        assert!(priced > (4.0 - 0.65 * 3.48) * 1e-3, "dearer than the counted share");
     }
 
     /// Shedding frees enough at the least loss, exactly: a small row
@@ -1520,14 +1497,14 @@ mod tests {
         assert!(solve(9, 0.1e-3).rows.iter().all(Option::is_none));
         // The arm that keeps the trunk together does so whatever parts cost.
         let room = [45 * MIB];
-        let slow = vec![rates[0], Rates { full_s: 9e-3, ..rates[1] }, rates[2]];
+        let slow = vec![rates[0].clone(), Rates { full_s: 9e-3, ..rates[1].clone() }, rates[2].clone()];
         let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &room };
         assert!(p.solve(Arm::Trunk, &slow).rows[..4].iter().all(Option::is_some));
         assert!(p.solve(Arm::Mixed, &slow).rows[..2].iter().all(Option::is_none));
         // Crossing costs more than the card saves: everything stays home.
         assert!(solve(20, 1.0).rows.iter().all(Option::is_none));
         // Nothing of the trunk was timed on the device: nothing goes.
-        let blind = vec![rates[0], Rates { host_s: 1.0, ..Rates::UNKNOWN }, Rates { host_s: 1.0, ..Rates::UNKNOWN }];
+        let blind = vec![rates[0].clone(), Rates { host_s: 1.0, ..Rates::UNKNOWN }, Rates { host_s: 1.0, ..Rates::UNKNOWN }];
         let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[72 * MIB] }.solve(Arm::Mixed, &blind);
         assert!(p.rows.iter().all(Option::is_none));
     }
@@ -1548,8 +1525,8 @@ mod tests {
     fn what_could_not_be_timed_is_asked_for_again() {
         assert!(rates().complete(16));
         assert!(!Rates { full_s: f64::MAX, ..rates() }.complete(16));
-        assert!(!Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(16));
-        assert!(Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(1));
+        assert!(!Rates { mixed: Vec::new(), ..rates() }.complete(16));
+        assert!(Rates { mixed: Vec::new(), ..rates() }.complete(1));
     }
 
     /// Parts whose file stores them at two precisions: the solve picks the

@@ -388,7 +388,20 @@ impl State {
         let [host, card] = self.slow;
         self.rates
             .iter()
-            .map(|r| Rates { full_s: (r.full_s * card).min(f64::MAX), host_s: r.host_s * host, mixed: [(r.mixed[0] * card).min(f64::MAX), r.mixed[1] * card, r.mixed[2] * host, r.mixed[3] * card] })
+            .map(|r| {
+                // A timed point is host and device work together; how much
+                // of it each side's slowdown reaches follows the hits.
+                let last = r.mixed.last().map_or(0.0, |p| p.0);
+                let mixed = r
+                    .mixed
+                    .iter()
+                    .map(|&(h, s)| {
+                        let share = if last > 0.0 { (h / last).clamp(0.0, 1.0) } else { 0.0 };
+                        (h, (s * ((1.0 - share) * host + share * card)).min(f64::MAX))
+                    })
+                    .collect();
+                Rates { full_s: (r.full_s * card).min(f64::MAX), host_s: r.host_s * host, mixed }
+            })
             .collect()
     }
 
@@ -943,7 +956,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                     if timed.full_s < f64::MAX {
                         known.full_s = timed.full_s;
                     }
-                    if timed.mixed[0] < f64::MAX {
+                    if !timed.mixed.is_empty() {
                         known.mixed = timed.mixed;
                     }
                 }
@@ -1005,7 +1018,11 @@ fn guesses(rows: &[Row], gather: &[bool]) -> Vec<Rates> {
             out.resize(c + 1, Rates::UNKNOWN);
         }
         let at = |bps: f64| bytes / bps;
-        out[c] = Rates { host_s: k * at(home), full_s: k * at(there), mixed: [2.0 * GUESSED_CROSS_S, at(there), at(home), 0.0] };
+        out[c] = Rates {
+            host_s: k * at(home),
+            full_s: k * at(there),
+            mixed: vec![(0.0, 2.0 * GUESSED_CROSS_S + k * at(home)), (k, 2.0 * GUESSED_CROSS_S + k * at(there))],
+        };
     };
     for (i, r) in rows.iter().enumerate() {
         let read = |b: u64| if gather.get(i).copied().unwrap_or(false) { 1.0 } else { b as f64 };
@@ -1076,16 +1093,26 @@ struct RowTimes {
 }
 
 /// The rates of a class of rows running `k` experts from those `timed`: the
-/// medians, and one line through every row's points.
+/// medians, and every row's points, priced between.
 fn rates_of(timed: &[RowTimes], k: f64) -> Rates {
     let mid = |s: Vec<f64>| (!s.is_empty()).then(|| median(s));
-    let part: Vec<(f64, f64)> = timed.iter().flat_map(|r| r.part.iter().copied()).collect();
-    Rates {
-        host_s: mid(timed.iter().filter_map(|r| r.host).collect()).unwrap_or(Rates::UNKNOWN.host_s),
-        full_s: mid(timed.iter().filter_map(|r| r.full).collect()).unwrap_or(Rates::UNKNOWN.full_s),
-        // A line needs two points.
-        mixed: if part.len() > 1 { Rates::fit(&part, k) } else { Rates::UNKNOWN.mixed },
-    }
+    let host_s = mid(timed.iter().filter_map(|r| r.host).collect()).unwrap_or(Rates::UNKNOWN.host_s);
+    let full_s = mid(timed.iter().filter_map(|r| r.full).collect()).unwrap_or(Rates::UNKNOWN.full_s);
+    let mut part: Vec<(f64, f64)> = timed.iter().flat_map(|r| r.part.iter().copied()).collect();
+    // The ends were timed too: no hits is the row at home, every hit the
+    // row whole, so a part is priced between known ends.
+    let mixed = if part.len() > 1 {
+        if host_s > 0.0 {
+            part.push((0.0, host_s));
+        }
+        if full_s < f64::MAX {
+            part.push((k, full_s));
+        }
+        Rates::fit(&part)
+    } else {
+        Vec::new()
+    };
+    Rates { host_s, full_s, mixed }
 }
 
 /// What is read to empty the host's caches: more than the last level of any
@@ -1140,7 +1167,7 @@ fn use_key(id: &str) -> String {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v11-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v12-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1299,7 +1326,12 @@ fn time_and_save(g: &mut Graph, st: &mut State, room: u64, which: &[usize], stop
     let quiet = same && !crate::auto::was_busy(&watch) && !crate::auto::machine_busy();
     for (c, r) in st.rates.iter().enumerate().filter(|(c, _)| which.contains(c)) {
         let ms = |s: f64| if s < f64::MAX { format!("{:.3} ms", s * 1e3) } else { "not timed (no room)".into() };
-        eprintln!("[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator, from {} in part", ms(r.host_s), ms(r.full_s), ms(r.mixed[0]));
+        eprintln!(
+            "[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator, from {} in part",
+            ms(r.host_s),
+            ms(r.full_s),
+            ms(r.mixed.iter().map(|p| p.1).fold(f64::MAX, f64::min))
+        );
     }
     // Only what was timed is saved as known: the rest is UNKNOWN there too,
     // and the next load with the room for it times it.
@@ -2358,9 +2390,9 @@ fn refresh(pool: &ExpertPool, st: &mut State) {
             let mut on = vec![false; r.units];
             bank.experts().into_iter().chain(coming.iter().filter(|(row, _)| *row == l).map(|(_, e)| *e)).for_each(|e| on[usize::from(e)] = true);
             // A hit is worth less the more of the row is already there,
-            // where the timed curve bends up.
+            // where the timed points turn up again.
             let hits = r.k as f64 * on.iter().filter(|&&x| x).count() as f64 / r.units.max(1) as f64;
-            let need = fresh::need(swap_s, costs[r.class].miss_saving(hits, r.k as f64) * r.calls)?;
+            let need = fresh::need(swap_s, costs[r.class].miss_saving(hits) * r.calls)?;
             Some((on, need))
         })
         .collect();
@@ -2821,7 +2853,8 @@ mod tests {
         let row = |host: f64| RowTimes { host: Some(host), part: vec![(2.0, 0.8), (6.0, 0.6)], full: Some(0.1) };
         let r = rates_of(&[row(0.8), row(2.2), row(0.79)], 8.0);
         assert_eq!((r.host_s, r.full_s), (0.8, 0.1));
-        assert!((r.mixed[2] - 0.05).abs() < 1e-9 && (r.mixed[0] - 0.5).abs() < 1e-9, "{r:?}");
+        // Every row's points, between the timed ends: at home, in part, whole.
+        assert_eq!(r.mixed, [(0.0, 0.8), (2.0, 0.8), (6.0, 0.6), (8.0, 0.1)], "{r:?}");
         assert_eq!(rates_of(&[], 8.0), Rates::UNKNOWN);
     }
 
@@ -2837,7 +2870,7 @@ mod tests {
         rows.extend((0..4).map(|_| row.clone()));
         let links: Vec<Link> = (0..5).map(|i| Link { part: i, row: (i > 0).then_some(i + 4) }).collect();
         let rates = guesses(&rows, &[true, false, false, false, false]);
-        assert!(rates.iter().all(|r| r.host_s > 0.0 && r.full_s < r.host_s && r.mixed[0] < f64::MAX));
+        assert!(rates.iter().all(|r| r.host_s > 0.0 && r.full_s < r.host_s && !r.mixed.is_empty()));
         for room in [700u64, 1200, 1700].map(|m| m << 20) {
             let p = Problem { rows: &rows, links: &links, cross_s: GUESSED_CROSS_S, rooms: &[room] };
             // The arm a model without a saved race gets.
@@ -2992,7 +3025,7 @@ mod tests {
             with(g, |g, st| {
                 st.cross_s = 1e-12;
                 for r in &mut st.rates {
-                    r.mixed = [1e-6, 1e-6, 1e-3, 0.0];
+                    r.mixed = vec![(0.0, 8e-3), (8.0, 1e-6)];
                 }
                 let t = st.parts.len();
                 let part = |r: &Row| if r.levels.is_empty() { vec![0] } else { vec![r.levels[0].id] };
@@ -3022,7 +3055,9 @@ mod tests {
         // Not the model at home: the host rounds otherwise than the card, and
         // of 400 steps one was 6% apart for that, whoever moved.
         let moving = |g: &mut Graph, on: bool| {
-            with(g, |_, st| st.rates.iter_mut().for_each(|r| r.mixed[2] = if on { 1e-3 } else { r.mixed[1] }));
+            with(g, |_, st| {
+                st.rates.iter_mut().for_each(|r| r.mixed = if on { vec![(0.0, 8e-3), (8.0, 0.0)] } else { vec![(0.0, 1e-6), (8.0, 1e-6)] })
+            });
         };
         moving(g, false);
         let (want, sets, _) = run(g, 400);

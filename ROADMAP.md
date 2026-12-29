@@ -9379,6 +9379,8 @@
   learned from running out after every 8 clean requests, even below an amount that is known to fail,
   so steady long prompts fail again for good every second step (proof: halving_forgets_the_need;
   still so on main). Fix: keep the last failed amount and go below it only after a much longer quiet
+  stretch.
+- [x] **Price split rows by measured points, not one line.** `Rates::fit` draws a line through three
   stretch. Done 2026-12-29: `out_of_memory` persists the amount that failed as a floor
   (`place-extra-floor-v1-…`, the same key M-317's reserve floor uses); the ordinary halving stops
   there, and only 512 clean requests (64 ordinary stretches) let floor and extra fall by half
@@ -9388,7 +9390,12 @@
 - [ ] **Price split rows by measured points, not one line.** `Rates::fit` draws a line through three
   timed splits, which cannot show that past a balance point more experts on the card slow the row; a
   split is never priced below the whole row. Harmless on this card if crossings are dear (not
-  measured), wrong for integrated GPUs and phones. Fix: interpolate between the timed points.
+  measured), wrong for integrated GPUs and phones. Fix: interpolate between the timed points. Done
+  2026-12-29: `Rates::mixed` holds the timed points themselves (every timed row's, between the
+  at-home and whole ends, one hit count at its median) and a split is priced between them, below
+  the whole row where the points say so; what one more hit saves is the timed segment's fall, so it
+  stops paying past the balance point. Saved rates re-keyed. Measuring the balance point on a phone
+  or integrated GPU is release testing.
 - [ ] **Split rows leave out what swapping costs.** Measured 25 Dec 2026 under load: a split row
   costs a fixed 190 microseconds plus about 49 for each expert at home, starting the card's part
   about 100 more; at 8 misses it takes as long as a row wholly at home (582 against 594), so it
