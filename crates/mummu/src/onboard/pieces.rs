@@ -26,7 +26,7 @@
 //!   into fixed buffers the next piece reads.
 //!
 //! The parts belong to a [`GraphStatic`] and hold for one key bucket, one
-//! placement and one top-k.
+//! placement, one top-k and one route verdict.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -178,8 +178,8 @@ impl Under {
 
 /// A step recorded in parts.
 pub(super) struct Parts {
-    /// The graph, its placement and top-k this holds for.
-    of: (usize, u64, usize),
+    /// The graph, its placement, top-k and route verdicts this holds for.
+    of: Identity,
     under: Arc<Under>,
     tokens: Arc<Mutex<Tensor<2, Int>>>,
     positions: Arc<Mutex<Tensor<1, Int>>>,
@@ -208,7 +208,7 @@ pub(super) struct Kept {
     /// This device records nothing.
     off: bool,
     /// The [`identity`] recording in parts was found not to apply to.
-    not_for: Option<(usize, u64, usize)>,
+    not_for: Option<Identity>,
 }
 
 impl Kept {
@@ -240,10 +240,29 @@ pub(super) fn moves(g: &Graph) -> u64 {
     g.nodes.iter().map(|n| if let Block::Experts(p) = &n.block { p.pool.moves() } else { 0 }).sum()
 }
 
-/// What a recording depends on besides the state's buffers.
-fn identity(g: &Graph) -> (usize, u64, usize) {
+/// What a recording depends on besides the state's buffers: the graph, how
+/// often its experts have moved, how many of them run, and where each routed
+/// layer's pool routes now. The verdict stands in it outright, not only
+/// through the moves a change to card routing counts: settling on the host,
+/// or reopening the race, moves no expert, and a race that settles after the
+/// first steps still clears a recording made under the older verdict.
+#[derive(PartialEq, Eq)]
+struct Identity {
+    graph: usize,
+    moves: u64,
+    top_k: usize,
+    /// Per routed node, its pool's route verdict.
+    verdicts: Vec<u8>,
+}
+
+fn identity(g: &Graph) -> Identity {
     let first = routed_rows(g).next();
-    (std::ptr::from_ref(g) as usize, moves(g), first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
+    Identity {
+        graph: std::ptr::from_ref(g) as usize,
+        moves: moves(g),
+        top_k: first.map_or(0, |r| r.pool.top_k(r.way().top_k)),
+        verdicts: routed_rows(g).map(|r| r.pool.route_verdict()).collect(),
+    }
 }
 
 /// Is all that every token of `r` runs on `device`: its experts with a gate
@@ -393,7 +412,7 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
     }
     super::place::follow(g);
     let of = identity(g);
-    if st.kept.not_for == Some(of) {
+    if st.kept.not_for.as_ref() == Some(&of) {
         return None;
     }
     let mut kept = std::mem::take(&mut st.kept);
@@ -1032,6 +1051,26 @@ mod tests {
         assert_eq!(pool.moves(), before + 1, "nothing changed");
         set(0);
         assert!(pool.route_undecided() && pool.moves() == before + 2);
+    }
+
+    /// A recording is made under a route verdict: when a race settles late,
+    /// the identity it is checked against changes with the verdict, even
+    /// where settling on the host moves no expert.
+    #[test]
+    fn a_late_route_verdict_changes_the_recording_identity() {
+        let g = super::super::toys::Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool(&g);
+        pool.race_device_routed();
+        let racing = identity(&g);
+        let moves = pool.moves();
+        pool.set_device_routed(false);
+        assert_eq!(pool.moves(), moves, "settling on the host moves nothing");
+        assert!(identity(&g) != racing, "the verdict is in the check");
+        let host = identity(&g);
+        pool.set_device_routed(true);
+        assert!(identity(&g) != host, "and settling on the card changes it again");
+        pool.race_device_routed();
+        assert_eq!(identity(&g).verdicts, racing.verdicts, "reopening the race is the racing verdict again");
     }
 
     /// One row of two is wholly on the card. Routed on the host it cuts the
