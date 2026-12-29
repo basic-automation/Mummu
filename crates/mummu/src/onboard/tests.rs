@@ -376,6 +376,7 @@ fn a_rejected_two_pass_head_leaves_no_copy() {
     };
     knob(1);
     run();
+    assert!(coarse::held(&head), "the two passes made their copy: the freeing below is not vacuous");
     g.settle_head();
     assert!(coarse::held(&head), "kept: still read");
     knob(0);

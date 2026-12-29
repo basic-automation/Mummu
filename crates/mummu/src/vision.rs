@@ -1086,7 +1086,8 @@ mod tests {
             let second = floats(4 * 4 * 3 * 64);
             let reserved = VisionTower::device_bytes(&path, &device).unwrap();
             assert_eq!(reserved, held + second, "{name}");
-            assert!(kind != 1 || reserved == 2 * stored, "{name}: f16 values become f32: {reserved} of {stored}");
+            assert!(stored > 0 && (kind != 1 || reserved == 2 * stored), "{name}: f16 values become f32: {reserved} of {stored}");
+            assert!(kind != 1 || reserved > stored, "{name}: the file's own size was the original under-reserve");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
