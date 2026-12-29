@@ -1821,6 +1821,45 @@ fn a_router_that_cannot_choose_is_refused() {
     load(&write(t.header(), with([0.5, 3.0, -0.5, 1.4]), false));
 }
 
+/// A router whose rows differ and still always picks the same few passes
+/// the weights check (its bias is under a whole score, its rows are not
+/// alike) and is caught by what runs: the tuning sample's hit counts.
+#[test]
+fn a_router_that_always_picks_the_same_few_is_caught_by_its_hits() {
+    let t = Toy::biased();
+    // Rows a whisper apart, bias just under what the weights check refuses:
+    // the first two experts win every token.
+    let rows = rewritten(&t, "ffn_gate_inp.weight", |v, n| v.iter_mut().enumerate().for_each(|(i, x)| *x = 1e-4 * ((i % n) as f32 + 1.0) * (i / n + 1) as f32));
+    let bias = |all: Vec<(String, Vec<u64>, Vec<f32>)>| {
+        let mut all = all;
+        for (_, _, v) in all.iter_mut().filter(|(n, ..)| n.ends_with("exp_probs_b.bias")) {
+            v.copy_from_slice(&[0.99, 0.98, 0.0, 0.0]);
+        }
+        all
+    };
+    let g = load(&write(t.header(), bias(rows), false));
+    let ids: Vec<u32> = (0..64).map(|i| i % 97).collect();
+    let _ = g.forward(&ids, 0, &mut g.new_cache(), &host());
+    let mut pools: Vec<(std::sync::Arc<crate::nn::ExpertPool>, Vec<(usize, usize)>)> = Vec::new();
+    for n in &g.nodes {
+        let Some(r) = n.block.routed() else { continue };
+        match pools.iter_mut().find(|(pool, _)| std::sync::Arc::ptr_eq(pool, &r.pool)) {
+            Some((_, rows)) => rows.push((r.layer, r.way().top_k)),
+            None => pools.push((std::sync::Arc::clone(&r.pool), vec![(r.layer, r.way().top_k)])),
+        }
+    }
+    let layers: Vec<_> = pools
+        .iter()
+        .flat_map(|(pool, rows)| {
+            let (hits, counted) = pool.take_uses();
+            rows.iter().map(move |&(l, top_k)| (l, hits[l].clone(), counted[l], top_k))
+        })
+        .collect();
+    assert!(!layers.is_empty());
+    let e = super::mixture::check_hits("'toy'", &layers).unwrap_err();
+    assert!(e.contains("picked the same 2 of 4 experts"), "{e}");
+}
+
 /// What a header says about experts makes none: the tensors decide, and a
 /// header that disagrees with them is refused.
 #[test]

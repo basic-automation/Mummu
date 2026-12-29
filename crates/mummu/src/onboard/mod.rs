@@ -47,7 +47,7 @@ pub mod run;
 pub mod watch;
 pub mod weights;
 
-pub(crate) use mixture::{check_pack, named_pack};
+pub(crate) use mixture::{check_hits, check_pack, named_pack};
 pub(crate) use ir::Block;
 pub use ir::Graph;
 pub use run::{GraphCache, NodeState, PleState};

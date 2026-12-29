@@ -13,8 +13,8 @@
 //! that scores every expert alike, or whose stored bias outweighs any score,
 //! gives every token the same experts. That is as far as weights tell. A
 //! router whose rows differ and still picks the same few experts for every
-//! text shows only in what runs ([`crate::nn::ExpertPool::take_hits`]), and
-//! nothing here looks for one.
+//! text shows only in what runs ([`crate::nn::ExpertPool::take_hits`]), so
+//! [`check_hits`] reads the counts a tuning sample leaves behind.
 
 use super::features::{Chosen, Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
@@ -115,5 +115,46 @@ pub(crate) fn check_pack(pack: &crate::pack::Pack) -> Result<(), String> {
     match &pack.manifest.ffn_partition {
         Some(_) => Err(dense(&named_pack(pack), "its neuron clusters have no router, every token runs them all")),
         None => Ok(()),
+    }
+}
+
+/// Counted tokens a layer needs before its hit counts can refuse it: the
+/// tuning sample runs far more, and a handful of tokens may honestly agree.
+const COUNTED: u64 = 32;
+
+/// Did `whose` model's routers choose while the tuning sample ran?
+/// `layers`: a routed layer's number, its hits an expert, the tokens those
+/// hits were counted over, and how many experts a token runs. A layer whose
+/// hits name no more experts than one token runs picked the same set for
+/// every counted token, whatever its rows say. Running every expert is
+/// allowed and is not this.
+///
+/// # Errors
+/// A layer picked the same experts for every counted token.
+pub(crate) fn check_hits(whose: &str, layers: &[(usize, Vec<u64>, u64, usize)]) -> Result<(), String> {
+    for (l, hits, counted, top_k) in layers {
+        let ran = hits.iter().filter(|h| **h > 0).count();
+        if *counted >= COUNTED && *top_k < hits.len() && ran <= *top_k {
+            return Err(dense(whose, &format!("the router of blk.{l} picked the same {top_k} of {} experts for every one of {counted} counted tokens of the tuning sample", hits.len())));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_hits;
+
+    #[test]
+    fn hits_that_never_vary_refuse_and_the_rest_do_not() {
+        let same = vec![(0, vec![64, 64, 0, 0], 64, 2)];
+        let e = check_hits("'m'", &same).unwrap_err();
+        assert!(e.contains("blk.0") && e.contains("same 2 of 4 experts"), "{e}");
+        // One token chose otherwise, every expert runs, too few counted, and
+        // a later layer varying while an earlier one does not.
+        assert!(check_hits("'m'", &[(0, vec![64, 63, 1, 0], 64, 2)]).is_ok());
+        assert!(check_hits("'m'", &[(0, vec![64, 64, 64, 64], 64, 4)]).is_ok());
+        assert!(check_hits("'m'", &[(0, vec![8, 8, 0, 0], 8, 2)]).is_ok());
+        assert!(check_hits("'m'", &[(0, vec![64, 64, 0, 0], 64, 2), (1, vec![32, 32, 32, 32], 64, 2)]).is_err());
     }
 }
