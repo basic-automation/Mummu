@@ -205,10 +205,17 @@ pub struct Sided {
 pub struct ChainItem {
     pub name: String,
     pub options: Vec<Sided>,
+    /// What a change of side from the previous item costs, in ms: the
+    /// value crosses the bus. Per item, not per chain, so several chains
+    /// (tenants) can share one budget in one solve: a tenant's first item
+    /// carries 0 — nothing crosses into it from the tenant before — and
+    /// tenants whose tokens are worth more carry more.
+    pub switch_ms: f64,
 }
 
-/// [`place_choices`] for items that feed each other: every change of side
-/// between neighbours costs `switch_ms` (the value crosses the bus). The ends
+/// [`place_choices`] for items that feed each other: a change of side
+/// between neighbours costs the later item's [`ChainItem::switch_ms`] (the
+/// value crosses the bus). The ends
 /// are free: a caller whose chain starts or ends on the host adds an item
 /// that can only be there.
 ///
@@ -226,19 +233,18 @@ pub struct ChainItem {
 /// As [`place_choices`]: no granularity, an item without an affordable
 /// option, or a cost that is not finite.
 #[must_use]
-pub fn place_chain(items: &[ChainItem], switch_ms: f64, budget: u64, granularity: u64) -> ChoicePlan {
-    let relaxed = chain_on_grid(items, switch_ms, budget, granularity, |b| b / granularity);
+pub fn place_chain(items: &[ChainItem], budget: u64, granularity: u64) -> ChoicePlan {
+    let relaxed = chain_on_grid(items, budget, granularity, |b| b / granularity);
     if relaxed.bytes <= budget {
         return relaxed;
     }
-    let plan = chain_on_grid(items, switch_ms, budget, granularity, |b| b.div_ceil(granularity));
+    let plan = chain_on_grid(items, budget, granularity, |b| b.div_ceil(granularity));
     debug_assert!(plan.bytes <= budget, "granule rounding must not overdraw");
     plan
 }
 
-fn chain_on_grid(items: &[ChainItem], switch_ms: f64, budget: u64, granularity: u64, granules_of: impl Fn(u64) -> u64) -> ChoicePlan {
+fn chain_on_grid(items: &[ChainItem], budget: u64, granularity: u64, granules_of: impl Fn(u64) -> u64) -> ChoicePlan {
     assert!(granularity > 0, "place_chain: zero granularity");
-    assert!(switch_ms.is_finite(), "place_chain: non-finite switch cost");
     let granules = usize::try_from(budget / granularity).expect("budget fits usize") + 1;
     let gran_of = |bytes: u64| usize::try_from(granules_of(bytes)).expect("option bytes fit usize");
     // Per side the value arrives on.
@@ -253,7 +259,8 @@ fn chain_on_grid(items: &[ChainItem], switch_ms: f64, budget: u64, granularity: 
             let oi = u16::try_from(oi).expect("option index fits u16");
             let side = usize::from(o.on_card);
             for from in 0..2 {
-                let fixed = o.choice.cost_ms + if i == 0 || from == side { 0.0 } else { switch_ms };
+                assert!(it.switch_ms.is_finite() && it.switch_ms >= 0.0, "item {}: switch cost", it.name);
+                let fixed = o.choice.cost_ms + if i == 0 || from == side { 0.0 } else { it.switch_ms };
                 for b in g..granules {
                     let c = fixed + next[side][b - g];
                     // The same costs added in another order are a tie.
@@ -425,23 +432,24 @@ mod tests {
     }
 
     /// A chain option: bytes, cost, side.
-    fn chain(options: &[&[(u64, f64, bool)]]) -> Vec<ChainItem> {
+    fn chain(options: &[&[(u64, f64, bool)]], switch_ms: f64) -> Vec<ChainItem> {
         options
             .iter()
             .enumerate()
             .map(|(i, os)| ChainItem {
                 name: format!("c{i}"),
+                switch_ms,
                 options: os.iter().map(|&(bytes, cost_ms, on_card)| Sided { choice: Choice { bytes, cost_ms }, on_card }).collect(),
             })
             .collect()
     }
 
-    fn chain_cost(items: &[ChainItem], chosen: &[usize], switch_ms: f64) -> (u64, f64) {
+    fn chain_cost(items: &[ChainItem], chosen: &[usize]) -> (u64, f64) {
         let (mut bytes, mut cost, mut side) = (0, 0.0, None);
         for (it, &o) in items.iter().zip(chosen) {
             let o = it.options[o];
             bytes += o.choice.bytes;
-            cost += o.choice.cost_ms + if side.is_none_or(|s| s == o.on_card) { 0.0 } else { switch_ms };
+            cost += o.choice.cost_ms + if side.is_none_or(|s| s == o.on_card) { 0.0 } else { it.switch_ms };
             side = Some(o.on_card);
         }
         (bytes, cost)
@@ -464,10 +472,15 @@ mod tests {
                     v
                 })
                 .collect();
-            let items = chain(&opts.iter().map(Vec::as_slice).collect::<Vec<_>>());
             let (budget, switch) = ((next() % 15) * 10, f64_from_u64(next() % 30) / 7.0);
-            let got = place_chain(&items, switch, budget, 10);
-            let (bytes, cost) = chain_cost(&items, &got.chosen, switch);
+            let mut items = chain(&opts.iter().map(Vec::as_slice).collect::<Vec<_>>(), switch);
+            // A tenant boundary mid-chain: nothing crosses into that item,
+            // whatever side its predecessor took.
+            if items.len() > 2 {
+                items[2].switch_ms = 0.0;
+            }
+            let got = place_chain(&items, budget, 10);
+            let (bytes, cost) = chain_cost(&items, &got.chosen);
             assert!(bytes <= budget && bytes == got.bytes);
             assert!((cost - got.cost_ms).abs() < 1e-9, "trial {trial}: {cost} vs {}", got.cost_ms);
             let mut best = f64::INFINITY;
@@ -481,7 +494,7 @@ mod tests {
                         o
                     })
                     .collect();
-                let (b, t) = chain_cost(&items, &pick, switch);
+                let (b, t) = chain_cost(&items, &pick);
                 if b <= budget {
                     best = best.min(t);
                 }
@@ -496,12 +509,13 @@ mod tests {
     fn dear_crossings_keep_the_card_items_together() {
         let on = |ms: f64| vec![(0u64, 5.0, false), (10, ms, true)];
         let os = [on(1.0), on(1.2), on(1.0), on(1.2), on(1.0), on(1.2)];
-        let items = chain(&os.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        assert_eq!(place_chain(&items, 0.0, 30, 10).chosen, [1, 0, 1, 0, 1, 0]);
+        let free = chain(&os.iter().map(Vec::as_slice).collect::<Vec<_>>(), 0.0);
+        assert_eq!(place_chain(&free, 30, 10).chosen, [1, 0, 1, 0, 1, 0]);
+        let items = chain(&os.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1.0);
         // Three that fill the budget to the byte, off the grid.
-        assert_eq!(place_chain(&items, 1.0, 30, 4).chosen.iter().sum::<usize>(), 3);
+        assert_eq!(place_chain(&items, 30, 4).chosen.iter().sum::<usize>(), 3);
         assert_eq!((granule([30, 0, 20], 100, 50), granule([31, 20], 100, 50)), (10, 2));
-        let plan = place_chain(&items, 1.0, 30, 10);
+        let plan = place_chain(&items, 30, 10);
         let first = plan.chosen.iter().position(|&c| c == 1).unwrap();
         assert_eq!(plan.chosen.iter().sum::<usize>(), 3);
         assert!(plan.chosen[first..first + 3].iter().all(|&c| c == 1), "{:?}", plan.chosen);

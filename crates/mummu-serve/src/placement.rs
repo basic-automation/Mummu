@@ -26,7 +26,12 @@
 //!   ambient   A = used − reserved         everything not ours
 //!   guard     G = Watermark(A)            (1−α)-quantile envelope + slack,
 //!                                         ×1.5 per allocation failure
-//!   free        = total − G − in_use
+//!   free        = total − G − reserved
+//!
+//! `reserved`, not `in_use`: pages our pool freed but still holds are not
+//! room a large new allocation can count on (they come back in the sizes
+//! they were taken in), and counting them is how a second tenant's load
+//! died reserving a page the arithmetic said was free.
 //! ```
 
 use std::collections::VecDeque;
@@ -284,7 +289,11 @@ pub(super) fn capacity(c: &Card) -> u64 {
 }
 
 /// Free on `backend` for something beside the chat model's weights (a
-/// retrieval model, a request joining a batch): `K − in_use − V_pending`.
+/// retrieval model, a request joining a batch): `K − reserved − V_pending`.
+/// Against `reserved` — every byte our pool holds from the driver, live
+/// tensors and freed pages alike — not `in_use`: the slack between them
+/// reads as room only until a large allocation needs a page of a size the
+/// pool is not holding, which is the load that died (pool-slack item).
 pub(super) fn free_for_new(backend: BackendChoice) -> u64 {
     // A co-tenant is using the card's compute: nothing new goes there.
     if gpu_yielded() {
@@ -293,9 +302,13 @@ pub(super) fn free_for_new(backend: BackendChoice) -> u64 {
     let Some(c) = card(backend) else {
         return 0;
     };
-    capacity(&c)
-        .saturating_sub(c.in_use)
-        .saturating_sub(super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst))
+    free_bytes(capacity(&c), &c, super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// [`free_for_new`]'s arithmetic, pure: capacity less everything our pool
+/// holds, less what is promised elsewhere.
+fn free_bytes(capacity: u64, c: &Card, promised: u64) -> u64 {
+    capacity.saturating_sub(c.reserved).saturating_sub(promised)
 }
 
 /// The last placement view taken, and when: what the status object carries.
@@ -833,6 +846,18 @@ pub(super) fn spawn_watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool-slack arithmetic: freed-but-held pages are not room. With
+    /// 7.7 GiB held of which 4.4 is live (the measured retrieval case),
+    /// what is free beside a 12 GiB capacity is 4.3 GiB, not 7.6.
+    #[test]
+    fn free_counts_what_the_pool_holds_not_what_is_live() {
+        let gib = 1 << 30;
+        let c = Card { total: 16 * gib, used: 11 * gib, reserved: 77 * gib / 10, in_use: 44 * gib / 10 };
+        assert_eq!(free_bytes(12 * gib, &c, 0), 12 * gib - 77 * gib / 10);
+        assert_eq!(free_bytes(12 * gib, &c, gib), 11 * gib - 77 * gib / 10);
+        assert_eq!(free_bytes(7 * gib, &c, 0), 0, "held past capacity: nothing is free");
+    }
 
     fn turn(looks: Option<place::Looks>, picked: bool, now: Instant) -> Option<Option<Duration>> {
         place::Patience::SERVED.turn(looks, picked, now)
