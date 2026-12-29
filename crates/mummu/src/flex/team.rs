@@ -10,9 +10,13 @@
 //!
 //! [`scoped`] opens the region on the current pool; [`each`] runs tasks on
 //! the open team, or on rayon where there is none (prefill, untuned graphs,
-//! code nested inside a task). Same tasks, same results: whether a graph
-//! opens a team is auto's race ([`crate::auto::tune_graph`]). That verdict
-//! is a quiet machine's: a spinning worker whose core another process took
+//! code nested inside a task). [`each_units`] cuts a task's units in
+//! quarters claimed as threads go, so a thread that loses its core to
+//! another program holds up a job by a quarter of its task at most: the
+//! rest is taken over by whoever is free. Same tasks, same results:
+//! whether a graph opens a team is auto's race
+//! ([`crate::auto::tune_graph`]). That verdict is a quiet machine's: a
+//! spinning worker whose core another process took
 //! holds up every kernel, so the steps themselves keep checking it
 //! ([`super::ways`]).
 //!
@@ -28,6 +32,7 @@
 //! its tasks done, so one that left costs time and nothing else.
 
 use std::cell::{Cell, UnsafeCell};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -237,6 +242,104 @@ pub fn each(tasks: usize, f: impl Fn(usize) + Sync) {
     unsafe { &*team }.run(tasks, &f);
 }
 
+/// Claims the next piece of a task: `cursor` only ever moves forward, so a
+/// piece is claimed once however many threads reach for it.
+fn claim(cursor: &AtomicUsize, units: usize, piece: usize) -> Option<Range<usize>> {
+    let mut at = cursor.load(Ordering::Acquire);
+    loop {
+        if at >= units {
+            return None;
+        }
+        let end = (at + piece).min(units);
+        match cursor.compare_exchange_weak(at, end, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(at..end),
+            Err(seen) => at = seen,
+        }
+    }
+}
+
+/// Runs `f(task, range)` over every unit of every task, in pieces a thread
+/// claims as it goes: a task's units are cut in quarters, claimed off its
+/// cursor, and a thread with no task of its own left takes the unclaimed
+/// tail of another's. A thread another program took a core from therefore
+/// holds up the job by at most the quarter it had claimed, not by its whole
+/// task, and no unit runs twice. Without a team each task runs whole on
+/// rayon, as [`each`] does.
+pub fn each_units(tasks: usize, units: impl Fn(usize) -> usize + Sync, f: impl Fn(usize, Range<usize>) + Sync) {
+    let team = OWNED.get();
+    if team.is_null() || tasks > MAX_TASKS {
+        use rayon::prelude::*;
+        (0..tasks).into_par_iter().for_each(|t| f(t, 0..units(t)));
+        return;
+    }
+    if tasks == 0 {
+        return;
+    }
+    // SAFETY: set by `scoped` on this thread, cleared before the team drops.
+    let team = unsafe { &*team };
+    let sizes: Vec<usize> = (0..tasks).map(&units).collect();
+    let total: usize = sizes.iter().sum();
+    if total == 0 {
+        return;
+    }
+    let cursors: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();
+    let finished = AtomicUsize::new(0);
+    let homes = AtomicUsize::new(0);
+    // More slots than threads, so every worker that comes to the job finds
+    // one to serve from; the rest are claimed and let go once the units are
+    // done, by whoever is left.
+    let slots = tasks.max(64).min(MAX_TASKS);
+    let job = |slot: usize| {
+        // The task this thread starts on; past the last one it only steals.
+        let home = homes.fetch_add(1, Ordering::Relaxed);
+        let mut idle = 0u32;
+        while finished.load(Ordering::Acquire) < total && !team.panicked.load(Ordering::Relaxed) {
+            // Its own task first, then the others in turn from there: a
+            // stealer starts where its slot says, so stealers do not all
+            // reach for the same tail.
+            let start = if home < tasks { home } else { slot % tasks };
+            let mut claimed = None;
+            for k in 0..tasks {
+                let t = (start + k) % tasks;
+                if cursors[t].load(Ordering::Relaxed) < sizes[t]
+                    && let Some(range) = claim(&cursors[t], sizes[t], sizes[t].div_ceil(4).max(1))
+                {
+                    claimed = Some((t, range));
+                    break;
+                }
+            }
+            match claimed {
+                Some((t, range)) => {
+                    idle = 0;
+                    let n = range.len();
+                    f(t, range);
+                    finished.fetch_add(n, Ordering::Release);
+                }
+                // Everything left is claimed by a thread that has not
+                // finished it: wait for it, past any piece's length giving
+                // the core up, as the owner's wait does.
+                None => {
+                    if idle < SPINS {
+                        idle += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    };
+    // Code nested in the owner's own tasks must not post a second job.
+    struct Restore(*const Team);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWNED.set(self.0);
+        }
+    }
+    let _restore = Restore(OWNED.replace(std::ptr::null()));
+    team.run(slots, &job);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +370,55 @@ mod tests {
                 assert!(!open());
             });
         }
+    }
+
+    #[test]
+    fn every_unit_runs_once_however_the_pieces_are_taken() {
+        for n in [1, 2, 7] {
+            pool(n).install(|| {
+                for teamed in [false, true] {
+                    let body = || {
+                        for sizes in [vec![], vec![1], vec![0, 5, 1, 64, 3], vec![100; 9]] {
+                            let hits: Vec<AtomicUsize> = (0..sizes.iter().sum()).map(|_| AtomicUsize::new(0)).collect();
+                            let at: Vec<usize> = sizes.iter().scan(0, |a, s| Some(std::mem::replace(a, *a + s))).collect();
+                            each_units(sizes.len(), |t| sizes[t], |t, range| {
+                                for u in range {
+                                    hits[at[t] + u].fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1), "{sizes:?}");
+                        }
+                    };
+                    if teamed { scoped(body) } else { body() }
+                }
+            });
+        }
+    }
+
+    /// The first piece of one task is held by a thread that does not come
+    /// back: the rest of its task is taken over, not waited for.
+    #[test]
+    fn an_unfinished_tasks_tail_is_taken_over() {
+        let done = AtomicUsize::new(0);
+        let start = Instant::now();
+        pool(4).install(|| {
+            scoped(|| {
+                each_units(4, |_| 4, |t, range| {
+                    if t == 0 && range.start == 0 {
+                        // Held until every other unit is done, or five
+                        // seconds: without taking over, only the other
+                        // tasks' twelve units ever finish.
+                        while done.load(Ordering::Acquire) < 15 && start.elapsed() < Duration::from_secs(5) {
+                            std::thread::yield_now();
+                        }
+                    } else {
+                        done.fetch_add(range.len(), Ordering::Release);
+                    }
+                });
+            });
+        });
+        assert_eq!(done.load(Ordering::Relaxed), 15, "the held task's tail was waited for");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -376,5 +528,17 @@ mod tests {
         }
         // The workers left the team: a broadcast needs every one of them.
         assert_eq!(p.broadcast(|c| c.index()).len(), 4);
+    }
+
+    #[test]
+    fn a_panicking_piece_reaches_the_caller_and_frees_the_pool() {
+        within_time("a panicking piece", || {
+            let p = pool(4);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.install(|| scoped(|| each_units(8, |_| 16, |t, range| assert!(t != 3 || range.start > 0, "piece {t}"))));
+            }));
+            assert!(r.is_err());
+            assert_eq!(p.broadcast(|c| c.index()).len(), 4);
+        });
     }
 }

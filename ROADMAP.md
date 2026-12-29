@@ -9311,10 +9311,17 @@
   threads that stay awake for a recorded step (local branch claude/host-team, 2c74880c, measured per
   model, never timed). Keeping the card's queue awake (claude/awake-queue) was tried and is closed
   below.
-- [ ] **One late processor thread holds up a split step.** In a loaded test slow 35B answers
+- [x] **One late processor thread holds up a split step.** In a loaded test slow 35B answers
   followed other programs' use of the processor (rank correlation -0.55, correlation only). The user
   also runs other programs: let another thread take over an unfinished piece, or cut fewer pieces
-  per core.
+  per core. Done 2026-12-29 by takeover: `flex::team::each_units` cuts a task's units in quarters
+  claimed off an atomic cursor as threads go, and a thread with no task of its own left takes the
+  unclaimed tail of another's, so a thread that loses its core mid-task holds up a job by a quarter
+  of its task at most and no unit runs twice. The host expert products run through it (packed step
+  both jobs, native experts step both jobs, the k-quant row cut); the other team callers
+  (attention, elementwise, coarse head, gated delta) still take whole tasks. Whether it wins back
+  the loaded-test correlation on a 35B split step is a measurement for release testing; the grain
+  race re-picks its cut under the new claiming on its own.
 - [ ] **A reserve measured instead of guessed.** Read on 25 Dec 2026: 1,024-token pieces reserve
   3,915 MiB and use 6,102 MiB of card; 2,048 reserve 6,476 and use 6,902, so 2,561 MiB more is
   reserved for about 800 MiB more used (estimates). The cautious formula protects the 35B models but

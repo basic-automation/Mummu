@@ -711,25 +711,37 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
                 (from, held) = (i + 1, 0);
             }
         }
-        crate::flex::team::each(tasks.len(), |t| for (i, r) in &pieces[tasks[t].clone()] {
-            let (p, s) = &parts[*i];
-            let mut u = vec![0f32; r.len()];
-            p.up.span(&row, r.start, r.len(), &mut |o, v| u[o - r.start] = v);
-            if let Some(b) = &p.bias {
-                u.iter_mut().zip(&b[r.clone()]).for_each(|(v, b)| *v += b);
-            }
-            let mut g = match &p.gate {
-                Some(gate) => {
-                    let mut g = vec![0f32; r.len()];
-                    gate.span(&row, r.start, r.len(), &mut |o, v| g[o - r.start] = v);
-                    g
+        // In pieces a free thread can take over: a thread that loses its
+        // core mid-task holds up the job by a quarter of its units at most.
+        crate::flex::team::each_units(tasks.len(), |t| pieces[tasks[t].clone()].iter().map(|(_, r)| r.len()).sum(), |t, taken| {
+            let mut at = 0;
+            for (i, whole) in &pieces[tasks[t].clone()] {
+                let (from, to) = (at, at + whole.len());
+                at = to;
+                let (lo, hi) = (taken.start.max(from), taken.end.min(to));
+                if lo >= hi {
+                    continue;
                 }
-                None => std::mem::replace(&mut u, vec![1f32; r.len()]),
-            };
-            act[*i](&mut g, &u);
-            // SAFETY: a unit has a column of its own, and no task shares a
-            // unit; `mid` outlives the job.
-            p.spread(&s.experts, &|e| s.weights[e - s.experts.start][0], &g, r.start, &mut |c, v| unsafe { *(mp as *mut f32).add(starts[*i] + c - cols[*i].start) = v });
+                let r = whole.start + lo - from..whole.start + hi - from;
+                let (p, s) = &parts[*i];
+                let mut u = vec![0f32; r.len()];
+                p.up.span(&row, r.start, r.len(), &mut |o, v| u[o - r.start] = v);
+                if let Some(b) = &p.bias {
+                    u.iter_mut().zip(&b[r.clone()]).for_each(|(v, b)| *v += b);
+                }
+                let mut g = match &p.gate {
+                    Some(gate) => {
+                        let mut g = vec![0f32; r.len()];
+                        gate.span(&row, r.start, r.len(), &mut |o, v| g[o - r.start] = v);
+                        g
+                    }
+                    None => std::mem::replace(&mut u, vec![1f32; r.len()]),
+                };
+                act[*i](&mut g, &u);
+                // SAFETY: a unit has a column of its own, and no piece
+                // shares a unit; `mid` outlives the job.
+                p.spread(&s.experts, &|e| s.weights[e - s.experts.start][0], &g, r.start, &mut |c, v| unsafe { *(mp as *mut f32).add(starts[*i] + c - cols[*i].start) = v });
+            }
         });
     };
     let read: usize = parts.iter().zip(&at).map(|((r, _), at)| r.gate.iter().chain([&r.up]).map(|w| w.bytes() / w.out() * at.len()).sum::<usize>()).sum();
@@ -741,10 +753,10 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     let yp = y.as_mut_ptr() as usize;
     let second = |each: usize| {
         let per = kquant::row_share(out, each * threads);
-        crate::flex::team::each(out.div_ceil(per), |t| {
-            let o0 = t * per;
-            let n = per.min(out - o0);
-            // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
+        crate::flex::team::each_units(out.div_ceil(per), |t| per.min(out - t * per), |t, taken| {
+            let o0 = t * per + taken.start;
+            let n = taken.len();
+            // SAFETY: each piece owns outputs `[o0, o0 + n)`; `y` outlives the job.
             let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
             for (d, m) in downs.iter().zip(&mids) {
                 d.span(m, o0, n, &mut |o, v| y[o - o0] += v);
