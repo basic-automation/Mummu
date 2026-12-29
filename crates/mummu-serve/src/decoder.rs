@@ -297,6 +297,10 @@ struct Thread {
     cached: Option<Cached>,
     held: Option<Held>,
     release_after: bool,
+    /// A step's events, and the requests that went away during it: kept
+    /// across steps so neither short list is allocated afresh every token.
+    events: Vec<(SeqId, Event)>,
+    gone: Vec<SeqId>,
 }
 
 impl Thread {
@@ -552,19 +556,19 @@ impl Thread {
             self.admit_waiting();
             return;
         }
+        let mut events = std::mem::take(&mut self.events);
         let outcome = guarded(held.guard.fault_epoch, &held.guard.devices, || {
-            cached.batcher.step(&held.guard.lm.graph)
+            cached.batcher.step_into(&held.guard.lm.graph, &mut events)
         });
-        let events = match outcome {
-            Ok(events) => events,
-            Err(failure) => {
-                let all: Vec<_> = held.jobs.drain().map(|(_, tx)| tx).collect();
-                self.fail(&all, failure);
-                return;
-            }
-        };
-        let mut gone = Vec::new();
-        for (id, e) in events {
+        if let Err(failure) = outcome {
+            self.events = events;
+            let all: Vec<_> = held.jobs.drain().map(|(_, tx)| tx).collect();
+            self.fail(&all, failure);
+            return;
+        }
+        let mut gone = std::mem::take(&mut self.gone);
+        gone.clear();
+        for &(id, e) in &events {
             let Some(tx) = held.jobs.get(&id) else {
                 continue;
             };
@@ -577,9 +581,11 @@ impl Thread {
                 gone.push(id);
             }
         }
-        for id in gone {
+        self.events = events;
+        for id in gone.drain(..) {
             self.cancel(id);
         }
+        self.gone = gone;
         self.admit_waiting();
     }
 

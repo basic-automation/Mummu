@@ -980,8 +980,10 @@ pub fn generate_batch_greedy<M: StaticDecode + Sync + 'static>(
             take(&mut out, &ids, id, e);
         }
     }
+    let mut events = Vec::new();
     while batch.active() > 0 {
-        for (id, e) in batch.step(model)? {
+        batch.step_into(model, &mut events)?;
+        for &(id, e) in &events {
             take(&mut out, &ids, id, e);
         }
     }
