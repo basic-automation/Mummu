@@ -1535,8 +1535,8 @@
       roofline speeds the width matters again. Next: lift the launcher's pin (auto races thread counts), then re-run `MUMMU_INSITU_REPORT=1` under real serve — with
       priority, contention and width ruled out or fixed, the remaining suspects for live 5.2 ms
       vs quiet 1.4-1.6 are wgpu-interleave effects the contender thread does not model.
-- [ ] **The scheduling/allocation library grew five planned-but-unwired solvers; wiring is
-  *(2026-12-28, still open: `choices` is the planner every placement uses and the governor, placement and prefill solvers were deleted (#154). `mummu-mix`'s `bits` and `scales` still have no caller outside their own crate: wire them or delete them.)*
+- [x] **The scheduling/allocation library grew five planned-but-unwired solvers; wiring is
+  *(2026-12-28, done: `choices` is the planner every placement uses, governor/placement/prefill were deleted (#154), and `mummu-mix`'s `bits` and `scales` — still callerless outside their crate — were deleted too; the code is in git history.)*
       measurement-gated.** *(2026-12-21: the user chose to use (2) `choices` in the one expert
       placement, with `prefill`'s memory formula moved into it, and to delete `governor`,
       `placement` and `prefill`, so (1) and (5) below are gone; auto measures thread counts and
@@ -1655,7 +1655,7 @@
       host head cheap enough that `admit_head` should price the split against whole layers
       first. KIVI-class 2-bit KV and per-head KV bit allocation: approximate levers, held per
       the specs' own gate ("no approximate spec on the default serve path until the exact ones
-      hold the budget gates") — `mummu-mix::bits` is the allocator ready for that day.
+      hold the budget gates") — `mummu-mix::bits` was the allocator ready for that day (deleted 2026-12-28 as callerless; in git history).
 
 ## Phases
 
