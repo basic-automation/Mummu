@@ -8292,6 +8292,12 @@
   reading the code). Batched embedding and batched reranking with a shared question prefix were also
   planned (audit item 14). Next step: queue the same tune for them and check MRR against the untuned
   scores.
+  2026-12-29: the tune is queued. A retrieval graph's knobs (precision, host switches, a routed
+  pool's) race in the background on a host copy (`auto::tune_retrieval`), judged on a fixed probe
+  set by ranking (right document first, MRR traced) beside cosine/logit closeness to exact; a load
+  applies cached picks and serves exact while the first tune runs. Still owed: the MRR check on real
+  weights against untuned scores, a card-side race (host picks apply on the card meanwhile), and the
+  shared question-prefix reuse for batched reranking (batching itself landed with M-028).
 - [ ] **Benchmarks scored by what a person gets.** The user's rule of 11 Dec 2026 is not yet applied
   everywhere: speech by words understood, text by answers, search by ranking, with closeness to a
   reference only as a diagnostic. The speech tests do it and a question check exists for text since

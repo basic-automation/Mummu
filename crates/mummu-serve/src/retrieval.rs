@@ -42,6 +42,17 @@
 //! A retrieval model idle for [`IDLE`] is dropped (the placement watch
 //! calls [`drop_idle`]). One retrieval forward runs at a time.
 //!
+//! # Tuning
+//!
+//! A retrieval graph is tuned like a chat model's: its knobs (precision,
+//! the host kernels' switches, a routed pool's) raced and judged on a
+//! fixed probe set by ranking and by closeness to exact
+//! (`mummu::auto::tune_retrieval`). A load applies the cached picks; a
+//! load without them queues the tune on a host copy behind it and serves
+//! exact meanwhile, so the next load is the tuned one. The tune is not
+//! cancelled when the model idles out — it is for the next load, whenever
+//! that is.
+//!
 //! # Prompts
 //!
 //! The ollama and `OpenAI` surfaces embed text **as sent** — those callers
@@ -120,6 +131,10 @@ trait Retrieval: Send + Sync + Sized + 'static {
     const TASK: Task;
     fn slot() -> &'static Mutex<Option<Resident<Self>>>;
     fn load(dir: &Path, device: &Device) -> Result<Self, String>;
+    /// Race and judge its knobs on this machine, caching the picks.
+    fn tune_now(&mut self, id: &str, device: &Device) -> Result<(), String>;
+    /// Put it at its cached picks; whether it had any.
+    fn apply_cached(&mut self, id: &str, device: &Device) -> bool;
 }
 
 static EMBEDDER: Mutex<Option<Resident<Embedder>>> = Mutex::new(None);
@@ -139,6 +154,12 @@ impl Retrieval for Embedder {
         let loaded = if dir.is_file() { Self::load_from_gguf(dir, device) } else { Self::load_from_dir(dir, device) };
         loaded.map_err(|e| e.to_string())
     }
+    fn tune_now(&mut self, id: &str, device: &Device) -> Result<(), String> {
+        self.tune(id, device).map(|_| ())
+    }
+    fn apply_cached(&mut self, id: &str, device: &Device) -> bool {
+        self.apply_picks(id, device)
+    }
 }
 
 impl Retrieval for Reranker {
@@ -150,6 +171,51 @@ impl Retrieval for Reranker {
         let loaded = if dir.is_file() { Self::load_from_gguf(dir, device) } else { Self::load_from_dir(dir, device) };
         loaded.map_err(|e| e.to_string())
     }
+    fn tune_now(&mut self, id: &str, device: &Device) -> Result<(), String> {
+        self.tune(id, device).map(|_| ())
+    }
+    fn apply_cached(&mut self, id: &str, device: &Device) -> bool {
+        self.apply_picks(id, device)
+    }
+}
+
+/// The weights' id a retrieval tune is cached under: the file itself, or a
+/// checkpoint directory's first safetensors shard (the chat path's rule).
+fn weights_id(load_dir: &Path) -> String {
+    if load_dir.is_file() {
+        return mummu::auto::file_id(load_dir);
+    }
+    let first = std::fs::read_dir(load_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "safetensors")).min()
+        })
+        .unwrap_or_else(|| load_dir.join("config.json"));
+    mummu::auto::file_id(&first)
+}
+
+/// Retrieval tunes already queued this run, by cache id: a load that finds
+/// no picks queues one, and later loads (the model idles out and returns)
+/// do not queue another copy beside it. A tune that failed is not retried
+/// until the server restarts, as a chat model's is not.
+static QUEUED_TUNES: Mutex<std::collections::HashSet<String>> = Mutex::new(std::collections::HashSet::new());
+
+/// Queue `T`'s tune on a host copy behind the load that asked, once.
+fn queue_tune<T: Retrieval>(load_dir: PathBuf, id: String) {
+    let kind = match T::TASK {
+        Task::Embed => "embed",
+        Task::Rerank => "rerank",
+        _ => "retrieval",
+    };
+    let key = format!("retrieval-{kind}-{id}");
+    if !lock(&QUEUED_TUNES).insert(key.clone()) {
+        return;
+    }
+    mummu::init::tune_in_background(&key, move || {
+        let host = mummu::backend::cpu_device();
+        let mut model = T::load(&load_dir, &host)?;
+        model.tune_now(&id, &host)
+    });
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -383,7 +449,15 @@ async fn acquire<T: Retrieval>(
     let load_dir = spec.gguf_path(root).unwrap_or_else(|| dir.clone());
     let model = crate::blocking(move || {
         let device = engine::device_of(backend);
-        let model = T::load(&load_dir, &device);
+        let model = T::load(&load_dir, &device).map(|mut model| {
+            // Tuned picks if this machine has them; else the tune goes
+            // behind this load and exact settings serve meanwhile.
+            let id = weights_id(&load_dir);
+            if !model.apply_cached(&id, &device) {
+                queue_tune::<T>(load_dir.clone(), id);
+            }
+            model
+        });
         // The load's staging buffers (the bf16 → f32 casts) are free pages
         // now; hand them back for the same reason a forward does (see `run`).
         if backend != BackendChoice::Cpu {
@@ -1690,6 +1764,31 @@ mod tests {
         assert!(inputs_of(&json!({"text": "x"})).is_err());
         let too_many: Vec<&str> = vec!["x"; MAX_INPUTS + 1];
         assert!(inputs_of(&json!(too_many)).is_err());
+    }
+
+    /// A tune is cached under the weights themselves: the file, or a
+    /// checkpoint's first shard — and the same weights queue it once.
+    #[test]
+    fn a_retrieval_tune_is_named_by_its_weights_and_queued_once() {
+        let dir = std::env::temp_dir().join(format!("mummu-retrieval-tune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"second").unwrap();
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"first shard").unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(weights_id(&dir), mummu::auto::file_id(&dir.join("model-00001-of-00002.safetensors")));
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"gguf").unwrap();
+        assert_eq!(weights_id(&file), mummu::auto::file_id(&file));
+        // Queued once: the second call for the same weights is a no-op
+        // (the set is what says so; the tune itself runs in the background
+        // and fails on these toy bytes, unobserved).
+        let id = weights_id(&file);
+        queue_tune::<Embedder>(file.clone(), id.clone());
+        let queued = lock(&QUEUED_TUNES).len();
+        queue_tune::<Embedder>(file, id);
+        assert_eq!(lock(&QUEUED_TUNES).len(), queued);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
