@@ -72,7 +72,7 @@ fn the_shipped_header_parses_to_the_expected_config() {
             }
             other => assert_eq!(other, Mixer::DeltaNet, "layer {l}"),
         }
-        let shared = Some(SharedExpert { width: 640, gated: true });
+        let shared = Some(SharedExpert { width: 640, count: 1, gated: true });
         assert_eq!(layer.ffn, FeedForward::Routed { width: 640, experts: 512, top_k: 10, by: Chosen::Router(Route { score: Score::Softmax, renormalize: true, biased: false, weighted: true }), act: mummu::nn::Activation::Silu, shared, ungated: None }, "layer {l}");
         assert_eq!(layer.ngram.is_some(), l == 1);
     }

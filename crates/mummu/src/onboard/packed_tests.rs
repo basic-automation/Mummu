@@ -146,7 +146,7 @@ fn toy(top_k: usize, only: Option<bool>, change: &dyn Fn(&str, &mut [f32])) -> s
             assert_eq!(*experts, 4);
             *width = 64;
             *k = top_k;
-            *shared = Some(SharedExpert { width: 44, gated: false });
+            *shared = Some(SharedExpert { width: 44, count: 1, gated: false });
         }
     }
     let made = t.weights(&crate::backend::cpu_device());

@@ -2227,6 +2227,30 @@ fn experts_without_a_gate_are_held_to_their_widths() {
     }
 }
 
+/// More than one shared expert a layer: the header's count divides the
+/// part, the pool holds them all, and a count the units do not make up is
+/// refused by name.
+#[test]
+fn several_shared_experts_are_read_by_the_headers_count() {
+    let _path = steady();
+    let t = Toy::shared_many(2);
+    let path = t.file(false);
+    let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(told(&x), told(&t.x), "the count is read back");
+    let g = load(&path);
+    let pool = super::moe::pool(&g).expect("a pool");
+    for l in 0..2 {
+        assert_eq!(pool.plain_always(l).len(), 3, "blk.{l}'s three shared experts");
+    }
+    near("from the file and built", &answers(&t.graph(&host()), false), &answers(&g, false));
+    // A count of five over 24 units: refused, naming it.
+    let header = keys_of(&t).iter().fold(crate::gguf::tests::TestGguf::new(), |h, (key, v)| {
+        if key.ends_with("expert_shared_count") { h.kv_u32(key, 5) } else { h.kv_value(key, v) }
+    });
+    let e = refused(header, stored(&t));
+    assert!(e.contains("expert_shared_count 5"), "{e}");
+}
+
 /// A Whisper GGUF holds both halves under the names a checkpoint's are read
 /// as (`enc.blk.0.…`, `dec.token_embd.weight`, keys `whisper.encoder.…`);
 /// with experts without a gate it loads as two graphs, each the half it was
@@ -2242,7 +2266,7 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
                 top_k: 4,
                 by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
                 act: crate::nn::Activation::Gelu,
-                shared: Some(super::features::SharedExpert { width: 8, gated: false }),
+                shared: Some(super::features::SharedExpert { width: 8, count: 1, gated: false }),
                 ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
             };
         }
@@ -2444,7 +2468,7 @@ fn uneven_encoder(top_k: usize) -> Toy {
             top_k,
             by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
             act: crate::nn::Activation::Gelu,
-            shared: Some(super::features::SharedExpert { width: 12, gated: false }),
+            shared: Some(super::features::SharedExpert { width: 12, count: 1, gated: false }),
             ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
         };
     }
