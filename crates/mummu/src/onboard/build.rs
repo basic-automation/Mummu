@@ -235,7 +235,12 @@ impl Reader<'_> {
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
-            let before = [self.residual_norm(&b(layer.attn_norm))?, self.residual_norm(&b(layer.ffn_norm))?];
+            let before = if layer.beside {
+                let one = self.residual_norm(&b(layer.attn_norm))?;
+                [one.clone(), one]
+            } else {
+                [self.residual_norm(&b(layer.attn_norm))?, self.residual_norm(&b(layer.ffn_norm))?]
+            };
             let [mixed, fed] = SECOND_NORMS;
             Around::Norms(before, if layer.twice { Some([self.residual_norm(&b(mixed))?, self.residual_norm(&b(fed))?]) } else { None })
         };
@@ -424,7 +429,7 @@ impl<'a> Write<'a> {
                     let state = self.g.new_state(StateKind::Index);
                     self.quiet(Block::Indexer { indexer, state }, &[s.inp], s.inp);
                 }
-                let rope = (self.x.positions.is_none() && !self.x.given).then(|| if a.local { self.local.clone() } else { self.rope.clone() });
+                let rope = (self.x.positions.is_none() && !self.x.given && a.rope).then(|| if a.local { self.local.clone() } else { self.rope.clone() });
                 (Block::Attn { attn, kind: match (self.x.causal, self.x.given) {
                     (true, _) if a.lender.is_some() => AttnKind::Borrowed,
                     (true, _) => AttnKind::Causal,
@@ -441,15 +446,23 @@ impl<'a> Write<'a> {
         };
         // llama.cpp's names, which differ between the two residuals.
         let name = if self.x.streams.is_some() { name } else { "block_out" };
-        self.push(block, &[self.read()], s.out, || Tag::new(format!("{name}-{li}")));
-        self.leave(&p.around, 0, li);
+        // Beside the feed-forward part, attention's output waits in its
+        // own slot while the part reads the same normed residual; both
+        // join the residual after it.
+        let beside = layer.beside;
+        self.push(block, &[self.read()], if beside { SIDE } else { s.out }, || Tag::new(format!("{name}-{li}")));
+        if !beside {
+            self.leave(&p.around, 0, li);
+        }
         if let (Some((norm, attn)), Some(a)) = (p.cross, layer.cross) {
             let memory = self.g.new_state(StateKind::Memory);
             self.quiet(norm.block(), &[s.res], s.inp);
             self.quiet(Block::Attn { attn, kind: AttnKind::Cross { memory }, shape: a.shape, rope: None, output_gate: false, state: 0, had: None, window: None }, &[s.inp], s.out);
             self.quiet(Block::Add, &[s.res, s.out], s.res);
         }
-        self.enter(&p.around, 1, li);
+        if !beside {
+            self.enter(&p.around, 1, li);
+        }
         let (mut from, last) = (self.read(), ffn.len() - 1);
         for (i, block) in ffn.into_iter().enumerate() {
             let follows = match &block {
@@ -465,6 +478,9 @@ impl<'a> Write<'a> {
             let inputs = [from, ROUTE];
             self.push(block, &inputs[..1 + usize::from(follows)], s.out, || Tag::new(if i == last { format!("ffn_out-{li}") } else { String::new() }));
             from = s.out;
+        }
+        if beside {
+            self.quiet(Block::Add, &[s.res, SIDE], s.res);
         }
         self.leave(&p.around, 1, li);
         if let Some(rows) = p.rows {

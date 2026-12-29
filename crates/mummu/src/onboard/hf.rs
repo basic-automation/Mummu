@@ -232,6 +232,33 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
     let window = size("sliding_window").and_then(|v| usize::try_from(v).ok());
     let on = c.get("use_sliding_window").and_then(Value::as_bool).unwrap_or(window.is_some());
     check_sliding_window(window, on, size("max_position_embeddings").and_then(|v| usize::try_from(v).ok()), &whose)?;
+    if on && let Some(w) = window {
+        put("attention.sliding_window", GgufValue::U64(w as u64));
+        // Which layers window: a list of kinds, or every so many-th
+        // over the whole text.
+        if let Some(kinds) = c.get("layer_types").and_then(Value::as_array) {
+            let flags: Option<Vec<GgufValue>> = kinds.iter().map(|k| match k.as_str() {
+                Some("sliding_attention") => Some(GgufValue::Bool(true)),
+                Some("full_attention") => Some(GgufValue::Bool(false)),
+                _ => None,
+            }).collect();
+            put("attention.sliding_window_pattern", GgufValue::Array(flags.ok_or_else(|| format!("{whose}: layer_types holds a kind no block here does"))?));
+        } else if let Some(pattern) = size("sliding_window_pattern") {
+            put("attention.sliding_window_pattern", GgufValue::U64(pattern));
+        }
+    }
+    // Layers without rotary positions: `no_rope_layers` is a flag a
+    // layer where 1 turns (the name says the opposite), or a step of
+    // so many.
+    if let Some(flags) = c.get("no_rope_layers").and_then(Value::as_array) {
+        let flags: Option<Vec<GgufValue>> = flags.iter().map(|v| v.as_bool().map(GgufValue::Bool).or_else(|| v.as_u64().map(|n| GgufValue::Bool(n != 0)))).collect();
+        put("attention.rope_pattern", GgufValue::Array(flags.ok_or_else(|| format!("{whose}: no_rope_layers is no list of flags"))?));
+    } else if let Some(step) = ["no_rope_layer_interval", "no_rope_layer_step"].iter().find_map(|k| size(k)) {
+        put("attention.no_rope_layer_step", GgufValue::U64(step));
+    }
+    if let Some(v) = c.get("logit_scale").and_then(float) {
+        put("logit_scale", GgufValue::F32(v));
+    }
     if let Some(act) = ["hidden_act", "activation_function"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)) {
         put("feed_forward.activation", GgufValue::Str(act.into()));
     }

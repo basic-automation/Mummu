@@ -7946,7 +7946,11 @@
   shows, and refuses by name what it cannot compute correctly. Each of these also has to be a
   mixture, or converted, to be of use:
   - [ ] SmolLM3 and EXAONE 4: layers without rotary positions.
-  - [ ] Cohere 2: the same, and attention beside the feed-forward part instead of before it.
+  - [x] Cohere 2: the same, and attention beside the feed-forward part instead of before it.
+    (2026-12-29: one shared norm read by both parts, both joining the residual, read off the
+    tensors; windowed layers turn, the whole-text fourth does not; `logit_scale` multiplies.
+    Toy + tests written, not run; no real file compared yet, and a dense file still needs
+    converting to experts before use.)
   - [ ] Gemma 1: every feature runs, but no real file has been compared.
   - [ ] Gemma 3n: several parallel residuals, low-rank paths past its layers and gates that keep
     only the largest activations.
@@ -8475,9 +8479,10 @@
 - [ ] **Files that Mummu still refuses, by feature.** The loader refuses with a reason instead of
   guessing. Still refused: Gemma 1 and Gemma's embedding model (never checked with real files),
   Gemma 3n (several residual streams side by side, low-rank paths and unusual gates), Gemma 4's
-  mixture version and pictures in a model with a token table per layer, EXAONE 4's 64-layer model
-  and Cohere 2 (layers without rotary positions; Cohere 2 also runs attention beside the
-  feed-forward part; smaller EXAONE 4 files lack such layers but get the same message). Each missing
+  mixture version and pictures in a model with a token table per layer, and EXAONE 4's 64-layer
+  model (layers without rotary positions; smaller EXAONE 4 files lack such layers but get the
+  same message). Cohere 2's parallel part and unturned whole-text layers landed 2026-12-29,
+  uncompared with a real file. Each missing
   piece should be added as a general block, checked against llama.cpp run in f32, and converted to
   experts before use. The user said Mummu should find and run any model, not only tested ones.
 - [ ] **Two models split unusual text into other tokens than llama.cpp.** Noted when #167 and #168

@@ -37,11 +37,12 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
         local: false,
         lender: None,
         normed_values: false,
+        rope: true,
     }
 }
 
 const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
-    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
+    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, beside: false, scaled: false, ngram: None }
 }
 
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false };
@@ -260,6 +261,23 @@ impl Toy {
         t
     }
 
+    /// Attention beside the feed-forward part over one shared norm:
+    /// three windowed layers that turn, then one over the whole text
+    /// that does not, norms with a bias, logits scaled down.
+    pub fn beside() -> Self {
+        let attn = attention(None);
+        let near = Attention { window: Some(WINDOW), ..attn };
+        let far = Attention { rope: false, ..attn };
+        let layers = [near, near, near, far].map(|a| Layer { beside: true, ffn_norm: "attn_norm.weight", ..layer(Mixer::Attention(a), EXPERTS) }).to_vec();
+        let mut t = Self::new("cohere2", layers);
+        t.x.norm = NormKind::Layer;
+        t.x.eps = f64::from(1e-5f32);
+        // The header's 0.0625 multiplies; the divisor it stands for.
+        t.x.scales.logits = 16.0;
+        t.x.output = Output::Tied;
+        t
+    }
+
     /// Layers over learned positions: norms with a bias.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
         let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), EXPERTS); 2]);
@@ -433,7 +451,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 20] = [
+        let all: [(&str, fn() -> Self); 21] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -454,6 +472,7 @@ impl Toy {
             ("gelu_pairs", Self::gelu_pairs),
             ("converted", Self::converted),
             ("gelu_borrowing", Self::gelu_borrowing),
+            ("beside", Self::beside),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -593,9 +612,12 @@ impl Toy {
         if let Some(cap) = x.caps.logits {
             g = g.kv_f32(&k("final_logit_softcapping"), cap);
         }
-        if x.scales.part.to_bits() != 1f32.to_bits() {
-            g = g.kv_f32(&k("embedding_scale"), x.scales.table).kv_f32(&k("residual_scale"), x.scales.part).kv_f32(&k("logit_scale"), x.scales.logits);
-            g = g.kv_f32(&k("attention.scale"), SCORES);
+        if x.scales != Scales::NONE {
+            let logits = if super::arch::facts(self.arch).logits_scaled { 1.0 / x.scales.logits } else { x.scales.logits };
+            g = g.kv_f32(&k("embedding_scale"), x.scales.table).kv_f32(&k("residual_scale"), x.scales.part).kv_f32(&k("logit_scale"), logits);
+            if x.scales.part.to_bits() != 1f32.to_bits() {
+                g = g.kv_f32(&k("attention.scale"), SCORES);
+            }
         }
         if x.drafts > 0 {
             g = g.kv_u32(&k("nextn_predict_layers"), n(x.drafts));

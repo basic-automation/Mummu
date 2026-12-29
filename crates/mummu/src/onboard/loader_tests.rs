@@ -320,8 +320,26 @@ fn settings_no_block_honours_are_refused() {
     let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
     assert!(e.contains("128"), "{e}");
     load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
-    let e = refused(Toy { arch: "cohere2", ..t.clone() }.header(), stored(&t));
-    assert!(e.contains("cohere2"), "{e}");
+    let e = refused(Toy { arch: "gemma3n", ..t.clone() }.header(), stored(&t));
+    assert!(e.contains("gemma3n"), "{e}");
+}
+
+/// Attention beside the feed-forward part over one shared norm, the
+/// windowed layers turning and the whole-text one not: read off the
+/// tensors, run as written, and a header that says otherwise refused.
+#[test]
+fn attention_beside_the_feed_forward_part_reads_one_norm() {
+    let _path = steady();
+    let t = Toy::beside();
+    let x = Features::of(&GgufFile::open(&t.file(false)).unwrap()).unwrap();
+    assert!(x.layers.iter().all(|l| l.beside && l.attn_norm == l.ffn_norm));
+    let turns: Vec<bool> = x.layers.iter().map(|l| matches!(l.mixer, Mixer::Attention(a) if a.rope && a.window.is_some())).collect();
+    assert_eq!(turns, [true, true, true, false]);
+    near("beside", &logits(&t.graph(&host())), &logits(&load(&t.file(false))));
+    // The header saying the parts run in turn, against its own tensors.
+    let e = refused(t.header().kv_u32("cohere2.use_parallel_residual", 0), stored(&t));
+    assert!(e.contains("use_parallel_residual"), "{e}");
+    load(&write(t.header().kv_u32("cohere2.use_parallel_residual", 1), stored(&t), false));
 }
 
 /// The constants a header puts on the table, the parts and the logits,
