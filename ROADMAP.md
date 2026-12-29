@@ -4888,6 +4888,105 @@ never skip checks. Measurements on the 7950X3D were mostly taken under load (avg
 
 Scratch results (not in git): `~/Projects/mummu-scratch-keep/` (quiet-rerun-20261214, distill/, neuron/, neuron-layout/).
 
+## Any model to MoE: conversion, loader, releases and Tang's models *(Tang Phase 9 session, 2026-12-24 → 2026-12-28)*
+
+Every item here comes from the Tang Phase 9 ("The Lowdown") session. That session started as Tang's on-device summary on Mummu, and grew into turning every dense model into a mixture-of-experts model for Mummu. Shared notes: `~/.config/Claude/side-session-notes/local_90b66270-47a8-4dbc-9b8f-e0cecc536e16/any-model-to-moe.md` (layouts, measurements) and `search-conversion-status.md`. Pi's handover list: `~/Projects/mummu-scratch-keep/handoff/PROMPT-pathmoe.md`. Converter code: branch `claude/pathmoe-onboard` (worktree `/mnt/deepmem/Development/mummu-wt-pathmoe`). Scratch outputs: `~/Projects/mummu-scratch-keep/scratch/pathmoe/` and `scratch/rank/`.
+
+### Standing rules (the user's; every item below follows them)
+- [x] **Mummu is MoE-only** (user, 2026-12-26): "We do not run dense models on mummu, there should be no way to run dense models." The whole point of Mummu is to optimise MoE models, not to be a general model runner. A dense model is never run in Mummu by any path: not through the loader, a test or an example. It is converted to MoE first, by Mummu's converter, and the converted file is what runs.
+- [x] **Convert from the source, host on mummu-models** (user, 2026-12-26): models are downloaded from Hugging Face, converted to MoE in Mummu's format, and published on `basic-automation/mummu-models`. This applies to Tang's models too: Tang may pick any model it likes, but it must be converted for Mummu first (user, 2026-12-28).
+- [x] **Grouping is the path-spline method** (user, 2026-12-26 and 2026-12-28 "Also I value the path spline work"): splines traced through all layers of the whole model (not inside one layer), back-propagated, with the angle-of-attack channels on by default. Never swap it for k-means, random or per-layer grouping to save time, and never drop the angle channels or the back-propagation. Judge every change against the whole model and against a random-grouping control.
+- [x] **A router is required** (2026-12-26): every converted layer has a router. Without one, every expert runs (dense, refused) or a fixed subset runs (a smaller dense model). The earlier "faster without a router" note compared perplexity only and was withdrawn.
+- [x] **Judge by intelligence, never perplexity** (user, 2026-12-26: "Perplexity is a poor guide. Use intelligence instead. Stop using perplexity"): converted models are judged by questions (MMLU, ARC-Easy, ARC-Challenge for text; ranking top-1 and MRR for search models; word error rate for Whisper; Whisper's word error rate on Kokoro's speech for Kokoro). Token gaps and KL are reported as information only.
+- [x] **Off means off** (user, 2026-12-26): an expert that isn't chosen runs nothing. No stand-ins or helper splines compute its output.
+- [x] **No limit on how many experts are on or off** (user, 2026-12-27): any count from one to all is allowed. A file that hasn't been tuned for comparable hardware runs every expert (all on and all off are equally fine to the user in that case). Turning experts off is tuning work, done later per hardware, by another agent's algorithm.
+- [x] **Expert widths** (user, 2026-12-27): experts in one file may each have a different width. Widths are a power of two or the sum of two powers of two, at least 2 neurons each, with no upper cap. Scoring counts importance kept per neuron run and requires at least two experts per token; going over budget is charged.
+- [x] **Direct conversion keeps source precision** (user, 2026-12-28: "Why are we lowering precision? Just focus on a direct conversion from dense to MoE."): every tensor keeps its source type. bf16/f16/f32 sources stay as they are. Gate and up rows of Q4_K/Q6_K sources are copied byte for byte.
+- [x] **Down weights: smallest within 3%** (user, 2026-12-28: "As small as possible with a 3% limit from the original."): where regrouping cuts a quantized block (down in Q4_K/Q6_K sources), pick the smallest file (down per layer in Q4_0, Q5_0 or Q8_0) whose every-expert-on answers keep at least 97% of the original's right answers on each question set. Flips are reported each way.
+- [x] **Fast kernels for every size, loaded natively** (user, 2026-12-28: "Write fast for every size"; "Mummu should load them natively"): every expert type and width a converted file holds gets a fast Mummu kernel on every device. No slow fallback, and no widening of Q4_0/Q5_0 to Q8_0 on load, not even as a stopgap.
+- [x] **Never replace a written file** (2026-12-28): every new version gets a new name (a suffix such as `-v3b`, or a new release tag), because other sessions may be reading the old one. The v3 writer refuses an existing output path.
+- [x] **Uploads and the release** (user, 2026-12-27): "Upload as soon as they are done" for converted models, and "Cut it when it's ready" for the Mummu release: no further ask is needed for either.
+- [x] **Kokoro and Whisper are split like any other model** (user, 2026-12-27): one converter path for every model: trace, cross-layer splines (back-propagated), learned grouping, router, all-on file. Every neuron-bearing part (FFN, conv channels, LSTM units) becomes experts, and nothing stays dense inside a converted Kokoro ("Experts too", for Kokoro's LSTMs).
+- [x] **One timing run a day** (user, during this session): finish the current timing run, then at most one timing run a day.
+- [x] **Pi hand-off** (user, 2026-12-28): when Claude's weekly usage runs out, the work goes to Pi on Strata, as a single Pi session only. "Pi can do whatever it wants, no limits, and it should never ask permission, only use its best judgement." The quality rules above stay as the definition of good work.
+
+### Dense code removed from Mummu
+- [x] Stop all Mummu work until dense running is gone (user, 2026-12-26): the gate queue was stopped and every session was told to hold. Work resumed once the removal merged.
+- [x] Remove every way to run a dense model from Mummu: PR #270 merged (main `2963c64d`). The loader refuses any model without experts and a router; a file that only has groups (`ffn_partition` spans) is refused like a dense one.
+- [x] The converter reads dense sources only as input, through `onboard::hf::open_dense_source` (feature `convert` only). Test `a_dense_source_does_not_slip_into_the_runtime` (`4a2f09db`) proves the runtime still refuses what it returns.
+- [x] Tang's Lowdown summary dropped its Mummu 0.9.0 dependency and dense Gemma GGUF loader (launcher `6c95b2b`): nothing is offered until a converted model exists, and a test refuses a GGUF in the download list.
+- [x] Mummu's dense-removal rule saved to memory (`mummu-is-moe-only`) and Pi's prompt.
+
+### Converter (Rust, `crates/mummu/src/convert/`, feature `convert`, branch `claude/pathmoe-onboard`)
+- [x] Prove the method in PyTorch first (scratch `pathmoe/`): Gemma 3 270M run in PyTorch matched llama.cpp (92/100 top-1). Untrained groupings were all far outside 3%; paths across layers helped most when one choice covers several layers. Trained with off-means-off and questions: ARC within 3%, MMLU −13 questions (Gemma 270M is near chance).
+- [x] Port it to Rust inside Mummu (user, 2026-12-26: "building it into mummu initialization using rust not python"). Training uses burn's autodiff and optimisers; Rig was ruled out (no tensors or autodiff).
+- [x] Teachers (the dense source forward, used only inside the converter) for gemma3, qwen2, lfm2 (short conv) and qwen35 (gated DeltaNet). Agreement with llama.cpp on 128 tokens: Qwen2.5 0.5B 123/127, Qwen3.5 0.8B 119/127, LFM2.5 1.2B 122/127, Gemma 3 1B 120/127, Gemma 3 270M 125/127 (127/127 against exact f32).
+- [x] Qwen3.5 answer drift fixed: the converter's DeltaNet chunks of 32 drifted on the card; chunks of 8 (`DELTA_CHUNK`, default 8) bring Qwen3.5 0.8B MMLU-stop from 243 to 310.
+- [x] Trace firings and fit cross-layer splines (`trace.rs`, `splines.rs`), with curve weights fitted by back-propagation (the gradient of the answers by each neuron's firing).
+- [x] Angle-of-attack channels (`angles.rs`): the angle at which the state meets each neuron's gate and up weights, as extra curve dimensions, both in tracing and in back-propagation. On by default (user, 2026-12-27: the goal is to find links between neurons, not to separate them the most).
+- [x] Learned grouping by gradient descent (`group.rs`, `learn.rs`): importance concentrated in few experts, curve-joined neurons kept together, widths free within the width rule above. Neurons that fire more than 4× harder on a first token go in the always-on part.
+- [x] Router fit and the all-on file: every expert on equals the whole model before rounding. All 8 Lowdown models had all-on files on 2026-12-27 (MMLU-stop whole → all-on: LFM2.5 350M 237→236, Gemma 3 270M 160→161, Qwen2.5 0.5B 259→260, Gemma 3 1B ~same, Qwen3.5 0.8B 310→309, LFM2.5 1.2B 285→285, Qwen2.5 1.5B 344→343, Qwen3.5 2B 297→309).
+- [x] Selection-only routers: `{arch}.expert_selection_only` = true. The router only chooses which experts run, each chosen expert is added with weight 1, and down is written unscaled. Refused together with `expert_weights_norm` true. Files without the key keep the old meaning.
+- [x] Text layout v3 (`write.rs`): gate/up `[hidden, Σ widths]` in the source type, rows copied byte for byte; down `[Σ widths rounded to the type's block, hidden]`, zero padding, no stored offsets; `expert_feed_forward_lengths` holds the real widths; per-layer `expert_shared_feed_forward_length` arrays; f32 router. LFM2.5 350M: 1,346 MB in v2 → 230 MB at Q5_0 down (original 229 MB).
+- [x] Down-type search: `QSEARCH=1` ports llama.cpp's `make_qx_quants` scale search for Q4_0/Q5_0 exactly (`002d22fd`); `DOWN_LAYERS=` writes one down type per layer; ignored test `per_layer_down_loss` measures each layer's KL. The searched Q5_0 scored no better than the plain one on the small sets.
+- [x] Comparison test `converted_file_against_the_whole_model` (`eafa242b`, `b71f88a4`).
+- [x] Branch merged with main `4d797cb8` (`c3636d22`): builds, 12 convert tests pass, pushed.
+- [ ] Merge `claude/pathmoe-onboard` into Mummu main through a PR after a passing shared full run. The converter is not on main yet.
+- [ ] Teachers for every remaining family the queue needs (Qwen3.8 27B, Ternary Bonsai 2 27B, and anything Tang picks later), each checked against llama.cpp run with f32/f16 weights.
+- [ ] Reference rule kept in tests and docs: when llama.cpp is the reference, run it with f32/f16 weights, never the Q4 file on the processor (its Q4 CPU path rounds inputs to 8 bits, which moved LFM2.5 350M answers by up to ~8.5 log-prob).
+
+### Path-spline improvements (open, valued by the user)
+- [ ] Better spline fits: held-out fit is a median ~79% on Kokoro but only 15.6% on harrier at 4 tokens a text, and 16.2% at 32 tokens (so more text alone doesn't fix it).
+- [ ] Spline back-propagation through the whole model, end to end, not layer by layer.
+- [ ] Use the traced paths to find experts that can be turned off without losing questions: this is what makes MoE pay. Coordinate with the agent building the turn-off algorithm, and judge every change against the whole model and a random-grouping control.
+- [ ] LFM2.5 350M finding to resolve: even the best possible choice loses ~20% with a quarter of routed neurons off, because LFM's SiLU-gated activity is spread across groups (Gemma's GeLU holds at 4 of 14). Grouping or longer training must close it; routing work can't.
+
+### Text models: v3 files and the down-type choice
+- [x] Small question sets screen (1,200 questions). Full test sets downloaded with the user's OK (MMLU-test 14,042, ARC-Easy-test 2,376, ARC-Challenge-test 1,172 = 17,590) into `handoff-scripts/pathmoe/data/questions-full.json`, split into 37 chunks of at most 500 (`questions-chunks500.json`).
+- [x] LFM2.5 350M through Mummu: the Q5_0 file loads on processor and card (placement logged: 34/34 trunk parts, 16/16 expert rows) and gives the converter's answer on 598/600, 300/300 and 300/300 questions.
+- [x] LFM2.5 350M small sets: Q4_0 fails (MMLU-stop 225/237); Q5_0 passes (235/237, flips 16 right→wrong and 14 wrong→right; ARC-E 197/200; ARC-C 128/124); Q8_0 252/256 first tokens. Sensitive layers are 0, 1 and 4.
+- [ ] **LFM2.5 350M full-set decision**: the converted files' answers are made on all 37 chunks (Q5_0, Q8_0, searched Q5_0); the original's answers are missing. Two attempts died at the 3-hour cutoff (five scorers sharing the processor). Restart with `whole-chunks.sh lfm2.5-350m-q4km card|cpu` (card, or at most two processor lanes), then `v3.sh lfm2.5-350m-q4km status`. The smallest file with each full set ≥ 97% wins.
+- [ ] Per-layer down mixes for LFM2.5 350M (`mix100/050/025/010`, built greedily from `layers.txt`): write and score them before deciding, since smaller may pass.
+- [ ] Remove `handoff-scripts/hold-low-picks` once a type below Q8_0 holds on the 17,590 questions, which releases low picks for the other models.
+- [ ] The other text models, in order, each `v3.sh <model> next` until DONE: gemma-3-270m-it (near chance, so decided on the full-set total; small sets Q5_0 152/160, Q8_0 158/160), qwen2.5-0.5b-instruct (small sets pass at Q4_0: 263/259), qwen3.5-0.8b (Q4_0 fails at 293/310, Q5_0 passes 305/310), lfm2.5-1.2b, gemma-3-1b-it, qwen2.5-1.5b-instruct, qwen3.5-2b (bf16, one candidate, every expert tensor bf16, run on the processor).
+- [ ] Larger dense models found on disk (user, 2026-12-26), converted after the Lowdown set: Qwen3.8 27B and Ternary Bonsai 2 27B. (Qwen2.5 1.5B and Qwen3.5 2B are in the set above.)
+- [ ] Any file more than 3% bigger than its original (32-unit padding of narrow experts) is noted in the manifest and the Kokoro session told first. So far: LFM 350M Q4_0 −3.8%, Q5_0 +0.4%, Q8_0 +13.0%; Gemma 270M Q5_0 +0.5%, Q8_0 +4.3%; Qwen2.5 0.5B Q4_0 −2.5%.
+
+### Search models
+- [x] All four converted with the path-spline method (angles on) and published to `search-moe-v1` on mummu-models: all-MiniLM-L6-v2-v3b, Qwen3-Reranker-0.6B-v3b, harrier-oss-v1-0.6b-v3b, Qwen3-Reranker-4B-v3b (in 5 parts). Every file rebuilds its original bit for bit and tokenizes 0/1001 differently. Ranking top-1 original → converted: 33.0→33.0%, 33.0→34.0%, 32.5→32.5%, 42.0→42.0%.
+- [x] Card limits fixed in the converter so the 4B fits: split buffers held on the host, the trace pool returned per passage, the readout's backward one layer at a time, bf16 products (`d1c6d152`, `c14bcc99`, `b8618034`, `d7bf80e1`).
+- [ ] Run Qwen3-Reranker-4B as experts in Mummu for the first time (its check so far rebuilt the dense model from the file). A Kokoro-session agent is porting `rank::items` (questions file `scratch/rank/questions.json`, 20 distractors, seed 11, every 4th held out) into a Mummu example and running all four files on the processor.
+- [ ] harrier at 32 tokens a text: split done (fit 16.2% vs 15.6%); write and judge pending. Place only as a new folder `harrier-oss-v1-0.6b-v3b-at32`, and upload only if it stays within 3% of whole MRR (0.5733) and its fit beats 15.6%.
+
+### Voice models
+- [x] Whisper tiny.en, base.en and small.en converted (gateless GELU experts, always-on part as a shared expert) and published in `voice-moe-v1`, beside `kokoro-82m-moe.tar` (all experts on, from the Kokoro session). Judged on 100 LibriSpeech test-clean clips (downloaded with the user's OK): base.en 3.75% and small.en 2.50% word error in Mummu, exactly the whole model; tiny.en 4.59%, also exact.
+- [x] Voice expert layout v1 agreed (FFN without a gate, conv pairs, LSTMs as per-direction sites with their own routers, off rules, AdaIN over frames that ran).
+- [x] Kokoro parity bar (`a3f8e3be`, merged): mean SNR at least the teacher's minus 0.3 dB, with Whisper word error as a hard gate.
+- [ ] Kokoro fully MoE (Kokoro session's lane): confirm the published `kokoro-82m-moe.tar` has BERT FFN, conv pairs and LSTMs all as experts with nothing dense, and record its score. Judged by feeding text to Kokoro and Kokoro's speech to the converted Whisper, comparing Whisper's words with the input text, for the original and the converted Kokoro.
+
+### Loader, kernels and speed (Mummu runtime)
+- [x] Experts of different widths in one layer, and no limit on how many experts a router runs (`claude/loader-converted`, merged).
+- [x] Packed experts stored end to end in their own types, selection-only routers, gateless experts and bf16 read correctly on the card, native Q4_0/Q5_0 kernels on every device (PR #272, main `4d797cb8`).
+- [ ] Fast kernels for every expert type and width converted files hold (bf16, f16, f32, Q4_0, Q5_0, Q8_0, Q4_K, Q6_K) on processor, card and phone (Kokoro session).
+- [ ] Speed against llama.cpp on LFM2.5 350M (Kokoro session, 2026-12-28): card 1,090 vs 1,288 tokens/s writing (0.87×), 10.3 vs 6.4 ms for a 512-token prompt; processor (8 threads) 161 vs 239 tokens/s (0.68×), 254 vs 191 ms. Processor writing is next. That run used the Q8_0-down file; re-measure with the chosen smaller file. The budget is 3% speed against llama.cpp.
+- [ ] Mummu's model list still names `lowdown-moe-v2`: update it to v3's names, sizes and sha256 once published.
+
+### Releases (`basic-automation/mummu-models` and Mummu)
+- [x] `lowdown-moe-v1` (all experts on, equal widths) and `lowdown-moe-v2` (angle splines, experts of any width) published.
+- [x] `search-moe-v1` and `voice-moe-v1` published, with manifests (name, size, sha256) and NOTICE files carrying each source's licence.
+- [ ] Publish `lowdown-moe-v3` under a new tag when every chosen file is scored within 3% and loads in Mummu: manifest with each file's name, size, sha256, source model and down types. Then mark v1 and v2 superseded in their release notes, and send the names, sizes and sha256 to the Mummu model-list maintainer.
+- [ ] Cut the next Mummu release (after 0.9.0) once the converter merges and a shared full run passes ("Cut it when it's ready").
+- [ ] Delete the draft `lowdown-summary-v1` release on `physics515/tang-models`. It was started for the dense Gemma GGUF before the MoE-only rule; the upload was stopped, and Tang's models now come from mummu-models.
+- [ ] Merge or close `claude/mummu-ask` (`31a74396`): the checker that asks a converted file the converter judge's questions through Mummu's own forward.
+
+### Tang integration (launcher repo; tracked in Tang's ROADMAP too)
+- [x] Mummu is Tang's on-device AI runner (user, 2026-12-24); this closes Tang Phase 17's decision.
+- [x] Lowdown summary model chosen: Gemma 3 270M (user, 2026-12-26), from 10a benchmarks of six models on Mummu 0.9.0 (44.7 tokens/s, first word in 0.8 s, 809 MiB peak). Recorded in Tang's DECISIONS.md and docs/perf.md on branch `claude/lowdown-summary`.
+- [x] Summary core built on `claude/lowdown-summary` (`755e3fb` … `6c95b2b`, pushed, not merged): typed slots, chat-turn prompt with examples, whole-word fact check, 140-character cap, hourly cache, battery rule, eval harness. The template line stays the fallback.
+- [x] Lowdown headline fix and the always-show-weather rule (Tang PR #70).
+- [ ] Point Tang's summary at the converted Gemma 3 270M from mummu-models (download with pinned sha256 over Wi-Fi, Remove), run it through Mummu main, show the settings row, check it on the 10a, then merge `claude/lowdown-summary` to Tang's main.
+- [ ] Move Tang's smart topics from ort to Mummu with the converted all-MiniLM-L6-v2-v3b, and Tang voice (read-aloud) to the converted Kokoro, each when its own bars are met on the 10a (speed, match to the original, size).
+
 ## Consumer integration contract
 
 Each app depends on Mummu (path/git dep) and keeps its own glue:
