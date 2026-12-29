@@ -1,0 +1,19 @@
+[mac-run] job 1227-121122-spline-moe-2088314; it runs on if this is stopped (--stop, --wait)
+layer-g20: 29531 neurons stay; before training: held-out KL 0.1288, same top token 84.2%; 13s
+layer-g20 step 1/300: KL 0.1314, layers' state 0.0058, 20.9s a step
+layer-g20 step 25/300: KL 0.0484, layers' state 0.0031, 7.5s a step
+layer-g20 step 50/300: KL 0.0364, layers' state 0.0022, 7.3s a step
+layer-g20 step 75/300: KL 0.0356, layers' state 0.0029, 7.2s a step
+layer-g20 step 100/300: KL 0.0298, layers' state 0.0023, 7.1s a step
+layer-g20 step 125/300: KL 0.0378, layers' state 0.0026, 7.1s a step
+layer-g20 step 150/300: KL 0.0368, layers' state 0.0022, 7.0s a step
+layer-g20 step 175/300: KL 0.0219, layers' state 0.0017, 6.9s a step
+layer-g20 step 200/300: KL 0.0212, layers' state 0.0021, 7.0s a step
+layer-g20 step 225/300: KL 0.0151, layers' state 0.0015, 6.9s a step
+layer-g20 step 250/300: KL 0.0174, layers' state 0.0015, 6.9s a step
+layer-g20 step 275/300: KL 0.0220, layers' state 0.0016, 7.1s a step
+layer-g20 step 300/300: KL 0.0127, layers' state 0.0014, 7.0s a step
+layer-g20: after 300 steps: held-out KL 0.0355, same top token 92.2%; 2123s
+c-g20: 29531 neurons stay; before training: held-out KL 2.9396, same top token 35.4%; 22s
+c-g20 step 1/300: KL 3.1513, layers' state 0.1700, 28.4s a step
+[mac-run 12:47:48] exit 143 after 2185 s

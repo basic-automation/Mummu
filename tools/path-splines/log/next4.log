@@ -1,0 +1,68 @@
+[mac-run] job 1227-172302-spline-moe-3691299; it runs on if this is stopped (--stop, --wait)
+cu20: 21609 neurons stay; before training: held-out KL 7.9783, same top token 2.7%; 13s
+cu20 step 1/300: KL 9.1656, layers' state 0.3689, 20.4s a step
+cu20 step 25/300: KL 1.7645, layers' state 0.3888, 7.7s a step
+cu20 step 50/300: KL 1.4510, layers' state 0.2312, 7.1s a step
+cu20 step 75/300: KL 1.0475, layers' state 0.1624, 7.1s a step
+cu20 step 100/300: KL 0.6732, layers' state 0.1560, 7.2s a step
+cu20 step 125/300: KL 1.1145, layers' state 0.1373, 7.1s a step
+cu20 step 150/300: KL 1.1302, layers' state 0.1395, 7.0s a step
+cu20 step 175/300: KL 0.5493, layers' state 0.1147, 7.0s a step
+cu20 step 200/300: KL 0.6205, layers' state 0.1152, 7.0s a step
+cu20 step 225/300: KL 0.4187, layers' state 0.1084, 7.0s a step
+cu20 step 250/300: KL 0.4343, layers' state 0.1080, 7.0s a step
+cu20 step 275/300: KL 0.8226, layers' state 0.1181, 7.0s a step
+cu20 step 300/300: KL 0.3531, layers' state 0.1084, 6.9s a step
+cu20: after 300 steps: held-out KL 0.8496, same top token 65.6%; 2094s
+cpx10: 27398 neurons stay; before training: held-out KL 0.2394, same top token 78.4%; 13s
+cpx10 step 1/300: KL 0.2085, layers' state 0.0111, 19.6s a step
+cpx10 step 25/300: KL 0.1309, layers' state 0.0078, 7.7s a step
+cpx10 step 50/300: KL 0.1208, layers' state 0.0080, 7.6s a step
+cpx10 step 75/300: KL 0.1127, layers' state 0.0077, 7.4s a step
+cpx10 step 100/300: KL 0.0711, layers' state 0.0057, 7.4s a step
+cpx10 step 125/300: KL 0.1132, layers' state 0.0075, 7.2s a step
+cpx10 step 150/300: KL 0.1264, layers' state 0.0068, 7.1s a step
+cpx10 step 175/300: KL 0.0713, layers' state 0.0052, 7.1s a step
+cpx10 step 200/300: KL 0.0760, layers' state 0.0064, 7.0s a step
+cpx10 step 225/300: KL 0.0515, layers' state 0.0049, 7.1s a step
+cpx10 step 250/300: KL 0.0535, layers' state 0.0049, 7.1s a step
+cpx10 step 275/300: KL 0.0743, layers' state 0.0058, 7.1s a step
+cpx10 step 300/300: KL 0.0395, layers' state 0.0047, 7.0s a step
+cpx10: after 300 steps: held-out KL 0.1116, same top token 85.9%; 2128s
+cpx20: 22291 neurons stay; before training: held-out KL 0.3772, same top token 73.2%; 13s
+cpx20 step 1/300: KL 0.3446, layers' state 0.0174, 19.5s a step
+cpx20 step 25/300: KL 0.1741, layers' state 0.0119, 6.8s a step
+cpx20 step 50/300: KL 0.1843, layers' state 0.0118, 6.7s a step
+cpx20 step 75/300: KL 0.1623, layers' state 0.0110, 6.8s a step
+cpx20 step 100/300: KL 0.1070, layers' state 0.0085, 7.1s a step
+cpx20 step 125/300: KL 0.1732, layers' state 0.0110, 7.1s a step
+cpx20 step 150/300: KL 0.1808, layers' state 0.0116, 7.2s a step
+cpx20 step 175/300: KL 0.1059, layers' state 0.0079, 7.1s a step
+cpx20 step 200/300: KL 0.1155, layers' state 0.0089, 7.1s a step
+cpx20 step 225/300: KL 0.0781, layers' state 0.0074, 7.1s a step
+cpx20 step 250/300: KL 0.0809, layers' state 0.0074, 7.1s a step
+cpx20 step 275/300: KL 0.1220, layers' state 0.0104, 7.1s a step
+cpx20 step 300/300: KL 0.0634, layers' state 0.0072, 7.1s a step
+cpx20: after 300 steps: held-out KL 0.1660, same top token 82.6%; 2140s
+random-g20: 29531 neurons stay; before training: held-out KL 3.5574, same top token 25.4%; 13s
+random-g20 step 1/300: KL 3.3304, layers' state 0.1393, 25.5s a step
+random-g20 step 25/300: KL 0.4640, layers' state 0.0799, 7.6s a step
+random-g20 step 50/300: KL 0.3549, layers' state 0.0547, 7.3s a step
+random-g20 step 75/300: KL 0.2901, layers' state 0.0394, 7.5s a step
+random-g20 step 100/300: KL 0.1882, layers' state 0.0359, 7.5s a step
+random-g20 step 125/300: KL 0.2914, layers' state 0.0373, 7.4s a step
+random-g20 step 150/300: KL 0.2858, layers' state 0.0354, 7.4s a step
+random-g20 step 175/300: KL 0.1471, layers' state 0.0258, 7.3s a step
+random-g20 step 200/300: KL 0.1628, layers' state 0.0275, 7.3s a step
+random-g20 step 225/300: KL 0.1183, layers' state 0.0243, 7.2s a step
+random-g20 step 250/300: KL 0.1136, layers' state 0.0242, 7.2s a step
+random-g20 step 275/300: KL 0.1766, layers' state 0.0296, 7.2s a step
+random-g20 step 300/300: KL 0.1046, layers' state 0.0239, 7.2s a step
+random-g20: after 300 steps: held-out KL 0.2526, same top token 79.5%; 2162s
+cx5-trained {'ARC-Easy': 79, 'ARC-Challenge': 88, 'MMLU': 75, 'MMLU-stop': 124, 'MMLU-fresh': 151} 192s
+cx10-trained {'ARC-Easy': 77, 'ARC-Challenge': 80, 'MMLU': 78, 'MMLU-stop': 143, 'MMLU-fresh': 154} 191s
+cu20-trained {'ARC-Easy': 84, 'ARC-Challenge': 86, 'MMLU': 66, 'MMLU-stop': 138, 'MMLU-fresh': 147} 156s
+cpx10-trained {'ARC-Easy': 87, 'ARC-Challenge': 85, 'MMLU': 79, 'MMLU-stop': 149, 'MMLU-fresh': 156} 209s
+cpx20-trained {'ARC-Easy': 83, 'ARC-Challenge': 84, 'MMLU': 78, 'MMLU-stop': 145, 'MMLU-fresh': 150} 187s
+random-g20-trained {'ARC-Easy': 79, 'ARC-Challenge': 83, 'MMLU': 89, 'MMLU-stop': 136, 'MMLU-fresh': 167} 192s
+[mac-run 20:04:11] exit 0 after 9668 s
