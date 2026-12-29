@@ -175,7 +175,8 @@ fn weighs(b: &Block) -> bool {
             | Block::Rotate { .. }
             | Block::Transpose
             | Block::Features
-            | Block::Expand { .. }
+            | Block::Counts { .. }
+            | Block::Expand
             | Block::Head(Head::Tied)
     )
 }

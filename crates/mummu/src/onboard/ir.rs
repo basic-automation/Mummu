@@ -352,11 +352,16 @@ pub enum Block {
     /// `res[s] + block_out · 2·sigmoid(inject[s] / H)`, `inject` the last
     /// `H` columns of `mix`.
     HcCombine { streams: usize },
+    /// Lengths `[b, t, 1]` → counts `[b, t, 1]`: rounded half-to-even and
+    /// clamped to at least `min`, as whole numbers in a float tensor. The
+    /// rounding a duration head ends in, an ordinary step of its own, so
+    /// what repeats rows by the counts never rounds in secret.
+    Counts { min: u32 },
     /// Repeat rows by integer counts ([`crate::nn::expand`]): inputs
-    /// `(x [b, t, d], lengths [b, t, 1])`, `lengths` rounded half-to-even
-    /// and clamped to at least `min`; output `[b, Σ counts, d]` (batch 1).
-    /// Duration alignment, or any per-row upsampling.
-    Expand { min: u32 },
+    /// `(x [b, t, d], counts [b, t, 1])` as [`Block::Counts`] leaves them;
+    /// output `[b, Σ counts, d]` (batch 1). Duration alignment, or any
+    /// per-row upsampling.
+    Expand,
     /// Columns `start..start + len` of the last axis.
     Narrow { start: usize, len: usize },
     /// The positions the head reads ([`crate::models::logit_span`]): every
@@ -439,7 +444,8 @@ impl Block {
             Self::HcExpand { .. } => "hc_expand",
             Self::HcMix(_) => "hc_mix",
             Self::HcCombine { .. } => "hc_combine",
-            Self::Expand { .. } => "expand",
+            Self::Counts { .. } => "counts",
+            Self::Expand => "expand",
             Self::Narrow { .. } => "narrow",
             Self::LogitSpan => "logit_span",
             Self::Ple(_) => "ple",

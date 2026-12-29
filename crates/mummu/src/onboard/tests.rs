@@ -190,7 +190,9 @@ fn real_graph_matches_the_plain_forward() {
     }
 }
 
-/// The expand node repeats rows by the counts read from its second input.
+/// The counts node rounds lengths (half-to-even, at least its minimum) in
+/// the open, and the expand node repeats rows by those counts: Kokoro's
+/// duration step as two ordinary blocks.
 #[test]
 fn expand_node_repeats_rows_by_counts() {
     use super::ir::Modality;
@@ -200,9 +202,18 @@ fn expand_node_repeats_rows_by_counts() {
     g.push(Block::Features, &[], 0, Origin::Exact);
     g.push(Block::Narrow { start: 0, len: 2 }, &[0], 1, Origin::Exact);
     g.push(Block::Narrow { start: 2, len: 1 }, &[0], 2, Origin::Exact);
-    g.push(Block::Expand { min: 1 }, &[1, 2], 0, Origin::Exact);
+    g.push(Block::Counts { min: 1 }, &[2], 3, Origin::Exact);
+    g.push(Block::Expand, &[1, 3], 0, Origin::Exact);
     g.finalize().expect("well-formed");
     let x = Tensor::<3>::from_data(TensorData::new(vec![1.0f32, 2.0, 2.4, 3.0, 4.0, 0.0, 5.0, 6.0, 1.5], [1, 3, 3]), &dev);
+    // The counts alone, as their own graph's output.
+    let mut c = Graph::new(Modality::FeatureEncoder, 2, 0, Vec::new());
+    c.push(Block::Features, &[], 0, Origin::Exact);
+    c.push(Block::Narrow { start: 2, len: 1 }, &[0], 1, Origin::Exact);
+    c.push(Block::Counts { min: 1 }, &[1], 0, Origin::Exact);
+    c.finalize().expect("well-formed");
+    let counts: Vec<f32> = c.encode(x.clone(), &dev).into_data().try_to_vec::<f32>().unwrap();
+    assert_eq!(counts, vec![2.0, 1.0, 2.0], "2.4 rounds down, 0 clamps to the minimum, 1.5 rounds to even");
     let y = g.encode(x, &dev);
     assert_eq!(y.dims(), [1, 5, 2]);
     let v: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();

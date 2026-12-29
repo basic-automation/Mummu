@@ -1522,11 +1522,18 @@ impl Graph {
                     let inject = mix.narrow(2, w - streams, *streams);
                     crate::nn::hyper::hc_combine(res, out, inject, *streams)
                 }
-                Block::Expand { min } => {
-                    let (x, lengths) = (arg(0), arg(1));
+                Block::Counts { min } => {
+                    let lengths = arg(0);
+                    let dims = lengths.dims();
+                    let values: Vec<f32> = lengths.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("counts lengths readback");
+                    let counts: Vec<f32> = crate::nn::expand::counts_from(&values, *min).into_iter().map(|c| c as f32).collect();
+                    Tensor::from_data(TensorData::new(counts, dims), (&lengths.device(), lengths.dtype()))
+                }
+                Block::Expand => {
+                    let (x, counts) = (arg(0), arg(1));
                     assert_eq!(x.dims()[0], 1, "expand: batch 1");
-                    let lengths: Vec<f32> = lengths.into_data().convert::<f32>().try_to_vec::<f32>().expect("expand lengths readback");
-                    x.clone().select(1, crate::nn::expand::index_tensor(&x, &crate::nn::expand::counts_from(&lengths, *min)))
+                    let counts: Vec<f32> = counts.into_data().convert::<f32>().try_to_vec::<f32>().expect("expand counts readback");
+                    x.clone().select(1, crate::nn::expand::index_tensor(&x, &crate::nn::expand::counts(&counts)))
                 }
                 Block::Narrow { start, len } => arg(0).narrow(2, *start, *len),
                 Block::LogitSpan => {

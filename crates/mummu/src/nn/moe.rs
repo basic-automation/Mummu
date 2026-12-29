@@ -1661,7 +1661,7 @@ impl ExpertPool {
     /// Where the experts are one native stack, all of them may run in one
     /// launch per product instead ([`super::residency::prompt_rows`]).
     pub(super) fn run_each_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Tensor<2> {
-        use burn::tensor::{Int, TensorData};
+        use burn::tensor::TensorData;
         let [bt, h] = xt.dims();
         let device = xt.device();
         let total: usize = active.iter().map(|(_, (rows, _))| rows.len()).sum();
@@ -1685,10 +1685,8 @@ impl ExpertPool {
                 rows_by_expert.push(r);
             }
         }
-        let ints = |v: Vec<i32>| {
-            let n = v.len();
-            Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)))
-        };
+        // The gather upload expand repeats rows with: one code path.
+        let ints = |v: Vec<i32>| super::expand::index_upload(&device, v);
         let xs = xt.clone().select(0, ints(rows_by_expert));
         let mut from = 0;
         let ys = execs.iter().zip(active).map(|(x, (_, (rows, _)))| {
