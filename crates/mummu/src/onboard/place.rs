@@ -171,6 +171,10 @@ pub struct State {
     wide: usize,
     /// Bytes the reserve fell short by, learned from running out.
     extra: u64,
+    /// The most `extra` ever was when running out happened anyway:
+    /// halving after clean requests never goes below it, or the same
+    /// failure is bought again at the same reserve.
+    extra_floor: u64,
     /// Requests since `extra` was last halved.
     clean: usize,
     /// Contexts of the last requests.
@@ -368,7 +372,7 @@ impl State {
         let [host, card] = self.slow;
         self.rates
             .iter()
-            .map(|r| Rates { full_s: (r.full_s * card).min(f64::MAX), host_s: r.host_s * host, mixed: [(r.mixed[0] * card).min(f64::MAX), r.mixed[1] * card, r.mixed[2] * host] })
+            .map(|r| Rates { full_s: (r.full_s * card).min(f64::MAX), host_s: r.host_s * host, mixed: [(r.mixed[0] * card).min(f64::MAX), r.mixed[1] * card, r.mixed[2] * host, r.mixed[3] * card] })
             .collect()
     }
 
@@ -981,7 +985,7 @@ fn guesses(rows: &[Row], gather: &[bool]) -> Vec<Rates> {
             out.resize(c + 1, Rates::UNKNOWN);
         }
         let at = |bps: f64| bytes / bps;
-        out[c] = Rates { host_s: k * at(home), full_s: k * at(there), mixed: [2.0 * GUESSED_CROSS_S, at(there), at(home)] };
+        out[c] = Rates { host_s: k * at(home), full_s: k * at(there), mixed: [2.0 * GUESSED_CROSS_S, at(there), at(home), 0.0] };
     };
     for (i, r) in rows.iter().enumerate() {
         let read = |b: u64| if gather.get(i).copied().unwrap_or(false) { 1.0 } else { b as f64 };
@@ -1116,7 +1120,7 @@ fn use_key(id: &str) -> String {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v10-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v11-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1162,15 +1166,32 @@ fn extra_key(id: &str, device: &Device) -> String {
     format!("place-extra-v1-{id}-{}", side(device))
 }
 
+fn extra_floor_key(id: &str, device: &Device) -> String {
+    format!("place-extra-floor-v1-{id}-{}", side(device))
+}
+
+/// `extra` after `clean` requests without a failure: halved, but never
+/// below `floor`, the amount that already failed once; `None` where it
+/// would not move.
+fn halved_extra(extra: u64, floor: u64) -> Option<u64> {
+    let next = Some(extra / 2).filter(|e| *e >> 26 > 0).unwrap_or(0).max(floor.min(extra));
+    (next < extra).then_some(next)
+}
+
 /// The accelerator ran out of memory with the weights `id` on it: the
 /// reserve was too small for what was asked. The next load keeps twice as
 /// much more free, on this machine, whatever process loads it; as long as
-/// nothing fails, that is halved every few requests.
+/// nothing fails, that is halved every few requests, but never below an
+/// amount that already failed (#235 and #239 freed room after a failure;
+/// neither kept the halving from buying the same failure again).
 pub fn out_of_memory(id: &str, device: &Device) {
     let (key, total) = (extra_key(id, device), card().map_or(0, |c| c.0));
     let before = read::<u64>(&key).unwrap_or(0);
     let after = more_extra(before, total);
     write(&key, &after);
+    // `before` is an amount that failed: halving may not return below it.
+    let floor = read::<u64>(&extra_floor_key(id, device)).unwrap_or(0).max(before);
+    write(&extra_floor_key(id, device), &floor);
     eprintln!("[mummu] placement: out of device memory: {} MiB more stay free from the next load on (before: {})", after >> 20, before >> 20);
 }
 
@@ -1469,6 +1490,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         piece: widest,
         wide: widest,
         extra: read(&extra_key(id, device)).unwrap_or(0),
+        extra_floor: read(&extra_floor_key(id, device)).unwrap_or(0),
         clean: 0,
         contexts: VecDeque::new(),
         slow: [1.0; 2],
@@ -2286,11 +2308,13 @@ fn refresh(pool: &ExpertPool, st: &mut State) {
             let (r, l) = (&st.rows[i], i - t);
             let _ = st.held[i].as_ref().filter(|(_, on)| on.len() < r.units)?;
             let bank = pool.bank(l)?;
-            let m = costs[r.class].mixed;
             let swap_s = st.fresh.price.swap_s().or_else(|| (st.upload_bps > 0.0).then(|| r.unit_bytes as f64 / st.upload_bps))?;
-            let need = fresh::need(swap_s, (m[2] - m[1]) * r.calls)?;
             let mut on = vec![false; r.units];
             bank.experts().into_iter().chain(coming.iter().filter(|(row, _)| *row == l).map(|(_, e)| *e)).for_each(|e| on[usize::from(e)] = true);
+            // A hit is worth less the more of the row is already there,
+            // where the timed curve bends up.
+            let hits = r.k as f64 * on.iter().filter(|&&x| x).count() as f64 / r.units.max(1) as f64;
+            let need = fresh::need(swap_s, costs[r.class].miss_saving(hits, r.k as f64) * r.calls)?;
             Some((on, need))
         })
         .collect();
@@ -2365,8 +2389,12 @@ pub fn due(g: &mut Graph) -> bool {
         fold(pool.as_deref(), st);
         if st.clean >= RECENT && st.extra > 0 {
             st.clean = 0;
-            st.extra = Some(st.extra / 2).filter(|e| *e >> 26 > 0).unwrap_or(0);
-            write(&extra_key(&st.id, &st.device), &st.extra);
+            // A failure this session may have raised the floor since load.
+            st.extra_floor = st.extra_floor.max(read(&extra_floor_key(&st.id, &st.device)).unwrap_or(0));
+            if let Some(next) = halved_extra(st.extra, st.extra_floor) {
+                st.extra = next;
+                write(&extra_key(&st.id, &st.device), &st.extra);
+            }
         }
         fit_piece(g, st, false);
         let (Some(room), Some((total, _))) = (st.room(), card()) else { return false };
@@ -2911,7 +2939,7 @@ mod tests {
             with(g, |g, st| {
                 st.cross_s = 1e-12;
                 for r in &mut st.rates {
-                    r.mixed = [1e-6, 1e-6, 1e-3];
+                    r.mixed = [1e-6, 1e-6, 1e-3, 0.0];
                 }
                 let t = st.parts.len();
                 let part = |r: &Row| if r.levels.is_empty() { vec![0] } else { vec![r.levels[0].id] };
@@ -3140,6 +3168,18 @@ mod tests {
         assert!(read::<u64>(&extra_key(&id, &device)).is_some(), "the next process knows it too");
     }
 
+    /// Halving after clean requests stops at an amount that already
+    /// failed, and above it still halves.
+    #[test]
+    fn the_extra_reserve_is_never_halved_below_a_failed_amount() {
+        let gib = 1u64 << 30;
+        assert_eq!(halved_extra(gib, 0), Some(gib / 2));
+        assert_eq!(halved_extra(gib, gib / 4), Some(gib / 2));
+        assert_eq!(halved_extra(gib / 2, gib / 2), None, "at the failed amount it stays");
+        assert_eq!(halved_extra(gib, gib * 3 / 4), Some(gib * 3 / 4), "clamped at the floor");
+        assert_eq!(halved_extra(1 << 20, 0), Some(0), "small enough to forget");
+    }
+
     /// A state over fake costs: four parts of 1 GiB, a card that runs them
     /// twice as fast as the host.
     fn state(slow: [f64; 2]) -> State {
@@ -3172,6 +3212,7 @@ mod tests {
             piece: PIECE,
             wide: PIECE,
             extra: 0,
+            extra_floor: 0,
             clean: 0,
             contexts: VecDeque::new(),
             slow,

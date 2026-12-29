@@ -7040,13 +7040,19 @@
   own speed on 35B files and second turns; whether the recorded step in parts keeps quality;
   Kokoro's and Whisper's speed since the shared loader; and the reserve for recorded steps
   (`note_recorded`), which only ever grows.
-- [ ] **Recommendations from the proofs that are still open.** Sending experts home ignores what
+- [x] **Recommendations from the proofs that are still open.** Sending experts home ignores what
   crossing costs and can evict a large row where a small one would do (use `place_chain`); a
   straight line fitted to a split row cannot show the point where more experts on the card make it
   slower (matters for phones and integrated GPUs); rows filled only in part catch fewer steps as
   topics change (0.87 down to 0.73) while the plan keeps the first share. The reserve kept after a
   failed allocation should not be halved below an amount that already failed; check whether #235 and
-  #239 settled that.
+  #239 settled that. Done 2026-12-29: shedding is the exact solve (`place_chain` where the trunk
+  is placed, so crossings are charged; the plain knapsack elsewhere), the split-row fit bends up
+  where the timed points do (`mixed` gained a `hits²` term, saved rates re-keyed), partly
+  resident rows are priced at the discounted share (0.73/0.87 of their edge over alike), and
+  #235/#239 had not settled the reserve: the amount that failed is now a persisted floor the
+  halving never crosses. The bend and the discount are priced from the proofs' numbers; measuring
+  them on a phone or integrated GPU is release testing.
 - [ ] **Say in the documentation what no longer holds.** `docs/onboarding.md` was written on 12
   December: six principles, seven steps from a checkpoint to the shared path, how to generalise a
   feature with 19 examples, and the rules. It described some code of that time and some targets.

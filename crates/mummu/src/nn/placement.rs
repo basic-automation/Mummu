@@ -146,13 +146,16 @@ pub struct Rates {
     pub full_s: f64,
     /// None resident: the host's work and both crossings.
     pub host_s: f64,
-    /// A partly resident row: `a + b·hits + c·misses`.
-    pub mixed: [f64; 3],
+    /// A partly resident row: `a + b·hits + c·misses + d·hits²/k`. The last
+    /// term is the bend a straight line cannot show: past some share on the
+    /// device a row gets slower again, where host and device share one
+    /// memory (phones, integrated GPUs). `d` is 0 where no bend was timed.
+    pub mixed: [f64; 4],
 }
 
 impl Rates {
     /// Nothing timed yet.
-    pub const UNKNOWN: Self = Self { full_s: f64::MAX, host_s: 0.0, mixed: [f64::MAX, 0.0, 0.0] };
+    pub const UNKNOWN: Self = Self { full_s: f64::MAX, host_s: 0.0, mixed: [f64::MAX, 0.0, 0.0, 0.0] };
 
     /// Was everything timed that a plan for a row of `units` can use? What
     /// was not (no room at the time, a failed upload) is never planned, so
@@ -166,30 +169,101 @@ impl Rates {
     #[must_use]
     pub fn partial_s(&self, row: &Row, hits: f64) -> f64 {
         let k = row.k as f64;
-        let [a, b, c] = self.mixed;
-        a + b * hits + c * (k - hits).max(0.0)
+        let [a, b, c, d] = self.mixed;
+        a + b * hits + c * (k - hits).max(0.0) + if k > 0.0 { d * hits * hits / k } else { 0.0 }
     }
 
-    /// `[a, b, c]` through three timed points `(hits, seconds)` of a row
-    /// running `k` experts (least squares, every slope at least 0).
+    /// Seconds one more hit saves at `hits` of `k` runs: a miss not run at
+    /// home, less what the bend charges for crowding the device. At or
+    /// below 0, more experts on the device make the row slower.
     #[must_use]
-    pub fn fit(points: &[(f64, f64)], k: f64) -> [f64; 3] {
-        // seconds = (a + c·k) + (b - c)·hits: a line in hits. `a` and `c`
-        // are not separable at one k; what plans need is the line, so the
-        // fixed part is `a` and the slope is split as b = 0 or c = 0.
-        let n = points.len().max(1) as f64;
-        let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
-        let sxx: f64 = points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
-        let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
-        let slope = if sxx > 0.0 { sxy / sxx } else { 0.0 };
-        let at0 = (my - slope * mx).max(0.0);
-        if slope <= 0.0 {
-            // Each hit saves `-slope`: that is what a miss costs.
-            let c = -slope;
-            [(at0 - c * k).max(0.0), 0.0, c]
-        } else {
-            [at0, slope, 0.0]
+    pub fn miss_saving(&self, hits: f64, k: f64) -> f64 {
+        let [_, b, c, d] = self.mixed;
+        c - b - if k > 0.0 { 2.0 * d * hits / k } else { 0.0 }
+    }
+
+    /// `[a, b, c, d]` through timed points `(hits, seconds)` of a row
+    /// running `k` experts: a line in hits, bent up (`d > 0`) where the
+    /// points say more hits stop helping. Least squares either way, every
+    /// slope at least 0; a bend that fits worse than the line, or bends
+    /// down, is not taken.
+    #[must_use]
+    pub fn fit(points: &[(f64, f64)], k: f64) -> [f64; 4] {
+        // seconds = (a + c·k) + (b - c)·hits + (d/k)·hits²: a curve in
+        // hits. `a` and `c` are not separable at one k; what plans need is
+        // the curve, so the fixed part is `a` and the slope is split as
+        // b = 0 or c = 0.
+        let line = |points: &[(f64, f64)]| {
+            let n = points.len().max(1) as f64;
+            let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+            let sxx: f64 = points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
+            let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+            let slope = if sxx > 0.0 { sxy / sxx } else { 0.0 };
+            ((my - slope * mx).max(0.0), slope)
+        };
+        let split = |at0: f64, slope: f64, d: f64| {
+            if slope <= 0.0 {
+                // Each hit saves `-slope`: that is what a miss costs.
+                let c = -slope;
+                [(at0 - c * k).max(0.0), 0.0, c, d]
+            } else {
+                [at0, slope, 0.0, d]
+            }
+        };
+        let (at0, slope) = line(points);
+        let bent = Self::bend(points, k).filter(|&[a, b, c, d]| {
+            // Taken only where it says the timed points better than the line.
+            let err = |f: &dyn Fn(f64) -> f64| points.iter().map(|p| (f(p.0) - p.1).powi(2)).sum::<f64>();
+            err(&|h| a + b * h + c * (k - h).max(0.0) + d * h * h / k.max(1.0)) < err(&|h| at0 + slope * h)
+        });
+        bent.unwrap_or_else(|| split(at0, slope, 0.0))
+    }
+
+    /// The bent fit of [`Self::fit`], where the points bend up at all:
+    /// `seconds = α + β·hits + γ·hits²` with `γ > 0`, spelled as
+    /// `[a, b, c, d]`. `None` with fewer than three hit counts timed, or
+    /// where the spelling would need a negative part.
+    fn bend(points: &[(f64, f64)], k: f64) -> Option<[f64; 4]> {
+        let mut hs: Vec<f64> = points.iter().map(|p| p.0).collect();
+        hs.sort_by(f64::total_cmp);
+        hs.dedup();
+        if hs.len() < 3 || k <= 0.0 {
+            return None;
         }
+        // Normal equations for [1, h, h²], solved by elimination.
+        let mut m = [[0.0; 4]; 3];
+        for &(h, s) in points {
+            let v = [1.0, h, h * h];
+            for i in 0..3 {
+                for j in 0..3 {
+                    m[i][j] += v[i] * v[j];
+                }
+                m[i][3] += v[i] * s;
+            }
+        }
+        for i in 0..3 {
+            let piv = (i..3).max_by(|&x, &y| m[x][i].abs().total_cmp(&m[y][i].abs()))?;
+            if m[piv][i].abs() < 1e-18 {
+                return None;
+            }
+            m.swap(i, piv);
+            for r in i + 1..3 {
+                let f = m[r][i] / m[i][i];
+                for c in i..4 {
+                    m[r][c] -= f * m[i][c];
+                }
+            }
+        }
+        let mut x = [0.0; 3];
+        for i in (0..3).rev() {
+            x[i] = (m[i][3] - (i + 1..3).map(|j| m[i][j] * x[j]).sum::<f64>()) / m[i][i];
+        }
+        let [alpha, beta, gamma] = x;
+        if !(gamma > 0.0 && alpha.is_finite() && beta.is_finite()) {
+            return None;
+        }
+        let (a, b, c) = if beta <= 0.0 { (alpha + beta * k, 0.0, -beta) } else { (alpha, beta, 0.0) };
+        (a >= 0.0).then_some([a, b, c, gamma * k])
     }
 }
 
@@ -274,6 +348,13 @@ pub fn predict(rows: &[Row], rates: &[Rates], held: &[Option<(usize, Vec<u16>)>]
     rows.iter().zip(held).map(|(r, h)| row_s(r, rates, h.as_ref().map_or(&[], |(_, e)| e))).sum()
 }
 
+/// Share of a partly resident row's counted edge over alike experts that
+/// a plan may price: as topics change its hits fell from 0.87 to 0.73 of
+/// runs (proof 26), so the first share overstates every later one. The
+/// discount is towards every expert alike, which topic change cannot
+/// take away; a whole row and a row at home are not discounted.
+pub const HIT_DISCOUNT: f64 = 0.73 / 0.87;
+
 fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
     let rates = &all[on.first().and_then(|id| row.level(*id)).map_or(row.class, |l| l.class)];
     row.calls
@@ -282,9 +363,12 @@ fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
     } else if on.len() == row.units {
         rates.full_s
     } else {
+        let counted: f64 = on.iter().map(|&e| row.p(usize::from(e))).sum();
+        let alike = row.k as f64 * on.len() as f64 / row.units.max(1) as f64;
+        let hits = alike + HIT_DISCOUNT * (counted - alike);
         // The fit may say a part beats the whole; the whole does the same
         // launch without the host's half.
-        rates.partial_s(row, on.iter().map(|&e| row.p(usize::from(e))).sum()).max(rates.full_s.min(rates.host_s))
+        rates.partial_s(row, hits).max(rates.full_s.min(rates.host_s))
     }
 }
 
@@ -529,36 +613,84 @@ impl Problem<'_> {
         s + if side { self.cross_s } else { 0.0 }
     }
 
-    /// The items to give up so that device `d` gets `need` bytes back
-    /// ([`shed`]): a part that leaves takes its row's experts along.
+    /// The items to give up so that device `d` gets `need` bytes back:
+    /// the cheapest set that frees enough, solved exactly, not greedily
+    /// by worth a byte — greedy evicted a large row where a small one
+    /// would do. With links the solve is [`place_chain`]'s, so a part
+    /// sent home between two on the device is charged its crossings; a
+    /// part that leaves takes its row's experts along. Without links
+    /// (or with held rows no link covers) it is the plain knapsack over
+    /// the same groups.
+    ///
+    /// [`place_chain`]: mummu_schedule::choices::place_chain
     #[must_use]
     pub fn shed(&self, rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
-        let row_of = |l: usize| self.links.iter().find(|x| x.part == l).and_then(|x| x.row).filter(|r| held[*r].is_some());
-        // What leaves with item `l`, and the seconds a byte of it is worth.
-        let mut on: Vec<(f64, Vec<usize>)> = (0..self.rows.len())
-            .filter(|&l| held[l].as_ref().is_some_and(|(at, _)| *at == d))
-            .map(|l| {
-                let all: Vec<usize> = std::iter::once(l).chain(row_of(l)).collect();
-                let of = |i: usize| (&self.rows[i], held[i].as_ref().map_or(&[][..], |(_, e)| e));
-                let bytes: u64 = all.iter().map(|&i| of(i).0.held(of(i).1)).sum();
-                let s: f64 = if rates.is_empty() { 0.0 } else { all.iter().map(|&i| row_s(of(i).0, rates, &[]) - row_s(of(i).0, rates, of(i).1)).sum() };
-                (s / bytes.max(1) as f64, all)
-            })
-            .collect();
-        on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1[0].cmp(&a.1[0])));
-        let (mut out, mut freed) = (Vec::new(), 0);
-        for l in on.into_iter().map(|x| x.1) {
-            if freed >= need {
-                break;
-            }
-            for i in l {
-                if !out.contains(&i) {
-                    freed += held[i].as_ref().map_or(0, |(_, e)| self.rows[i].held(e));
-                    out.push(i);
+        if need == 0 {
+            return Vec::new();
+        }
+        let on_d = |i: usize| held.get(i).and_then(Option::as_ref).filter(|(at, _)| *at == d);
+        let bytes_of = |i: usize| on_d(i).map_or(0, |(_, e)| self.rows[i].held(e));
+        let total: u64 = (0..self.rows.len()).map(bytes_of).sum();
+        let budget = total.saturating_sub(need);
+        // Seconds of row `i` with `e` resident; nothing timed, nothing lost.
+        let secs = |i: usize, e: &[u16]| {
+            // An untimed side is dear, not infinite: the solve needs finite costs.
+            let s = if rates.is_empty() { 0.0 } else { row_s(&self.rows[i], rates, e) };
+            if s.is_finite() { s } else { 1e6 }
+        };
+        let covered = |i: usize| self.links.iter().any(|l| l.part == i || l.row == Some(i));
+        if !self.links.is_empty() && (0..self.rows.len()).all(|i| on_d(i).is_none() || covered(i)) {
+            use mummu_schedule::choices::{ChainItem, Choice, Sided, granule, place_chain};
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut items: Vec<ChainItem> = Vec::new();
+            for l in self.links {
+                let part_on = held.get(l.part).and_then(Option::as_ref);
+                let row_on = l.row.and_then(|r| held.get(r).and_then(Option::as_ref));
+                let home_s = secs(l.part, &[]) + l.row.map_or(0.0, |r| secs(r, &[]));
+                let freed = bytes_of(l.part) + l.row.map_or(0, bytes_of);
+                let mut options = Vec::new();
+                // Keep as it is, unless it is already home. A part held on
+                // another device is not this solve's to send home.
+                if part_on.is_some() || row_on.is_some() {
+                    let here = part_on.is_some_and(|(at, _)| *at == d);
+                    let keep_s = secs(l.part, part_on.map_or(&[][..], |(_, e)| e))
+                        + l.row.map_or(0.0, |r| secs(r, if here { row_on.map_or(&[][..], |(_, e)| e) } else { &[] }));
+                    options.push(Sided { choice: Choice { bytes: freed, cost_ms: keep_s * 1e3 }, on_card: part_on.is_some() });
+                    if part_on.is_none_or(|(at, _)| *at == d) && row_on.is_none_or(|(at, _)| *at == d) {
+                        options.push(Sided { choice: Choice { bytes: 0, cost_ms: home_s * 1e3 + freed as f64 * SHED_EPS_MS }, on_card: false });
+                    }
+                } else {
+                    options.push(Sided { choice: Choice { bytes: 0, cost_ms: home_s * 1e3 }, on_card: false });
                 }
+                groups.push(std::iter::once(l.part).chain(l.row).filter(|&i| on_d(i).is_some()).collect());
+                items.push(ChainItem { name: format!("part {}", l.part), options });
+            }
+            // Token ids come from the host and the sampler reads the logits
+            // there: both ends of the chain are on it.
+            let end = |name: &str| ChainItem { name: name.into(), options: vec![Sided { choice: Choice { bytes: 0, cost_ms: 0.0 }, on_card: false }] };
+            let chain: Vec<ChainItem> = std::iter::once(end("ids")).chain(items).chain(std::iter::once(end("logits"))).collect();
+            let g = granule(chain.iter().flat_map(|it| it.options.iter().map(|o| o.choice.bytes)), budget, 8192);
+            let plan = place_chain(&chain, self.cross_s * 1e3, budget, g);
+            return groups.into_iter().zip(&plan.chosen[1..]).filter(|(_, &o)| o == 1).flat_map(|(g, _)| g).collect();
+        }
+        // Groups: a part with its row, then every other held row alone.
+        let mut groups: Vec<(Vec<usize>, u64, f64)> = Vec::new();
+        let mut grouped = vec![false; self.rows.len()];
+        for l in self.links {
+            let all: Vec<usize> = std::iter::once(l.part).chain(l.row).filter(|&i| on_d(i).is_some()).collect();
+            if all.is_empty() {
+                continue;
+            }
+            all.iter().for_each(|&i| grouped[i] = true);
+            let loss: f64 = all.iter().map(|&i| secs(i, &[]) - secs(i, on_d(i).map_or(&[][..], |(_, e)| e))).sum();
+            groups.push((all.clone(), all.iter().map(|&i| bytes_of(i)).sum(), loss));
+        }
+        for i in 0..self.rows.len() {
+            if on_d(i).is_some() && !grouped[i] {
+                groups.push((vec![i], bytes_of(i), secs(i, &[]) - secs(i, on_d(i).map_or(&[][..], |(_, e)| e))));
             }
         }
-        out
+        shed_groups(groups, budget)
     }
 
     /// The plans worth timing in [`RACED`]'s order:
@@ -614,7 +746,8 @@ pub const HOST_MARGIN: f64 = 1.5;
 /// ([`MOVE_MARGIN`] over [`HORIZON`]). As many as before, ascending.
 #[must_use]
 pub fn busier(row: &Row, rates: &Rates, on: &[u16], upload_bps: f64) -> Vec<u16> {
-    let miss_s = (rates.mixed[2] - rates.mixed[1]).max(0.0) * row.calls;
+    let hits: f64 = on.iter().map(|&e| row.p(usize::from(e))).sum();
+    let miss_s = rates.miss_saving(hits, row.k as f64).max(0.0) * HIT_DISCOUNT * row.calls;
     if row.uses.is_none() || miss_s <= 0.0 || upload_bps <= 0.0 {
         return on.to_vec();
     }
@@ -716,32 +849,50 @@ pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Opti
     stuck.map_or(Ok(()), Err)
 }
 
-/// The rows to give up so that device `d` gets `need` bytes back: the least
-/// seconds lost per byte first.
+/// Milliseconds a byte sent home is charged beyond what losing it costs,
+/// so ties free the least that is enough and no more.
+const SHED_EPS_MS: f64 = 1e-15;
+
+/// The groups to give up so at most `budget` of their bytes stay: the
+/// exact knapsack ([`place_choices`]), keep against home, a group's home
+/// cost what losing it loses a token plus [`SHED_EPS_MS`] a byte.
+///
+/// [`place_choices`]: mummu_schedule::choices::place_choices
+fn shed_groups(groups: Vec<(Vec<usize>, u64, f64)>, budget: u64) -> Vec<usize> {
+    use mummu_schedule::choices::{Choice, Item, granule, place_choices};
+    let items: Vec<Item> = groups
+        .iter()
+        .map(|(g, bytes, loss)| Item {
+            name: format!("rows {g:?}"),
+            options: vec![Choice { bytes: *bytes, cost_ms: 0.0 }, Choice { bytes: 0, cost_ms: (loss * 1e3).clamp(-1e9, 1e9) + *bytes as f64 * SHED_EPS_MS }],
+        })
+        .collect();
+    let g = granule(groups.iter().map(|x| x.1), budget, 8192);
+    let plan = place_choices(&items, budget, g);
+    groups.into_iter().zip(plan.chosen).filter(|(_, o)| *o == 1).flat_map(|(g, _)| g.0).collect()
+}
+
+/// The rows to give up so that device `d` gets `need` bytes back: the
+/// cheapest set that frees enough, solved exactly — greedy by worth a
+/// byte evicted a large row where a small one would do.
 #[must_use]
 pub fn shed(rows: &[Row], rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
-    let mut on: Vec<(f64, usize, u64)> = rows
+    if need == 0 {
+        return Vec::new();
+    }
+    let groups: Vec<(Vec<usize>, u64, f64)> = rows
         .iter()
         .zip(held)
         .enumerate()
         .filter_map(|(l, (r, h))| {
             let (at, e) = h.as_ref()?;
-            let bytes = r.held(e);
             // Without rates (everything fitted) every byte is worth the same.
-            let worth = if rates.is_empty() { 0.0 } else { (row_s(r, rates, &[]) - row_s(r, rates, e)) / bytes.max(1) as f64 };
-            (*at == d).then_some((worth, l, bytes))
+            let loss = if rates.is_empty() { 0.0 } else { row_s(r, rates, &[]) - row_s(r, rates, e) };
+            (*at == d).then_some((vec![l], r.held(e), loss))
         })
         .collect();
-    on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut freed = 0;
-    on.into_iter()
-        .take_while(|x| {
-            let more = freed < need;
-            freed += x.2;
-            more
-        })
-        .map(|x| x.1)
-        .collect()
+    let total: u64 = groups.iter().map(|x| x.1).sum();
+    shed_groups(groups, total.saturating_sub(need))
 }
 
 /// Measured use of every row's experts, fading so that it follows the
@@ -811,7 +962,7 @@ mod tests {
     fn rates() -> Rates {
         // A resident row 1 ms, a host row 4 ms; a mixed row pays 1.2 ms
         // for being mixed, then 0.05 a hit and 0.7 a miss.
-        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [1.2e-3, 0.05e-3, 0.7e-3] }
+        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [1.2e-3, 0.05e-3, 0.7e-3, 0.0] }
     }
 
     fn row(units: usize, k: usize) -> Row {
@@ -958,7 +1109,7 @@ mod tests {
     #[test]
     fn a_plan_never_loses_to_the_host_by_its_own_numbers() {
         // Being mixed costs more than the few hits save.
-        let r = Rates { mixed: [3.98e-3, 0.0, 0.1e-3], ..rates() };
+        let r = Rates { mixed: [3.98e-3, 0.0, 0.1e-3, 0.0], ..rates() };
         let rows = vec![skewed(16, 4, 4, 0.9, 0); 4];
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[8 * MIB] };
         let s = p.solve(Arm::Hot, &[r]);
@@ -1044,7 +1195,7 @@ mod tests {
         let links = [Link { part: 0, row: Some(1) }];
         for (card, on) in [(0.09e-3, true), (0.4e-3, false)] {
             for host_s in [0.7e-3, 1.3e-3, 1.9e-3] {
-                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, mixed: [f64::MAX, 0.0, 0.0] }];
+                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, mixed: [f64::MAX, 0.0, 0.0, 0.0] }];
                 // Room for the part, none for the row.
                 let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[2 * MIB] };
                 let plan = p.solve(Arm::Mixed, &rates);
@@ -1077,7 +1228,7 @@ mod tests {
     #[test]
     fn parts_of_rows_take_evidence() {
         let (units, k) = (256, 8);
-        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: [0.478e-3, 0.0, 0.0622e-3] };
+        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: [0.478e-3, 0.0, 0.0622e-3, 0.0] };
         // A quarter of the experts take 13 of every 16 runs.
         let plan = |tokens: u64| {
             let mut u = Usage::default();
@@ -1130,7 +1281,7 @@ mod tests {
     fn forty_rows_solve_fast_and_fill_the_room() {
         let unit = 8 * MIB;
         let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
-        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3] };
+        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3, 0.0] };
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[10 << 30] };
         let t = thread_time();
         let plan = p.solve(Arm::Mixed, &[r]);
@@ -1244,6 +1395,69 @@ mod tests {
         for (h, s) in [(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)] {
             assert!((r.partial_s(&row, h) - s).abs() < 1e-9, "{h}: {}", r.partial_s(&row, h));
         }
+    }
+
+    /// Timed points that turn up again fit a bend, not a line: past the
+    /// turn more hits make the row slower, which a line cannot say.
+    #[test]
+    fn a_split_row_that_slows_down_again_fits_a_bend() {
+        let points: Vec<(f64, f64)> = (0..=4).map(|i| { let h = 2.0 * i as f64; (h, 3.0 - 0.3 * h + 0.05 * h * h) }).collect();
+        let r = Rates { mixed: Rates::fit(&points, 8.0), ..rates() };
+        let row = row(16, 8);
+        assert!(r.mixed[3] > 0.0, "{r:?}");
+        for (h, want) in points {
+            assert!((r.partial_s(&row, h) - want).abs() < 1e-9, "{h}: {}", r.partial_s(&row, h));
+        }
+        assert!(r.partial_s(&row, 8.0) > r.partial_s(&row, 4.0), "more on the device, slower");
+        assert!(r.miss_saving(0.0, 8.0) > 0.0 && r.miss_saving(8.0, 8.0) < 0.0);
+        // Points on a line stay a line.
+        assert_eq!(Rates::fit(&[(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)], 8.0)[3], 0.0);
+    }
+
+    /// A partly resident row is priced at the share it keeps as topics
+    /// change, not the share it was counted at.
+    #[test]
+    fn a_partly_resident_row_is_priced_at_a_discounted_share() {
+        let rows = vec![skewed(16, 4, 4, 0.87, 0)];
+        let held = vec![Some((0, vec![0, 1, 2, 3]))];
+        let priced = predict(&rows, &[rates()], &held);
+        // Counted hits 3.48 of 4, alike 1: priced at 1 + 0.73/0.87 · 2.48.
+        let hits = 1.0 + HIT_DISCOUNT * 2.48;
+        let want = (1.2 + 0.05 * hits + 0.7 * (4.0 - hits)) * 1e-3;
+        assert!((priced - want).abs() < 1e-12, "{priced} against {want}");
+        assert!(priced > (1.2 + 0.05 * 3.48 + 0.7 * 0.52) * 1e-3, "dearer than the counted share");
+    }
+
+    /// Shedding frees enough at the least loss, exactly: a small row
+    /// goes where greedy by worth a byte took the large one.
+    #[test]
+    fn shedding_takes_the_small_row_that_would_do() {
+        let one = |mib: u64, class| Row { unit_bytes: mib * MIB, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = vec![one(16, 0), one(8, 1), one(8, 1)];
+        let rates = [Rates { full_s: 1e-3, host_s: 2.2e-3, ..Rates::UNKNOWN }, Rates { full_s: 1e-3, host_s: 2e-3, ..Rates::UNKNOWN }];
+        let held: Held = vec![Some((0, vec![0])); 3];
+        // 8 MiB wanted: the large row loses 1.2 ms, a small one 1.0 ms,
+        // though the large is worth less a byte.
+        assert_eq!(shed(&rows, &rates, &held, 0, 8 * MIB), [1]);
+        assert!(shed(&rows, &rates, &held, 0, 0).is_empty());
+    }
+
+    /// A part sent home between two on the device pays two crossings:
+    /// shedding takes an end part instead, though it loses more alone.
+    #[test]
+    fn shedding_counts_the_crossings_it_makes() {
+        let part = |class| Row { unit_bytes: 10 * MIB, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = vec![part(0), part(1), part(0)];
+        let links: Vec<Link> = (0..3).map(|part| Link { part, row: None }).collect();
+        let rates = [Rates { full_s: 0.5e-3, host_s: 3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.5e-3, host_s: 2.9e-3, ..Rates::UNKNOWN }];
+        let held: Held = vec![Some((0, vec![0])); 3];
+        let p = Problem { rows: &rows, links: &links, cross_s: 1e-3, rooms: &[20 * MIB] };
+        let out = p.shed(&rates, &held, 0, 10 * MIB);
+        assert_eq!(out.len(), 1);
+        assert_ne!(out[0], 1, "the middle part would add two crossings: {out:?}");
+        // Without crossings to pay, the middle is the cheapest to lose.
+        let p = Problem { cross_s: 0.0, ..p };
+        assert_eq!(p.shed(&rates, &held, 0, 10 * MIB), [1]);
     }
 
     /// Four steps of a trunk: parts 0..4 of one unit, the last two routing
