@@ -2797,6 +2797,49 @@ mod tests {
         near(g);
     }
 
+    /// Did the card take more than `slack` bytes between two readings of
+    /// `[working reserved, working live, staying reserved, staying live]`?
+    /// The working pool, warm, opens no new page, so any growth of what it
+    /// reserves counts. The rest may wander by what recordings hold. Live
+    /// counts beside reserved in both pools: a tensor leaked inside a page
+    /// already reserved (the working pool's pages are megabytes) grows no
+    /// reserved number, and reserved alone let it go unseen.
+    fn card_took_more(now: [Option<u64>; 4], was: [Option<u64>; 4], slack: u64) -> bool {
+        now[0] > was[0] || (1..4).any(|i| now[i] > was[i].map(|b| b + slack))
+    }
+
+    /// The moving-experts memory check sees a whole expert wherever it is
+    /// left, and not the wanderings it was loosened for: 488 bytes less and
+    /// 1,024 to 1,048 more, against half of this toy's 6,912-byte expert.
+    #[test]
+    fn a_leak_inside_the_working_pool_is_seen() {
+        let (unit, slack) = (6_912, 6_912 / 2);
+        let was = [Some(16 << 20), Some(1 << 20), Some(8 << 20), Some(8 << 20)];
+        assert!(!card_took_more(was, was, slack));
+        for i in 1..4 {
+            let mut now = was;
+            now[i] = now[i].map(|b| b + 1_048);
+            assert!(!card_took_more(now, was, slack), "reading {i} wandered as recordings do");
+            now[i] = was[i].map(|b| b - 488);
+            assert!(!card_took_more(now, was, slack), "reading {i} gave bytes back");
+            now[i] = was[i].map(|b| b + slack);
+            assert!(!card_took_more(now, was, slack), "reading {i} took the allowance exactly");
+            now[i] = was[i].map(|b| b + slack + 1);
+            assert!(card_took_more(now, was, slack), "reading {i} took more than the allowance");
+        }
+        // A whole expert left behind, in either pool, reserved or only live
+        // inside a page already held.
+        for i in 0..4 {
+            let mut now = was;
+            now[i] = now[i].map(|b| b + unit);
+            assert!(card_took_more(now, was, slack), "an expert in reading {i} goes unseen");
+        }
+        // The warm working pool opening another page counts at any size.
+        let mut now = was;
+        now[0] = now[0].map(|b| b + 1);
+        assert!(card_took_more(now, was, slack));
+    }
+
     /// Experts that change places every few steps, their bytes on the way
     /// beside the recorded steps, answer as those that stay where they are;
     /// and they take no more of the card the longer it goes on.
@@ -2872,34 +2915,58 @@ mod tests {
         near(&got);
         assert!(parts > 1, "the steps are recorded in parts: {parts}");
         assert!(sets > 4, "experts changed places: {sets} sets");
-        let reserved = || (crate::backend::transient_memory(&card).map(|m| m.0), crate::backend::persistent_memory(&card));
+        // Reserved and live, of the working pool and of what stays: a leak
+        // inside a page the working pool already holds grows no reserved
+        // number, only the live one beside it.
+        let card_bytes = || {
+            [
+                crate::backend::transient_memory(&card).map(|m| m.0),
+                crate::backend::transient_in_use(&card),
+                crate::backend::persistent_memory(&card),
+                crate::backend::persistent_in_use(&card),
+            ]
+        };
         let _ = Device::sync(&card);
-        let before = reserved();
+        let before = card_bytes();
         for _ in 0..3 {
             let (got, more, _) = run(g, 400);
             near(&got);
             assert!(more > 4, "{more} sets");
         }
         let _ = Device::sync(&card);
-        let after = reserved();
+        let after = card_bytes();
         // The pool for passing tensors is as large as it was. Beside the
-        // weights the other number counts what recordings hold, a few hundred
-        // bytes more or less from run to run: half of one expert is allowed,
-        // of the dozens that were sent.
-        let slack = pool.unit_device_bytes(0) / 2;
-        let more = |now: (Option<u64>, Option<u64>), was: (Option<u64>, Option<u64>)| now.0 > was.0 || now.1 > was.1.map(|b| b + slack);
-        println!("[mummu] card memory {before:?}, then {after:?}, half an expert is {slack} bytes");
-        assert!(!more(after, before), "no more of the card: {after:?}, before {before:?}, allowed {slack}");
-        // One expert left behind is seen.
+        // weights the other numbers count what recordings hold, a few hundred
+        // bytes more or less from run to run (1,048 at most, December 2026):
+        // half of one expert is allowed, of the dozens that were sent. One
+        // expert of this toy is 6,912 bytes on the card (gate, up and down,
+        // 32 by 64 each in Q8_0 device blocks of 36 bytes per 32 values), so
+        // half of it clears that noise and a whole one left behind is seen;
+        // if the toy ever shrinks under the noise, say so here instead of
+        // failing now and then as the exact check did.
+        let unit = pool.unit_device_bytes(0);
+        let slack = unit / 2;
+        assert!(slack > 1_048, "half an expert is {slack} bytes, no more than the 1,048 seen from run to run: the allowance is too tight");
+        println!("[mummu] card memory {before:?}, then {after:?}, one expert is {unit} bytes, half of it {slack}");
+        assert!(!card_took_more(after, before, slack), "no more of the card: {after:?}, before {before:?}, allowed {slack}");
+        // One expert left behind is seen, wherever it is left: among what
+        // stays, and inside the working pool's pages.
         {
-            let words = usize::try_from(pool.unit_device_bytes(0) / 4).expect("a toy's");
+            let words = usize::try_from(unit / 4).expect("a toy's");
             let left = crate::backend::persistent(&card, || {
                 let t = Tensor::<1>::from_data(TensorData::new(vec![1f32; words], [words]), &card);
                 let _ = Device::sync(&card);
                 t
             });
-            let now = reserved();
-            assert!(more(now, after), "an expert left behind goes unseen: {now:?}, before {after:?}, allowed {slack}");
+            let now = card_bytes();
+            assert!(card_took_more(now, after, slack), "an expert left behind goes unseen: {now:?}, before {after:?}, allowed {slack}");
+            drop(left);
+            let _ = Device::sync(&card);
+            let settled = card_bytes();
+            let left = Tensor::<1>::from_data(TensorData::new(vec![1f32; words], [words]), &card);
+            let _ = Device::sync(&card);
+            let now = card_bytes();
+            assert!(card_took_more(now, settled, slack), "an expert left in the working pool goes unseen: {now:?}, before {settled:?}, allowed {slack}");
             drop(left);
         }
         // Whatever comes next finds nobody on the way.
