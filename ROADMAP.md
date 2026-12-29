@@ -7959,6 +7959,8 @@
   - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel.
   - [ ] nomic-bert: attention both ways over rotary positions and a gated feed-forward part. Its
     token ids matched on 16 of 20 texts; Korean, Hindi and very long words are to be compared with
+    its own tokenizer.
+- [x] **Files whose tokenizer is named `default`** (some Mistral 3 files) load but cannot turn text
     its own tokenizer. (2026-12-29: the loader and graph now run it in converted form — facts for
     the family (both ways, post-normed, rotary base 1000, eps 1e-12), the bidirectional block
     turns queries and keys by the node's rotation with padding masked as keys, and token-type
@@ -7968,6 +7970,13 @@
     encoder converter is BERT-shaped), a real file compared, and the tokenizer texts above.)
 - [ ] **Files whose tokenizer is named `default`** (some Mistral 3 files) load but cannot turn text
   into tokens. Find out which tokenizer they mean and map it, or refuse with that reason.
+  Done 2026-12-29: they mean tekken — a properly converted Mistral 3 file says `gpt2` with `pre`
+  `tekken`, and `default` is a converter that never named the kind or the split. A `default` kind
+  that lists merges is now read as byte-level BPE, a `default` or missing split on a `mistral3`
+  file as tekken's (BOS included), and the `default` split elsewhere as llama.cpp's GPT-2 regex;
+  a `default` kind with no merges is refused by that reason. Not yet compared on a real such file
+  (release testing); a tekken vocabulary under another architecture name with a `default` split
+  still gets the GPT-2 regex, as llama.cpp would give it.
 - [ ] **Mistral 3 is capped at the 16,384 tokens it was trained on.** Beyond them the model scales
   its queries by position, which no block does.
 - [ ] **Image towers use more card memory than planned for.** The tower of the 27B model peaked at

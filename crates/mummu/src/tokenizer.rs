@@ -97,6 +97,16 @@ fn pre_spec(pre: &str) -> Option<PreSpec> {
             nfc: false,
             whole_words: false,
         }),
+        // llama.cpp's `PRE_TYPE_DEFAULT`: the stock GPT-2 regex, contractions
+        // case-sensitive, no normalizer. A file that names it (or names no
+        // `pre` at all) gets exactly this split — except a Mistral 3 file,
+        // whose vocabulary is tekken's and whose converter left `default`
+        // where `tekken` belongs; [`byte_level_from_gguf`] maps that one.
+        "default" => Some(PreSpec {
+            regex: &[r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"],
+            nfc: false,
+            whole_words: false,
+        }),
         // Mistral's: words break where lower case turns to upper.
         "tekken" => Some(PreSpec {
             regex: &[
@@ -246,7 +256,11 @@ fn token_array<'a>(f: &'a GgufFile, name: &str) -> Result<&'a [GgufValue], Strin
 /// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
 /// known `pre` regex), `llama` (`SentencePiece` BPE, by the file's
 /// own `merges` when it lists them), `gemma4` (the same, always listed), `t5` (`SentencePiece`
-/// unigram) or `bert` (`WordPiece`). Token ids are the `tokens` array
+/// unigram) or `bert` (`WordPiece`). Some Mistral 3 files name the kind
+/// `default`, which names nothing; their vocabulary is tekken's byte-level
+/// BPE (a properly converted file says `gpt2` with `pre` `tekken`), so a
+/// `default` file that lists `merges` is read as that, and one without
+/// merges is refused by that reason. Token ids are the `tokens` array
 /// indexes; control (type 3) tokens become special added tokens,
 /// user-defined (type 4) become non-special added tokens. Every added
 /// token's id is verified after construction — a drifted id would silently
@@ -256,9 +270,9 @@ fn token_array<'a>(f: &'a GgufFile, name: &str) -> Result<&'a [GgufValue], Strin
 ///
 /// # Errors
 ///
-/// When `tokenizer.ggml.model` is missing or none of the above; when
-/// `tokenizer.ggml.pre` is missing or names a family with no registered
-/// regex (byte-level BPE only); when `tokens`, `token_type`, `merges` or
+/// When `tokenizer.ggml.model` is missing or none of the above (`default`
+/// without merges included); when `tokenizer.ggml.pre` names a family with
+/// no registered regex (byte-level BPE only); when `tokens`, `token_type`, `merges` or
 /// `scores` is missing, not an array, or malformed (lengths differ, a
 /// non-string token, a non-integer or unsupported token type, a merge that
 /// is not `"left right"`, an index past `u32`); when the model, normalizer,
@@ -279,6 +293,18 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
     // file does not say.
     let (mut tok, start, end) = match model {
         "gpt2" => {
+            let (tok, start) = byte_level_from_gguf(f)?;
+            (tok, start, false)
+        }
+        // `default` is no kind at all (see above): the merges are the
+        // evidence for byte-level BPE, and without them there is nothing
+        // to tell the kind by, so the file is refused with that reason
+        // rather than guessed at.
+        "default" => {
+            let merges = f.get("tokenizer.ggml.merges").and_then(GgufValue::as_array).is_some_and(|m| !m.is_empty());
+            if !merges {
+                return Err("tokenizer model 'default' names no kind, and the file lists no merges to tell byte-level BPE by".into());
+            }
             let (tok, start) = byte_level_from_gguf(f)?;
             (tok, start, false)
         }
@@ -329,10 +355,18 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
 /// The byte-level BPE kind, and whether its family starts a text with a BOS
 /// when the file does not say.
 fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
-    let pre = f
-        .get("tokenizer.ggml.pre")
-        .and_then(GgufValue::as_str)
-        .ok_or("missing GGUF metadata 'tokenizer.ggml.pre'")?;
+    // No `pre` named is llama.cpp's `default` split. A Mistral 3 file is
+    // the exception both ways: its vocabulary is tekken's, so `default`
+    // (or silence) there is a converter that never named the split it
+    // used, and the split is tekken's — under the GPT-2 regex the same
+    // text would merge across the case turns tekken breaks at.
+    let named = f.get("tokenizer.ggml.pre").and_then(GgufValue::as_str);
+    let mistral3 = f.get("general.architecture").and_then(GgufValue::as_str) == Some("mistral3");
+    let pre = match named {
+        Some("default") | None if mistral3 => "tekken",
+        Some(pre) => pre,
+        None => "default",
+    };
     let Some(spec) = pre_spec(pre) else {
         return Err(format!("unknown pre-tokenizer id '{pre}'"));
     };
@@ -1215,6 +1249,41 @@ mod tests {
         let mut f = toy_gguf();
         f.metadata[4].1 = GgufValue::Array(vec![GgufValue::Str("nospace".into())]);
         assert!(tokenizer_from_gguf(&f).unwrap_err().contains("merge"));
+    }
+
+    /// The Mistral 3 files that name their tokenizer `default`: the merges
+    /// say byte-level BPE and the architecture says the split is tekken's,
+    /// which breaks a word where lower case turns to upper — under the
+    /// GPT-2 split `abCd` would merge whole, and no BOS would be put
+    /// around the text. The same `default` split on any other architecture
+    /// is llama.cpp's, and a `default` kind with no merges is refused by
+    /// that reason.
+    #[test]
+    fn a_default_tokenizer_is_mapped_by_its_merges_and_architecture() {
+        let tokens = [("<unk>", 3), ("<s>", 3), ("a", 1), ("b", 1), ("C", 1), ("d", 1), ("ab", 1), ("Cd", 1), ("abCd", 1)];
+        let array = |v: &[&str]| GgufValue::Array(v.iter().map(|s| GgufValue::Str((*s).into())).collect());
+        let merges = || array(&["a b", "C d", "ab Cd"]);
+        let ids = |f: &GgufFile| tokenizer_from_gguf(f).expect("builds").encode("abCd", true).expect("encodes").get_ids().to_vec();
+
+        // Kind and split both `default`, architecture mistral3: tekken.
+        let mut f = toy_kind("default", &tokens, vec![("pre", GgufValue::Str("default".into())), ("merges", merges())]);
+        f.metadata.push(("general.architecture".into(), GgufValue::Str("mistral3".into())));
+        assert_eq!(ids(&f), [1, 6, 7], "tekken breaks at the case turn, BOS around the text");
+
+        // No split named at all, same architecture: still tekken.
+        let mut f = toy_kind("default", &tokens, vec![("merges", merges())]);
+        f.metadata.push(("general.architecture".into(), GgufValue::Str("mistral3".into())));
+        assert_eq!(ids(&f), [1, 6, 7], "silence on a Mistral 3 file is tekken too");
+
+        // The `default` split on any other architecture is llama.cpp's.
+        let mut f = toy_kind("gpt2", &tokens, vec![("pre", GgufValue::Str("default".into())), ("merges", merges())]);
+        assert_eq!(ids(&f), [8], "the default split merges the word whole, no BOS");
+        f.metadata.push(("general.architecture".into(), GgufValue::Str("mistral3".into())));
+        assert_eq!(ids(&f), [1, 6, 7], "but on mistral3 `default` means the converter never named tekken");
+
+        // No merges: nothing tells the kind, refused by that reason.
+        let f = toy_kind("default", &tokens, vec![("pre", GgufValue::Str("default".into()))]);
+        assert!(tokenizer_from_gguf(&f).unwrap_err().contains("no merges"), "refused by name");
     }
 
     // ---- SentencePiece proto reader + assembly ----------------------------
