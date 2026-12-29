@@ -124,7 +124,7 @@ impl Encoder {
     /// # Errors
     /// The directory is not a BERT-class checkpoint.
     pub fn open(dir: &Path, device: &Device) -> Result<Self, String> {
-        let f = crate::onboard::hf::open(dir, false).map_err(|e| e.to_string())?;
+        let f = crate::onboard::hf::open_dense_source(dir).map_err(|e| e.to_string())?;
         let (arch, shape) = Shape::of(&f)?;
         Self::from_dict(&read_all(&f)?, arch, shape, device)
     }
@@ -474,7 +474,7 @@ const BESIDE: [&str; 12] = [
 /// # Errors
 /// The checkpoint cannot be read, `group` does not fit it, or `out` cannot be written.
 pub fn write(src_dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Result<(), String> {
-    let f = crate::onboard::hf::open(src_dir, false).map_err(|e| e.to_string())?;
+    let f = crate::onboard::hf::open_dense_source(src_dir).map_err(|e| e.to_string())?;
     let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
     let mut extra = search_meta(src_dir, &arch)?;
     extra.extend(word_pieces(&src_dir.join("tokenizer.json"))?);
@@ -829,7 +829,7 @@ pub(crate) mod tests {
         let (src, out) = (root.join("src"), root.join("out"));
         tiny_bert(&src, 7);
         let dev = crate::backend::cpu_device();
-        let f = crate::onboard::hf::open(&src, false).unwrap();
+        let f = crate::onboard::hf::open_dense_source(&src).unwrap();
         let want = read_all(&f).unwrap();
         // Ragged experts and an always-on part.
         let experts = 4;

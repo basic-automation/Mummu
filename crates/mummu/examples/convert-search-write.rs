@@ -31,7 +31,7 @@ fn main() {
     let back = mummu::gguf::GgufFile::open(&file).unwrap();
     eprintln!("wrote {} ({} tensors) in {:.0}s", file.display(), back.tensors.len(), t0.elapsed().as_secs_f32());
     // Bit for bit: every tensor of the checkpoint, rebuilt from the file.
-    let f = mummu::onboard::hf::open(src, false).unwrap();
+    let f = mummu::onboard::hf::open_dense_source(src).unwrap();
     let (rebuilt, groups) = match kind {
         rank::Kind::Encoder => (encoder::dense_from_file(&back).unwrap(), Vec::new()),
         _ => rank::write::dense_from_file(&back).unwrap(),

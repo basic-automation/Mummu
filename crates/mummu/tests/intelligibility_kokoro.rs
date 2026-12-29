@@ -10,8 +10,11 @@
 //! with its own calibration) pass, every family's score worsens as its
 //! degradation grows, and the strongest step of each family fails.
 //!
+//! Kokoro runs only from its converted file of experts (`MUMMU_KOKORO_MOE`:
+//! the converter's `model.gguf` or its directory, every expert on).
+//!
 //! ```text
-//! MUMMU_AUTO=off MUMMU_KOKORO_PTH=path/to/kokoro-v1_0.pth \
+//! MUMMU_AUTO=off MUMMU_KOKORO_MOE=path/to/converted/model.gguf \
 //! MUMMU_KOKORO_VOICE=path/to/af_heart.f32 [MUMMU_WHISPER_DIR=...] \
 //!   cargo test -p mummu --release --test intelligibility_kokoro -- --ignored --nocapture
 //! ```
@@ -27,6 +30,11 @@ use mummu::models::kokoro::{Kokoro, SAMPLE_RATE, read_voice};
 
 fn env(k: &str) -> PathBuf {
     std::env::var_os(k).map_or_else(|| panic!("set {k}"), PathBuf::from)
+}
+
+/// The converted file of experts (`MUMMU_KOKORO_MOE`).
+fn model_path() -> PathBuf {
+    env("MUMMU_KOKORO_MOE")
 }
 
 /// Deterministic standard normals (splitmix64 + Box–Muller).
@@ -100,10 +108,10 @@ fn mean(v: &[SpeechScore]) -> SpeechScore {
 }
 
 #[test]
-#[ignore = "needs kokoro-v1_0.pth, a voice and a Whisper checkpoint"]
+#[ignore = "needs the converted Kokoro file, a voice and a Whisper checkpoint"]
 fn speech_gate_is_sensitive() {
     let w = asr().expect("a Whisper checkpoint (MUMMU_WHISPER_DIR)");
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &mummu::backend::cpu_device())).expect("load");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let set = speech_set();
     let synth = |m: &Kokoro, seed: Option<u64>| -> Vec<Vec<f32>> {
@@ -196,83 +204,4 @@ fn speech_gate_is_sensitive() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// The fine-tuned vocoder variant ([`Kokoro::set_vocoder_variant`]) on top
-/// of int8: the variant swaps convs that are already quantised, so it must
-/// re-quantise them (and rebuild their experts). Gates: the variant changes
-/// the audio, int8 + variant is no less intelligible than fp32 + variant
-/// (Whisper WER on the speech evaluation set, 5-point margin), and switching
-/// it off restores the int8 default vocoder's audio exactly.
-///
-/// Absolute WER is printed, not gated. On this hard set the default vocoder
-/// is ~37 % and the variant >100 % even in fp32 (on
-/// `claude/integrate-vocmoe`'s own tip too); on plain sentences it is ~6 %,
-/// as when it was first scored. A real limitation of the variant: auto's
-/// speech judge keeps it off.
-#[test]
-#[ignore = "needs kokoro-v1_0.pth, a voice, a Whisper checkpoint and the kokoro-v1 asset"]
-fn vocoder_variant_after_int8() {
-    let w = asr().expect("a Whisper checkpoint (MUMMU_WHISPER_DIR)");
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
-    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
-    let set = speech_set();
-    let synth = |m: &Kokoro| -> Vec<Vec<f32>> {
-        set.iter()
-            .map(|(_, ids)| m.synth(ids, Kokoro::style_row(&voice, ids.len()), 1.0, None).expect("synth").pcm)
-            .collect()
-    };
-    let wer = |clips: &[Vec<f32>]| -> SpeechScore {
-        let v: Vec<SpeechScore> = clips
-            .iter()
-            .zip(&set)
-            .map(|(c, (t, _))| speech_score(&w, c, c, SAMPLE_RATE, t).expect("score"))
-            .collect();
-        mean(&v)
-    };
-    model.set_vocoder_variant(false).expect("default vocoder");
-    let s_fp_off = wer(&synth(&model));
-    model.set_vocoder_variant(true).expect("variant on");
-    let s_fp_on = wer(&synth(&model));
-    println!(
-        "fp32 default vocoder: WER {:.1} % CER {:.1} %; fp32 + variant: WER {:.1} % CER {:.1} %",
-        s_fp_off.wer * 100.0,
-        s_fp_off.cer * 100.0,
-        s_fp_on.wer * 100.0,
-        s_fp_on.cer * 100.0
-    );
-    // int8 everywhere it applies, calibrated on Kokoro's own sample — the
-    // setting auto picks on a CPU — whatever this machine's cache says.
-    model.set_vocoder_variant(false).expect("default vocoder");
-    Tuner::<_, 3>(&mut model).quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
-    Tuner::<_, 3>(&mut model).run_sample().expect("calibration sample");
-    let quantised = Tuner::<_, 3>(&mut model)
-        .quant_sites()
-        .into_iter()
-        .map(|(_, s)| s.quantise(None).map(|()| s.calibration().is_some()))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("quantise");
-    assert!(quantised.iter().any(|&q| q), "no site quantised");
-    let off = synth(&model);
-    let s_off = wer(&off);
-    model.set_vocoder_variant(true).expect("variant on");
-    let on = synth(&model);
-    let s_on = wer(&on);
-    model.set_vocoder_variant(false).expect("variant off");
-    let again = synth(&model);
-    println!(
-        "int8 default vocoder: WER {:.1} % CER {:.1} %; int8 + variant: WER {:.1} % CER {:.1} %",
-        s_off.wer * 100.0,
-        s_off.cer * 100.0,
-        s_on.wer * 100.0,
-        s_on.cer * 100.0
-    );
-    assert_ne!(on, off, "the variant changed nothing");
-    assert!(
-        s_on.wer <= s_fp_on.wer + 0.05,
-        "int8 + variant WER {:.1} % vs fp32 + variant {:.1} %",
-        s_on.wer * 100.0,
-        s_fp_on.wer * 100.0
-    );
-    assert_eq!(again, off, "variant off did not restore the int8 default vocoder");
 }

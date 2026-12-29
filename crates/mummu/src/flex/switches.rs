@@ -10,11 +10,6 @@
 //!
 //! - `host-fused-gdn`: the fused host gated-delta-net middle vs the tensor
 //!   path (only offered when the graph has a delta-net block).
-//! - `host-vnni-limit`: the activation-quality limit above which a packed
-//!   host GEMV falls back to the exact f32 path ([`VNNI_LIMIT_STEPS`],
-//!   0 = exact everywhere). The judge sets it per model.
-//! - `host-twin-gemv`: the packed (VNNI / NEON) twin GEMV vs the plain i8
-//!   path.
 //! - `host-prefill-int`: whether a native k-quant site's multi-row
 //!   (prefill) product may run an activation-quantizing arm (the Q8_K
 //!   integer kernel or its panel GEMM) where that arm races faster, or must
@@ -25,11 +20,13 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge. Setting 2 sums 128 terms at a time in f16, setting 3
-//!   adds the integer tensor cores (weights as their codes, activations as i8
-//!   with a scale per 256).
+//!   through the judge. Setting 2 sums 128 terms at a time in f16. The
+//!   integer tensor cores (activations as i8 with a scale per 256) were
+//!   setting 3 and are not offered: they moved the answers of a model with
+//!   outliers in its activations by 1.7 nats, and its perplexity got better.
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
-//!   or in two ([`crate::nn::kquant::coarse`]).
+//!   or in two ([`crate::nn::kquant::coarse`]) where the best token is all
+//!   that is read ([`crate::models::BestOnly`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -38,21 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::auto::Knob;
-
-/// Dispatch limits `host-vnni-limit` steps through, mildest first: setting
-/// 0 sends every row to the exact path (the reference), the last sends
-/// every row to the integer path. Ordered so the judge-first search stops
-/// at the first limit the judge rejects. The first loose step is the limit
-/// PR #139 shipped as a constant: [`crate::auto::search_knob`] drops the
-/// whole family when its mildest step is not measurably faster than exact,
-/// and limits below it (0.03, 0.06) route so few rows that they never
-/// were, so on qwen2.5 auto fell back to exact everywhere (all 2026-12-18
-/// traces: 0.03 at 1677.2 ms vs exact 1676.9 ms) and never tried 0.12.
-pub const VNNI_LIMIT_STEPS: [f32; 5] = [0.0, 0.12, 0.25, 0.5, f32::INFINITY];
-
-/// The packed GEMV's limit before auto has picked one (what an untuned
-/// model, or code outside any model, runs).
-pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 
 /// Prompt micro-batches auto races on a host graph
 /// ([`crate::auto::tune_graph`]): the rows of one walk over the layers.
@@ -75,16 +57,14 @@ pub const MICRO_BATCH_DEFAULT: usize = 512;
 /// see each other's picks, so each runs only what its own judge accepted.
 #[derive(Debug)]
 pub struct Profile {
-    limit: AtomicU32,
     no_gdn: AtomicBool,
-    no_twin: AtomicBool,
     sdot: AtomicBool,
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
     device_batch: AtomicUsize,
     team: AtomicBool,
     draft_team: AtomicBool,
-    /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
+    /// 0 exact, 1 f16 tensor cores too, 2 their f16 sums.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
@@ -96,9 +76,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            limit: AtomicU32::new(VNNI_LIMIT_DEFAULT.to_bits()),
             no_gdn: AtomicBool::new(false),
-            no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
@@ -116,11 +94,6 @@ impl Default for Profile {
 }
 
 impl Profile {
-    /// This profile's packed-GEMV quality limit.
-    #[must_use]
-    pub fn vnni_limit(&self) -> f32 {
-        f32::from_bits(self.limit.load(Ordering::Relaxed))
-    }
     /// Prompt rows one host forward walks the graph with at a time.
     #[must_use]
     pub fn micro_batch(&self) -> usize {
@@ -179,7 +152,7 @@ impl Profile {
     pub fn set_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
-    /// Does the output layer run in two passes?
+    /// May the output layer run in two passes?
     #[must_use]
     pub fn two_pass_head(&self) -> bool {
         self.two_pass_head.load(Ordering::Relaxed)
@@ -193,12 +166,7 @@ impl Profile {
     /// Set [`Self::kv_half_from`] (auto's pick).
     pub fn set_kv_half_from(&self, rows: usize) {
         self.kv_half_from.store(rows, Ordering::Relaxed);
-    }
-    /// Set the packed-GEMV quality limit (auto's pick).
-    pub fn set_vnni_limit(&self, v: f32) {
-        self.limit.store(v.to_bits(), Ordering::Relaxed);
-    }
-}
+    }}
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Profile>>> = const { RefCell::new(None) };
@@ -235,13 +203,6 @@ fn read<R>(f: impl FnOnce(&Profile) -> R, d: R) -> R {
     CURRENT.with(|c| c.borrow().as_deref().map_or(d, f))
 }
 
-/// The running model's packed-GEMV quality limit (see
-/// [`crate::flex::kernels::quality_limit`]).
-#[must_use]
-pub fn vnni_limit() -> f32 {
-    read(Profile::vnni_limit, VNNI_LIMIT_DEFAULT)
-}
-
 /// Rows from which the running model's host cache is f16
 /// ([`Profile::kv_half_from`]).
 #[must_use]
@@ -253,12 +214,6 @@ pub fn kv_half_from() -> usize {
 #[must_use]
 pub fn gdn_on() -> bool {
     read(|p| !p.no_gdn.load(Ordering::Relaxed), true)
-}
-
-/// Does the running model keep the packed twin GEMV?
-#[must_use]
-pub fn twin_on() -> bool {
-    read(|p| !p.no_twin.load(Ordering::Relaxed), true)
 }
 
 /// May the running model's native k-quant prefill run an
@@ -354,23 +309,6 @@ pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-fused-gdn".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-vnni-limit` on `p` over [`VNNI_LIMIT_STEPS`].
-#[must_use]
-pub fn vnni_limit_knob(p: &Arc<Profile>) -> Switch {
-    let p = Arc::clone(p);
-    (
-        Knob { name: "host-vnni-limit".into(), settings: VNNI_LIMIT_STEPS.len(), raced_inside: false },
-        Box::new(move |s| p.set_vnni_limit(VNNI_LIMIT_STEPS[s.min(VNNI_LIMIT_STEPS.len() - 1)])),
-    )
-}
-
-/// `host-twin-gemv` on `p`: 0 packed twin, 1 plain i8.
-#[must_use]
-pub fn twin_gemv_knob(p: &Arc<Profile>) -> Switch {
-    let p = Arc::clone(p);
-    (Knob { name: "host-twin-gemv".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_twin.store(s == 1, Ordering::Relaxed)))
-}
-
 /// `host-prefill-int` on `p`: 0 exact f32-activation prefill, 1 the
 /// timed race may pick the integer / panel arms.
 #[must_use]
@@ -380,13 +318,27 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm, 2 its f16 sums, 3 the integer one as well.
+/// pick the f16 tensor-core arm, 2 its f16 sums as well.
 /// From 1 on the backend's tuner may also round a float product's factors
 /// ([`crate::nn::full_gpu`]).
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 4, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
+    (
+        Knob { name: HALF_PREFILL.into(), settings: HALF_PREFILL_SETTINGS, raced_inside: true },
+        Box::new(move |s| p.half_prefill.store(s.min(HALF_PREFILL_SETTINGS - 1) as u8, Ordering::Relaxed)),
+    )
+}
+
+const HALF_PREFILL: &str = "gpu-prefill-half";
+const HALF_PREFILL_SETTINGS: usize = 3;
+
+/// The setting a pick saved for `knob` stands for now: one it no longer has
+/// is the most it still offers of the same arms, which was judged on the way
+/// to it.
+#[must_use]
+pub fn still_offered(knob: &str, setting: usize) -> usize {
+    if knob == HALF_PREFILL { setting.min(HALF_PREFILL_SETTINGS - 1) } else { setting }
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
@@ -400,7 +352,8 @@ pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two.
+/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two
+/// where nothing but the best token is read.
 #[must_use]
 pub fn two_pass_head_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
@@ -431,9 +384,6 @@ pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool
     if has_gdn {
         v.push(fused_gdn_knob(p));
     }
-    // Limit first: the twin-vs-i8 race then runs at the chosen limit.
-    v.push(vnni_limit_knob(p));
-    v.push(twin_gemv_knob(p));
     v
 }
 
@@ -491,16 +441,11 @@ mod tests {
         Probe { knob: make(&profile), profile, read, time, bad }
     }
 
-    fn limit_side() -> usize {
-        VNNI_LIMIT_STEPS.iter().position(|v| v.to_bits() == vnni_limit().to_bits()).unwrap()
-    }
-
     #[test]
     fn auto_picks_each_side_of_the_binary_switches() {
         let ok = |_| false;
         for (make, read) in [
             (fused_gdn_knob as fn(&Arc<Profile>) -> Switch, (|| usize::from(!gdn_on())) as fn() -> usize),
-            (twin_gemv_knob, || usize::from(!twin_on())),
             (conv_kernel_knob, || usize::from(conv_prefers_sdot())),
             (gpu_share_knob, || usize::from(gpu_share_on())),
         ] {
@@ -512,7 +457,7 @@ mod tests {
             assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, |s| s == 1)), (0, 0));
         }
         // Nothing leaked to this thread or the process.
-        assert!(gdn_on() && twin_on() && !conv_prefers_sdot());
+        assert!(gdn_on() && !conv_prefers_sdot());
     }
 
     #[test]
@@ -525,59 +470,37 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        // Four settings, each allowing the arms of the one before: the last
-        // that ties on quality.
+        // Three settings, each allowing the arms of the one before: the last
+        // that ties on quality. The integer tensor cores are none of them.
         let read = || usize::from(lossy_prefill());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (3, 3));
-        // The integer arm is worse, the f16 sums are not; then only f16 is not.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s == 3)), (2, 2));
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s >= 2)), (1, 1));
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
+        // The f16 sums are worse.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3][s], |s| s == 2)), (1, 1));
         // All are worse, however fast: exact.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s > 0)), (0, 0));
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 
     #[test]
-    fn auto_sets_the_vnni_limit_from_the_judge() {
-        let t = |s: usize| 30 - 4 * s as u64;
-        // Looser limits are faster; quality breaks past 0.12: 0.12 is picked.
-        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.12));
-        assert_eq!(VNNI_LIMIT_STEPS[s], 0.12);
-        // A model whose activations tolerate everything: no fallback at all.
-        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |_| false));
-        assert_eq!(s, VNNI_LIMIT_STEPS.len() - 1);
-        // A model where only the tightest loose limit is good enough.
-        let (s, read) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.12));
-        assert_eq!((VNNI_LIMIT_STEPS[s], VNNI_LIMIT_STEPS[read]), (0.12, 0.12));
-        // A model where no loose limit is good enough: exact everywhere.
-        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |s| s > 0));
-        assert_eq!(VNNI_LIMIT_STEPS[s], 0.0);
-        // Integer rows buy nothing on this chip: exact (the reference) kept.
-        let (s, _) = pick(probe(vnni_limit_knob, limit_side, |_| 20, |_| false));
-        assert_eq!(VNNI_LIMIT_STEPS[s], 0.0);
-        // The tunes never touched this thread's (or any other model's) limit.
-        assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
-    }
-
-    #[test]
     fn two_models_keep_their_own_picks() {
+        let micro_batch = || read(Profile::micro_batch, MICRO_BATCH_DEFAULT);
         let a = Arc::new(Profile::default());
         let b = Arc::new(Profile::default());
-        (vnni_limit_knob(&a).1)(VNNI_LIMIT_STEPS.len() - 1);
-        (twin_gemv_knob(&a).1)(1);
-        (vnni_limit_knob(&b).1)(1);
-        let on_a = scoped(Some(Arc::clone(&a)), || (vnni_limit(), twin_on()));
-        let on_b = scoped(Some(Arc::clone(&b)), || (vnni_limit(), twin_on()));
-        assert_eq!(on_a, (f32::INFINITY, false));
-        assert_eq!(on_b, (0.12, true));
+        a.set_micro_batch(128);
+        (fused_gdn_knob(&a).1)(1);
+        b.set_micro_batch(256);
+        let on_a = scoped(Some(Arc::clone(&a)), || (micro_batch(), gdn_on()));
+        let on_b = scoped(Some(Arc::clone(&b)), || (micro_batch(), gdn_on()));
+        assert_eq!(on_a, (128, false));
+        assert_eq!(on_b, (256, true));
         // Nested: the inner model's, then the outer's back.
         scoped(Some(Arc::clone(&a)), || {
-            scoped(Some(Arc::clone(&b)), || assert_eq!(vnni_limit(), 0.12));
-            assert_eq!(vnni_limit(), f32::INFINITY);
+            scoped(Some(Arc::clone(&b)), || assert_eq!(micro_batch(), 256));
+            assert_eq!(micro_batch(), 128);
         });
-        assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
+        assert_eq!(micro_batch(), MICRO_BATCH_DEFAULT);
         // A worker thread sees only what is installed on it.
-        let got = std::thread::scope(|sc| sc.spawn(|| scoped(Some(Arc::clone(&a)), vnni_limit)).join().unwrap());
-        assert_eq!(got, f32::INFINITY);
+        let got = std::thread::scope(|sc| sc.spawn(|| scoped(Some(Arc::clone(&a)), micro_batch)).join().unwrap());
+        assert_eq!(got, 128);
     }
 }

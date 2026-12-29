@@ -421,6 +421,25 @@ pub enum Score {
     Sigmoid,
 }
 
+/// What weights the experts a softmax chose get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shares {
+    /// Their probabilities.
+    Scores,
+    /// Those, summing to one again.
+    Renormalized,
+    /// One each: the router only chooses, and what it chose is added plainly.
+    Ones,
+}
+
+impl Shares {
+    /// As the routing kernels are told it.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+}
+
 /// How a routed mixture turns its router's logits into a choice of experts
 /// and their weights.
 #[derive(Debug, Clone)]
@@ -431,19 +450,28 @@ pub struct Gate {
     /// Added to the scores for the choice alone, `[e]`: the weights are the
     /// bare scores.
     pub bias: Option<burn::module::Param<Tensor<1>>>,
+    /// The chosen experts' outputs are multiplied by their scores. `false`:
+    /// they are plainly added, every weight one, and the scores only choose
+    /// (a split layer, whose parts sum to the whole with every expert on).
+    pub weighted: bool,
 }
 
 impl Gate {
     #[must_use]
     pub const fn softmax(renormalize: bool) -> Self {
-        Self { score: Score::Softmax, renormalize, bias: None }
+        Self { score: Score::Softmax, renormalize, bias: None, weighted: true }
     }
 
-    /// `Some(renormalize)` for a softmax without a bias, which the routing
+    /// The weights of a softmax's choice without a bias, which the routing
     /// kernels on a device compute.
     #[must_use]
-    pub fn plain(&self) -> Option<bool> {
-        (self.score == Score::Softmax && self.bias.is_none()).then_some(self.renormalize)
+    pub fn plain(&self) -> Option<Shares> {
+        let shares = match (self.weighted, self.renormalize) {
+            (false, _) => Shares::Ones,
+            (true, true) => Shares::Renormalized,
+            (true, false) => Shares::Scores,
+        };
+        (self.score == Score::Softmax && self.bias.is_none()).then_some(shares)
     }
 }
 
@@ -475,29 +503,7 @@ pub fn route_logits(logits: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: b
 #[must_use]
 pub fn route_by(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> Routing {
     let [bt, _] = logits.dims();
-    assert!(
-        (1..=e).contains(&top_k),
-        "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
-    );
-
-    let logits = logits.cast(DType::F32);
-    let probs = match gate.score {
-        Score::Softmax => activation::softmax(logits, 1),
-        Score::Sigmoid => activation::sigmoid(logits),
-    };
-    let (vals, idx) = match &gate.bias {
-        None => probs.topk_with_indices(top_k, 1), // both [bt, k]
-        Some(b) => {
-            let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
-            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
-            (probs.gather(1, idx.clone()), idx)
-        }
-    };
-    let vals = if gate.renormalize {
-        vals.clone().div(vals.sum_dim(1))
-    } else {
-        vals
-    };
+    let (vals, idx) = picked(gate, logits, e, top_k);
 
     // Host routing: which tokens each expert serves, with what weight (one
     // read for both: on an accelerator each read waits for the device).
@@ -526,12 +532,142 @@ pub fn route_by(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> Routi
     }
 }
 
+/// The weights `[bt, k]` and the ids `[bt, k]` of the experts `gate` picks.
+fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>, Tensor<2, burn::tensor::Int>) {
+    assert!(
+        (1..=e).contains(&top_k),
+        "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
+    );
+
+    let logits = logits.cast(DType::F32);
+    let probs = match gate.score {
+        Score::Softmax => activation::softmax(logits, 1),
+        Score::Sigmoid => activation::sigmoid(logits),
+    };
+    let (vals, idx) = match &gate.bias {
+        None => probs.topk_with_indices(top_k, 1), // both [bt, k]
+        Some(b) => {
+            let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
+            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
+            (probs.gather(1, idx.clone()), idx)
+        }
+    };
+    let vals = if !gate.weighted {
+        vals.ones_like()
+    } else if gate.renormalize {
+        vals.clone().div(vals.sum_dim(1))
+    } else {
+        vals
+    };
+    (vals, idx)
+}
+
+/// The choice of `gate` for the rows `xt` as a tensor on their device, for
+/// layers that run it without choosing themselves ([`Choice::Made`]):
+/// `[rows, 2k]` f32, the weights, then the ids.
+#[must_use]
+pub fn route_rows(router: &Linear, gate: &Gate, xt: Tensor<2>, e: usize, top_k: usize) -> Tensor<2> {
+    let device = xt.device();
+    let logits = super::linear2(router, xt);
+    match gate.plain() {
+        Some(shares) if super::kquant::supported(&device) && !crate::backend::is_flex(&device) && !super::refarith::enabled() => super::kquant_gpu::moe_route(logits, top_k, shares),
+        _ => {
+            let (vals, idx) = picked(gate, logits, e, top_k);
+            Tensor::cat(vec![vals, idx.float().cast(DType::F32)], 1)
+        }
+    }
+}
+
+/// Which experts the rows of one call run.
+#[derive(Clone, Copy, Debug)]
+pub enum Choice<'a> {
+    /// The best `k` by this router's softmax, weighed as `shares` says.
+    Router { router: &'a Linear, k: usize, shares: Shares },
+    /// Chosen already, for these very rows, by the layer this one follows:
+    /// `[rows, 2k]`, the weights, then the ids ([`route_rows`]).
+    Made(&'a Tensor<2>),
+}
+
+impl Choice<'_> {
+    /// Experts a row.
+    #[must_use]
+    pub fn k(&self) -> usize {
+        match self {
+            Self::Router { k, .. } => *k,
+            Self::Made(route) => route.dims()[1] / 2,
+        }
+    }
+
+    /// For the rows `xt` on their card, `[rows, 2k]`.
+    pub(crate) fn on_card(&self, xt: &Tensor<2>) -> Tensor<2> {
+        match *self {
+            Self::Router { router, k, shares } => super::kquant_gpu::moe_route(super::linear2(router, xt.clone()), k, shares),
+            Self::Made(route) => {
+                assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
+                route.clone()
+            }
+        }
+    }
+
+    /// Read back, over a layer of `n` experts.
+    #[must_use]
+    pub fn read(&self, xt: &Tensor<2>, n: usize) -> Routing {
+        match *self {
+            Self::Router { router, k, shares } => {
+                let gate = Gate { weighted: shares != Shares::Ones, ..Gate::softmax(shares == Shares::Renormalized) };
+                route_by(&gate, super::linear2(router, xt.clone()), n, k)
+            },
+            Self::Made(route) => {
+                assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
+                Routing::of(route.clone(), n)
+            }
+        }
+    }
+}
+
 /// One batch's routing decision, host-side: for every expert, the token
 /// rows (into the flattened `[b·t, h]` input) it serves and their weights.
 #[derive(Debug, Clone)]
 pub struct Routing {
     pub tokens: usize,
     pub per_expert: Vec<(Vec<i32>, Vec<f32>)>,
+}
+
+impl Routing {
+    /// `route` ([`route_rows`]) over a layer of `n` experts, read back.
+    ///
+    /// # Panics
+    /// A readback failure, or a choice that names no expert: what the router
+    /// read was no number. A prompt that does runs again
+    /// ([`crate::onboard::place`]).
+    #[must_use]
+    pub fn of(route: Tensor<2>, n: usize) -> Self {
+        let [tokens, wide] = route.dims();
+        let v = route.into_data().convert::<f32>().try_into_vec::<f32>().expect("the route reads back");
+        let k = wide / 2;
+        // An id is exact in f32.
+        #[allow(clippy::cast_precision_loss)]
+        let named = v.chunks_exact(wide).all(|row| row[..k].iter().all(|w| w.is_finite()) && row[k..].iter().all(|id| (0.0..n as f32).contains(id)));
+        assert!(named, "a choice of experts that names none of the {n}");
+        Self::from_rows(&v, tokens, k, n)
+    }
+
+    /// `route` as numbers: a row each of `k` weights and `k` ids.
+    fn from_rows(route: &[f32], tokens: usize, k: usize, n: usize) -> Self {
+        let mut per_expert = vec![(Vec::new(), Vec::new()); n];
+        for (t, row) in route.chunks_exact(2 * k).enumerate() {
+            for (&w, &id) in row[..k].iter().zip(&row[k..]) {
+                // An id is exact in f32; a NaN row's is out of range and the
+                // caller's logits say so.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                if let Some((rows, ws)) = per_expert.get_mut(id as usize) {
+                    rows.push(i32::try_from(t).expect("token row fits i32"));
+                    ws.push(w);
+                }
+            }
+        }
+        Self { tokens, per_expert }
+    }
 }
 
 // ===========================================================================
@@ -601,9 +737,21 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// The activation of its gate, for whoever runs its weights beside
+    /// others' in one kernel. `None`: it has no gate, or only runs itself.
+    fn act(&self) -> Option<super::Activation> {
+        None
+    }
+
     /// The native k-quant sites of `[gate, up, down]` when this expert's
     /// weights are file blocks: what a row bank uploads and stacks.
     fn kquant_sites(&self) -> Option<[std::sync::Arc<super::kquant::Site>; 3]> {
+        None
+    }
+
+    /// The layer's experts end to end, when this is one of those, and which:
+    /// neighbours of one row run together ([`super::packed`]).
+    fn packed(&self) -> Option<(&std::sync::Arc<super::packed::PackedRow>, usize)> {
         None
     }
 
@@ -718,9 +866,15 @@ pub(crate) fn move_weight(w: Tensor<2>, device: &Device) -> Tensor<2> {
     if w.device() == *device {
         return w;
     }
-    match w.dtype() {
+    let w = match w.dtype() {
         DType::QFloat(_) => crate::backend::move_to(w.dequantize(), device),
         _ => crate::backend::move_to(w, device),
+    };
+    // A card that computes in f16 multiplies f16 rows: by an f32 weight they
+    // gave no numbers at all.
+    match (w.dtype(), crate::backend::float_dtype(device)) {
+        (DType::F32, DType::F16) => w.cast(DType::F16),
+        _ => w,
     }
 }
 
@@ -791,9 +945,127 @@ where
         Some([t(&self.weights.gate)?, t(&self.weights.up)?, t(&self.weights.down)?])
     }
 
+    fn act(&self) -> Option<super::Activation> {
+        Some(self.weights.act)
+    }
+
     fn kquant_sites(&self) -> Option<[std::sync::Arc<super::kquant::Site>; 3]> {
         let s = |p: &Param<Tensor<2>>| super::kquant::site(&p.id);
         Some([s(&self.weights.gate)?, s(&self.weights.up)?, s(&self.weights.down)?])
+    }
+}
+
+/// An expert without a gate: `act(x·up + up_bias)·down`, its units a slice
+/// of a layer whose feed-forward part was split as it is, with no gate
+/// (Whisper's, ALBERT's). The layer's down bias belongs to its output, not to
+/// an expert ([`ExpertPool::set_bias`]).
+///
+/// Plain tensor products on its device, in that device's float type: no
+/// kernel that runs several experts at once takes it ([`ExpertExec::act`]
+/// is `None`), so the pool runs it by itself.
+pub struct PlainExpert {
+    /// `[hidden, width]`.
+    pub up: Param<Tensor<2>>,
+    /// `[width]`.
+    pub up_bias: Option<Tensor<1>>,
+    /// `[width, hidden]`.
+    pub down: Param<Tensor<2>>,
+    pub act: super::Activation,
+    pub device: Device,
+    pub tier: crate::tier::Tier,
+}
+
+impl PlainExpert {
+    /// From GGUF-order values on `device`: `up` `width` rows of `hidden`,
+    /// `down` `hidden` rows of `width` (each row an output's).
+    ///
+    /// # Panics
+    /// Values that do not make those shapes.
+    #[must_use]
+    pub fn from_rows(up: &[f32], up_bias: Option<&[f32]>, down: &[f32], [hidden, width]: [usize; 2], act: super::Activation, device: &Device, tier: crate::tier::Tier) -> Self {
+        assert_eq!(up.len(), hidden * width, "up is width rows of hidden");
+        assert_eq!(down.len(), hidden * width, "down is hidden rows of width");
+        assert!(up_bias.is_none_or(|b| b.len() == width), "a bias a unit");
+        // Rows of outputs, `[out, in]`, turned to `[in, out]`.
+        let t = |v: &[f32], [out, inp]: [usize; 2]| -> Tensor<2> { crate::import::device_tensor(v.to_vec(), [out, inp], device).transpose() };
+        Self {
+            up: Param::from_tensor(t(up, [width, hidden])),
+            up_bias: up_bias.map(|b| crate::import::device_tensor(b.to_vec(), [width], device)),
+            down: Param::from_tensor(t(down, [hidden, width])),
+            act,
+            device: device.clone(),
+            tier,
+        }
+    }
+
+    /// Units it has.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.up.val().dims()[1]
+    }
+
+    /// Over `x [rows, hidden]` already on its device.
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let up = self.up.val();
+        let mut h = x.cast(up.dtype()).matmul(up);
+        if let Some(b) = &self.up_bias {
+            let w = b.dims()[0];
+            h = h.add(b.clone().reshape([1, w]));
+        }
+        self.act.apply(h).matmul(self.down.val())
+    }
+}
+
+impl ExpertExec for PlainExpert {
+    fn param_ids(&self) -> Vec<burn::module::ParamId> {
+        vec![self.up.id, self.down.id]
+    }
+
+    fn tier(&self) -> crate::tier::Tier {
+        self.tier
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        let n = |d: &[usize]| d.iter().product::<usize>() as u64;
+        let width = super::static_kv::dtype_width(self.up.val().dtype()) as u64;
+        width * (n(&self.up.val().dims()) + n(&self.down.val().dims()) + self.up_bias.as_ref().map_or(0, |b| n(&b.dims())))
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        debug_assert_eq!(x.len(), rows * hidden);
+        let xt = crate::import::device_tensor(x.to_vec(), [rows, hidden], &self.device);
+        self.forward(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("expert output read back")
+    }
+
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let caller = x.device();
+        let dtype = x.dtype();
+        crate::backend::move_to(self.run_tensor_resident(x), &caller).cast(dtype)
+    }
+
+    fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
+        self.forward(crate::backend::move_to(x, &self.device))
+    }
+
+    fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        let dtype = crate::backend::float_dtype(device);
+        let mv = |p: &Param<Tensor<2>>| Param::from_tensor(crate::backend::move_to(p.val(), device).cast(dtype));
+        Some(std::sync::Arc::new(Self {
+            up: mv(&self.up),
+            up_bias: self.up_bias.clone().map(|b| crate::backend::move_to(b, device).cast(dtype)),
+            down: mv(&self.down),
+            act: self.act,
+            device: device.clone(),
+            tier: self.tier,
+        }))
+    }
+
+    fn on_host(&self) -> bool {
+        crate::backend::is_flex(&self.device)
+    }
+
+    fn resident_on(&self, device: &Device) -> bool {
+        self.device == *device
     }
 }
 
@@ -822,6 +1094,13 @@ pub struct ExpertPool {
     /// Per layer, the experts every token runs beside the routed ones
     /// ([`AlwaysOn`]).
     always: Vec<std::sync::RwLock<Vec<AlwaysOn>>>,
+    /// Per layer, what is added to its output whichever experts ran
+    /// (`[hidden]`): the down bias of a feed-forward part split without a
+    /// gate, which belongs to no expert ([`PlainExpert`]).
+    biases: Vec<std::sync::RwLock<Option<Tensor<1>>>>,
+    /// Per layer, experts without a gate every token runs, added plainly
+    /// ([`Self::set_plain_always`]).
+    plain_always: Vec<std::sync::RwLock<Vec<std::sync::Arc<dyn ExpertExec>>>>,
     /// The launches the race of the recorded step picked ([`Self::set_framed`]).
     apart: std::sync::atomic::AtomicBool,
     /// A sequence layer's keep-fraction (f32 bits, [`Self::run_seq`]): the
@@ -895,6 +1174,8 @@ impl ExpertPool {
         Self {
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             always,
+            biases: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
+            plain_always: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
             apart: std::sync::atomic::AtomicBool::new(false),
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -930,6 +1211,49 @@ impl ExpertPool {
     /// Every token of `layer` runs `experts` beside those it is routed to.
     pub fn set_always(&self, layer: usize, experts: Vec<AlwaysOn>) {
         *self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+    }
+
+    /// Every output row of `layer` gets `bias` added, whichever experts ran.
+    pub fn set_bias(&self, layer: usize, bias: Option<Tensor<1>>) {
+        *self.biases[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = bias;
+    }
+
+    /// What [`Self::set_bias`] gave `layer`.
+    #[must_use]
+    pub fn bias(&self, layer: usize) -> Option<Tensor<1>> {
+        self.biases[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Every token of `layer` runs `experts`, which have no gate, beside the
+    /// routed ones: their outputs are added plainly, with no router weight.
+    pub fn set_plain_always(&self, layer: usize, experts: Vec<std::sync::Arc<dyn ExpertExec>>) {
+        *self.plain_always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+    }
+
+    /// What [`Self::set_plain_always`] gave `layer`.
+    #[must_use]
+    pub fn plain_always(&self, layer: usize) -> Vec<std::sync::Arc<dyn ExpertExec>> {
+        self.plain_always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// `sum [rows, hidden]` with what `layer` adds whichever experts ran:
+    /// its bias and its experts without a gate that every row of `xt` runs,
+    /// on `sum`'s device and in its float type.
+    #[must_use]
+    pub fn with_plain(&self, layer: usize, xt: &Tensor<2>, sum: Tensor<2>) -> Tensor<2> {
+        let (device, dtype) = (sum.device(), sum.dtype());
+        let mut sum = self.with_bias(layer, sum);
+        for x in self.plain_always(layer) {
+            sum = sum.add(crate::backend::move_to(x.run_tensor(xt.clone()), &device).cast(dtype));
+        }
+        sum
+    }
+
+    /// `sum [rows, hidden]` with `layer`'s bias, where it has one.
+    pub(crate) fn with_bias(&self, layer: usize, sum: Tensor<2>) -> Tensor<2> {
+        let Some(b) = self.bias(layer) else { return sum };
+        let (w, device, dtype) = (b.dims()[0], sum.device(), sum.dtype());
+        sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]))
     }
 
     /// The sum of `layer`'s always-on experts over `xt` (`None`: it has
@@ -1069,28 +1393,18 @@ impl ExpertPool {
     ///
     /// `None`: not one token, or no accelerator that has the kernel.
     #[must_use]
-    pub fn run_routed_split(&self, layer: usize, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm_topk_prob: bool) -> Option<Tensor<2>> {
+    pub fn run_routed_split(&self, layer: usize, choice: Choice<'_>, xt: &Tensor<2>) -> Option<Tensor<2>> {
         if xt.dims()[0] != 1 || !super::kquant::supported(&xt.device()) || crate::backend::is_flex(&xt.device()) || super::refarith::enabled() || experts_only() {
             return None;
         }
-        let logits = super::linear2(router, xt.clone());
-        let e = logits.dims()[1];
         let read = {
             let _s = crate::prof::scope("moe.route");
-            burn::tensor::Transaction::default().register(super::kquant_gpu::moe_route(logits, k, norm_topk_prob)).register(xt.clone()).execute()
+            burn::tensor::Transaction::default().register(choice.on_card(xt)).register(xt.clone()).execute()
         };
         let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
         let (route, x) = (read.next()?, read.next()?);
-        let mut per_expert = vec![(Vec::new(), Vec::new()); e];
-        for (&w, &id) in route[..k].iter().zip(&route[k..]) {
-            // An id is exact in f32; a NaN row's is out of range and the
-            // caller's logits say so.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            if let Some(slot) = per_expert.get_mut(id as usize) {
-                *slot = (vec![0], vec![w]);
-            }
-        }
-        Some(self.run_layer_read(layer, xt.clone(), &Routing { tokens: 1, per_expert }, Some(x)))
+        let routing = Routing::from_rows(&route, 1, choice.k(), self.row_len(layer));
+        Some(self.run_layer_read(layer, xt.clone(), &routing, Some(x)))
     }
 
     /// The experts of one token's `route` (`k` weights, then `k` ids) whose
@@ -1128,21 +1442,29 @@ impl ExpertPool {
     }
 
     /// Does a decode step of `layer` run without the host: every expert in
-    /// one native bank on `device`, and the device-made route chosen? Then
+    /// one bank on `device` that takes a device-made route
+    /// ([`super::residency::RowBank::launches`]), and the device-made route chosen? Then
     /// the step can be recorded.
     #[must_use]
     pub fn routes_on_device(&self, layer: usize, device: &Device) -> bool {
         self.grouped.verdict() == 1
-            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
+            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())
+    }
+
+    /// Has [`Self::run_routed_framed`] kernels for how `layer`'s experts lie
+    /// on their device?
+    #[must_use]
+    pub fn frames(&self, layer: usize) -> bool {
+        self.bank(layer).is_some_and(|b| b.native().is_some())
     }
 
     /// The routed experts of a layer that [`Self::routes_on_device`] for one
     /// row `x [1, in]`, with what stands `around` them.
     #[must_use]
-    pub fn run_routed_framed(&self, layer: usize, router: &burn::nn::Linear, x: Tensor<2>, k: usize, norm_topk_prob: bool, around: super::Around<'_>) -> Tensor<2> {
+    pub fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
         let bank = self.bank(layer).expect("routes on the device");
         let [g, u, d] = bank.native().expect("routes on the device");
-        super::framed_gpu::experts(router, [g, u, d], x, k, norm_topk_prob, around).expect("a bank's shapes fit")
+        super::framed_gpu::experts(choice, [g, u, d], bank.act(), x, around).expect("a bank's shapes fit")
     }
 
     /// Count `n` routed rows on `(layer, e)` (what a run records).
@@ -1181,27 +1503,26 @@ impl ExpertPool {
     pub fn run_routed_device(
         &self,
         layer: usize,
-        router: &burn::nn::Linear,
+        choice: Choice<'_>,
         xt: Tensor<2>,
-        k: usize,
-        norm_topk_prob: bool,
         step: bool,
         per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
     ) -> Tensor<2> {
         let verdict = self.grouped.verdict();
         let [bt, _] = xt.dims();
         if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
-            return self.run_prompt_on_card(layer, router, &xt, k, norm_topk_prob).unwrap_or_else(|| per_expert(xt));
+            return self.run_prompt_on_card(layer, choice, &xt).unwrap_or_else(|| per_expert(xt));
         }
         if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
             return per_expert(xt);
         }
         let Some(bank) = self.bank(layer).filter(|b| b.whole() && *b.device() == xt.device()) else { return per_expert(xt) };
-        let Some(banks) = bank.native() else { return per_expert(xt) };
+        if !bank.launches() {
+            return per_expert(xt);
+        }
         let device_routed = |x: Tensor<2>| {
-            let logits = super::linear2(router, x.clone());
-            let route = super::kquant_gpu::moe_route(logits, k, norm_topk_prob);
-            super::kquant_gpu::moe_swiglu(&banks[0], &banks[1], &banks[2], x, &route, k)
+            let route = choice.on_card(&x);
+            bank.launch(x, &route, choice.k())
         };
         if verdict == 1 {
             return device_routed(xt.clone()).unwrap_or_else(|| per_expert(xt));
@@ -1332,8 +1653,37 @@ impl ExpertPool {
             0 => None,
             n => Some(n),
         };
-        let lends = bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled();
+        let lends = bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled() && self.can_lend(layer);
         self.run_layer_lending(layer, xt, routing, host, least.filter(|_| lends))
+    }
+
+    /// One token's experts together with what every token runs, where all of
+    /// them are the file's blocks on the host: their products have the same
+    /// input, and one pair of parallel jobs does the work of two. On the
+    /// calling pool. `None`: they run apart, nothing ran.
+    pub fn run_step_whole(&self, layer: usize, xt: &Tensor<2>, routing: &dyn Fn() -> Routing) -> Option<(Tensor<2>, bool)> {
+        use std::sync::atomic::Ordering;
+        let [bt, h] = xt.dims();
+        let device = xt.device();
+        if bt != 1 || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
+            return None;
+        }
+        let first = self.home(layer, 0);
+        first.packed()?;
+        let routing = routing();
+        let active: Vec<super::residency::Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
+        let homes: Vec<std::sync::Arc<dyn ExpertExec>> = active.iter().map(|(e, _)| self.home(layer, *e)).collect();
+        let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
+        let whole = super::packed::row_of(&homes).and_then(|row| {
+            let _s = crate::prof::scope("moe.whole");
+            row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active)
+        });
+        let Some(y) = whole else {
+            return Some((self.run_layer(layer, xt.clone(), &routing), false));
+        };
+        active.iter().for_each(|(e, _)| drop(self.hits[layer][*e].fetch_add(1, Ordering::Relaxed)));
+        self.counted[layer].fetch_add(1, Ordering::Relaxed);
+        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [1, h]), (&device, xt.dtype())), true))
     }
 
     /// [`Self::run_layer_read`] with the experts that are not resident and
@@ -1403,13 +1753,23 @@ impl ExpertPool {
     /// `Σ w·expert(x)` over host-side experts (`execs[i]` runs `active[i]`),
     /// `[bt, h]` row-major. `device` only decides the activation's backend.
     fn run_homes(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>], device: &Device) -> Vec<f32> {
+        // Experts end to end: neighbours in one product.
+        if !experts_only()
+            && let Some(row) = super::packed::row_of(execs)
+        {
+            let run = || row.run(host, bt, active);
+            return if rayon::current_thread_index().is_some() { run() } else { expert_cpu_pool().install(run) };
+        }
         // One-token decode over host-packed experts: every active expert's
         // gate/up GEMVs in one grouped call, then their down GEMVs in one —
         // the per-expert `swiglu`'s kernels and activation ops, so the same
         // bits (the `set_experts_only` hook runs them one by one instead).
+        // The kernels of a whole step gate all of its experts alike.
+        let act = execs.first().and_then(|e| e.act()).filter(|a| execs.iter().all(|e| e.act() == Some(*a)));
         if bt == 1
             && !experts_only()
             && !super::refarith::enabled()
+            && let Some(act) = act
             && let Some(twins) = execs.iter().map(|e| e.host_twins()).collect::<Option<Vec<_>>>()
         {
             // The activation on the host too: an accelerator caller's
@@ -1420,7 +1780,7 @@ impl ExpertPool {
             let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&cpu, crate::backend::float_dtype(&cpu)));
             let acts: Vec<Vec<f32>> = gu
                 .chunks(2)
-                .map(|p| activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
+                .map(|p| act.gate(up1(&p[0]), up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
                 .collect();
             let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> = twins.iter().zip(&acts).map(|(t, a)| (&*t[2], &a[..])).collect();
             let ys = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
@@ -1439,10 +1799,11 @@ impl ExpertPool {
         if bt == 1
             && !experts_only()
             && !super::refarith::enabled()
+            && let Some(act) = act
             && let Some(sites) = execs.iter().map(|e| e.kquant_sites()).collect::<Option<Vec<_>>>()
         {
             let weights: Vec<f32> = active.iter().map(|(_, (_, w))| w[0]).collect();
-            let step = || super::kquant::experts_step(&sites, &weights, host, super::Activation::Silu);
+            let step = || super::kquant::experts_step(&sites, &weights, host, act);
             let run = || if rayon::current_thread_index().is_some() { step() } else { expert_cpu_pool().install(step) };
             let y = HOME_STEP.pick(active.len(), |way| {
                 (way == 0).then(run).flatten().unwrap_or_else(|| Self::run_homes_each(host, [bt, h], active, execs))
@@ -1860,6 +2221,13 @@ impl ExpertPool {
     /// ([`Self::lend_by_clock`] sets it).
     pub fn set_lend(&self, least: Option<usize>) {
         self.lend.store(least.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Can experts of `layer` go to a card for one batch of rows? Those end to
+    /// end run at home when they are not resident: no copy of them is made for
+    /// a prompt yet.
+    fn can_lend(&self, layer: usize) -> bool {
+        self.row_len(layer) > 0 && self.home(layer, 0).packed().is_none()
     }
 
     /// Are some of layer `layer`'s experts not on `device`?
@@ -2607,9 +2975,7 @@ mod tests {
     /// the per-expert loop, bit for bit.
     #[test]
     fn routed_decode_grouped_is_the_loop() {
-        // The grouped path needs the VNNI twin on: hold off the tests that
-        // force it off.
-        let _twin = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _twin = crate::flex::registry::enabled_here();
         use crate::quant::{QuantPolicy, quantize_weight};
         use burn::tensor::Distribution;
         let device = crate::backend::cpu_device();

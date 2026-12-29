@@ -709,7 +709,7 @@ mod tests {
             "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "tie_word_embeddings": true, "hidden_act": "silu"
         });
         crate::convert::encoder::checkpoint(&root.join("hf"), &config, &ts);
-        let f = crate::onboard::hf::open(&root.join("hf"), false).unwrap();
+        let f = crate::onboard::hf::open_dense_source(&root.join("hf")).unwrap();
         let mut rng = Rng::new(23);
         let mut tensors = Vec::new();
         for t in &f.tensors {

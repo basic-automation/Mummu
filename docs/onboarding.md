@@ -22,11 +22,33 @@ generalised so that every other model gets it too.**
    (`crate::onboard`). A model's own code is limited to mapping its weights and
    config onto shared blocks.
 2. **Every feed-forward layer is routed.** Its experts are rows of the
-   `ExpertPool`, and its router picks at most half of them for each token.
-   Experts every token runs may stand beside the routed ones, no wider than
-   what the router picks. A layer without a router cannot be written down
-   (`ir::ExpertLayer` holds one), and nothing at load time turns a dense layer
-   into experts.
+   `ExpertPool`, and its router picks among them for each token. How many run
+   is not limited: tuning turns experts off for the hardware, and a model not
+   yet tuned on comparable hardware runs all of them. Experts every token runs
+   may stand beside the routed ones. Layers in a row may share one router when the
+   header's `<arch>.expert_route_block` says how many: the first of them
+   chooses, the others run its choice, which reaches them as a value of the
+   run (`ir::Block::Route`), a row a token. A layer without either cannot be
+   written down (`ir::By`), and nothing at load time turns a dense layer into
+   experts. Experts may have no gate (a split Whisper or ALBERT part:
+   `act(up·x + up_bias)` then `down`): one `ffn_up_exps` `[in, units]` with
+   its bias, one `ffn_down_exps` `[units, out]`, the units stored expert after
+   expert unpadded at the widths in `<arch>.expert_feed_forward_lengths`, and
+   `ffn_down.bias` added to the output once (`features::Ungated`,
+   `nn::PlainExpert`). Their outputs are added plainly: the router only
+   chooses, so with every expert on the layer is the part it was split from.
+   No gate is made up for them; they run expert by expert in plain tensor
+   products, not in the kernels that run gated banks. A voice model (Kokoro)
+   loads only from its file of experts (`onboard::voice`): the text encoder
+   under `bert.` in text-model names, every other part under the
+   checkpoint's names, and each part split into experts (a conv pair, a conv,
+   an LSTM direction) named by its prefix and found by its router; its
+   expert tensors stand in for the checkpoint's, units in the file's order.
+   With every expert on, the network is the original; a router that leaves
+   units out zeroes them after the norm and activation between a pair's
+   convs (the norm counting only the frames they ran), and an LSTM unit left
+   out gives 0 and keeps its cell (`voice::Gate`, `ir::Block::Gated`,
+   `ir::Block::Masked`, `voice::gated_lstm`).
 3. **Generalise, don't keep or drop.** When a model has something no other
    model has, it becomes a shared block, a pool feature or a runner feature,
    so every model can use it. The only things left model-specific are weight

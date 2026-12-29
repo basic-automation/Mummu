@@ -184,7 +184,10 @@ impl Reference<'_> {
                     let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
                     let mut y = {
                         let r = &p.routed;
-                        let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
+                        let routing = match r.router() {
+                            Some(own) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, h.clone()), r.n_experts, r.top_k),
+                            None => crate::nn::Routing::of(flat(x(1)), r.n_experts),
+                        };
                         let mut sum = vec![0f32; all.len()];
                         for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
                             let at = |r: &i32| usize::try_from(*r).unwrap() * width;
@@ -196,6 +199,7 @@ impl Reference<'_> {
                         }
                         back(sum)
                     };
+                    y = p.pool.with_plain(p.layer, &h, y);
                     for a in &always {
                         let mut out = swiglu(&a.weights, h.clone());
                         if let Some(gate) = &a.gate {
@@ -204,6 +208,22 @@ impl Reference<'_> {
                         y = y.add(out);
                     }
                     row(y)
+                }
+                // Of every row, chosen on the host.
+                Block::Route(r) => {
+                    let h = flat(x(0));
+                    let (n, k) = (h.dims()[0], r.top_k);
+                    let routing = crate::nn::route_by(&r.router.gate, crate::nn::linear2(&r.router.linear, h), r.n_experts, k);
+                    let mut rows = vec![(Vec::new(), Vec::new()); n];
+                    for (e, (of, weights)) in routing.per_expert.iter().enumerate() {
+                        for (row, w) in of.iter().zip(weights) {
+                            let (ws, ids) = &mut rows[usize::try_from(*row).unwrap()];
+                            ws.push(*w);
+                            ids.push(mummu_num::f32_from_usize(e));
+                        }
+                    }
+                    let v: Vec<f32> = rows.into_iter().flat_map(|(w, ids)| [w, ids].concat()).collect();
+                    row(Tensor::from_data(TensorData::new(v, [n, 2 * k]), (device, burn::tensor::DType::F32)))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

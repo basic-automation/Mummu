@@ -81,7 +81,7 @@ impl Whisper {
     /// # Errors
     /// The directory is not a Whisper checkpoint.
     pub fn open(dir: &Path, device: &Device) -> Result<Self, String> {
-        let f = crate::onboard::hf::open(dir, false).map_err(|e| e.to_string())?;
+        let f = crate::onboard::hf::open_dense_source(dir).map_err(|e| e.to_string())?;
         let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         let n = |k: &str| match f.get(&format!("whisper.{k}")) {
@@ -542,7 +542,7 @@ pub fn trace(m: &Whisper, ad: Option<&Whisper>, clips: &[Clip], at: usize) -> su
 pub fn write(src_dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Result<(), String> {
     use super::write::{emit, f32_out};
     use crate::gguf::GgufValue;
-    let f = crate::onboard::hf::open(src_dir, false).map_err(|e| e.to_string())?;
+    let f = crate::onboard::hf::open_dense_source(src_dir).map_err(|e| e.to_string())?;
     let n = |k: &str| match f.get(&format!("whisper.{k}")) {
         Some(GgufValue::U64(v)) => *v as usize,
         _ => 0,

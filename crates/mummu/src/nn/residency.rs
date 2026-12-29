@@ -18,7 +18,9 @@ use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use super::fresh::Swap;
 use super::kquant::SiteGuard;
 use super::kquant_gpu::GpuBank;
-use super::moe::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+use super::Activation;
+use super::moe::{Choice, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+use super::packed_gpu::{PackedBank, PackedCopy, route_of};
 
 /// Who is in a bank.
 struct Members {
@@ -34,11 +36,17 @@ pub struct RowBank {
     /// Changed by [`ExpertPool::exchange`] alone, between steps.
     members: RwLock<Members>,
     /// [`Members::slot_of`] on the device, `[1, experts]` u32: the slot plus
-    /// one, 0 for an expert at home. Native banks only.
+    /// one, 0 for an expert at home; in a bank of experts end to end every
+    /// expert there has its own number plus one, which is how those go by
+    /// ([`Self::launch`]). For both kinds of bank that run launches.
     table: Option<Tensor<2, Int>>,
+    /// The experts end to end, when their file has them so.
+    packed: Option<Arc<PackedBank>>,
     /// The three projections' stacked blocks, when the experts are native
     /// k-quants: one launch reads any slot.
     banks: Option<[Arc<GpuBank>; 3]>,
+    /// Of every expert's gate.
+    act: Activation,
     bytes: u64,
 }
 
@@ -102,10 +110,62 @@ impl RowBank {
         self.members().slot_of.iter().enumerate().all(|(e, s)| s.map(usize::from) == Some(e))
     }
 
-    /// The stacked blocks, while the experts run at the file's precision.
+    /// The activation of its experts' gates: whatever runs its blocks takes
+    /// it along.
+    #[must_use]
+    pub const fn act(&self) -> Activation {
+        self.act
+    }
+
+    /// The experts end to end, when they lie so.
+    #[must_use]
+    pub const fn packed(&self) -> Option<&Arc<PackedBank>> {
+        self.packed.as_ref()
+    }
+
+    /// Does it run a route made on its device ([`Self::launch`])?
+    #[must_use]
+    pub fn launches(&self) -> bool {
+        self.packed.is_some() || self.native().is_some()
+    }
+
+    /// `Σ w · expert(x)` over the experts `route` names, `k` weights and then
+    /// `k` ids a row of `x`: an id is what [`Self::table`] has for an expert,
+    /// less one, which in a [`Self::whole`] bank is the expert itself.
+    #[must_use]
+    pub fn launch(&self, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
+        if let Some(p) = &self.packed {
+            return Some(p.run(x, route));
+        }
+        let [g, u, d] = self.native()?;
+        super::kquant_gpu::moe_swiglu(g, u, d, self.act, x, route, k)
+    }
+
+    /// [`Self::table`] as the experts lie now.
+    fn table_now(&self) -> Tensor<2, Int> {
+        table_of(&self.members().slot_of, self.packed.is_some(), &self.device)
+    }
+
+    /// Start telling the device who is where; done when these are.
+    fn tell(&self) -> Vec<Tensor<1>> {
+        let mut done: Vec<_> = self.table.iter().map(|t| super::kquant_gpu::write_rows(t, self.table_now(), 0)).collect();
+        done.extend(self.packed.iter().map(|p| p.own(&self.members().slot_of)));
+        done
+    }
+
+    /// May expert `e` be written over the one in `slot`?
+    fn takes(&self, slot: usize, e: usize) -> bool {
+        match &self.packed {
+            Some(p) => p.exchanges() && p.fits(slot, e),
+            None => self.native().is_some(),
+        }
+    }
+
+    /// The stacked blocks, while the experts run at the file's precision and
+    /// the grouped kernels have their gates' activation.
     #[must_use]
     pub fn native(&self) -> Option<&[Arc<GpuBank>; 3]> {
-        self.banks.as_ref().filter(|_| self.members().slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
+        self.banks.as_ref().filter(|_| super::kquant_gpu::gates(self.act)).filter(|_| self.members().slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
     }
 }
 
@@ -182,9 +242,9 @@ fn lose<'a>(pool: &ExpertPool, lost: &mut Vec<usize>, rows: impl Iterator<Item =
     }
 }
 
-/// [`RowBank::table`] of `slot_of`.
-fn table_of(slot_of: &[Option<u16>], device: &Device) -> Tensor<2, Int> {
-    let v: Vec<u32> = slot_of.iter().map(|s| s.map_or(0, |s| u32::from(s) + 1)).collect();
+/// [`RowBank::table`] of `slot_of`, `packed`: of experts end to end.
+fn table_of(slot_of: &[Option<u16>], packed: bool, device: &Device) -> Tensor<2, Int> {
+    let v: Vec<u32> = (0u32..).zip(slot_of).map(|(e, s)| s.map_or(0, |s| if packed { e } else { u32::from(s) } + 1)).collect();
     let n = v.len();
     Tensor::from_data(TensorData::new(v, [1, n]), (device, DType::U32))
 }
@@ -228,13 +288,13 @@ fn race_prompt(t: &super::launch::Timer<'_>, device: &Device, arms: &[u32], what
 pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>]) -> Tensor<2> {
     use super::launch::Later;
     type Owned = Vec<(usize, (Vec<i32>, Vec<f32>))>;
-    fn run(arm: u32, slots: &[u32], banks: &[Arc<GpuBank>; 3], active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xt: &Tensor<2>) -> Tensor<2> {
+    fn run(arm: u32, slots: &[u32], banks: &[Arc<GpuBank>; 3], act: Activation, active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xt: &Tensor<2>) -> Tensor<2> {
         use super::tile_gpu::Cores;
         let grouped = Cores::of(arm).map(|cores| {
             let _s = crate::prof::scope("moe.tiles");
             let active: Vec<_> = slots.iter().copied().zip(active.iter().map(|a| a.1)).collect();
             let plan = super::moe_tiles_gpu::Plan::of(&active, xt.dims()[0], &xt.device());
-            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], &plan, cores)
+            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], act, &plan, cores)
         });
         grouped.flatten().unwrap_or_else(|| ExpertPool::run_each_resident(xt, active, execs))
     }
@@ -242,13 +302,14 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
     let Some((bank, banks, level, slots)) = bank.and_then(|b| Some((b, b.native()?, tiles_level(b), slots(b)?))).filter(|b| b.2 > 0) else {
         return ExpertPool::run_each_resident(xt, active, execs);
     };
+    let act = bank.act();
     // The arm that rounds most is what the switch's judge has to see.
     if crate::flex::switches::half_prefill_forced() {
-        return run(level, &slots, banks, active, execs, xt);
+        return run(level, &slots, banks, act, active, execs, xt);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
     let shape = prompt_shape("kq-moe-prefill-v3", bank, banks, xt.dims()[0], active.len(), level);
-    let now = |t: &super::launch::Timer<'_>| race_prompt(t, &bank.device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, banks, active, execs, xt));
+    let now = |t: &super::launch::Timer<'_>| race_prompt(t, &bank.device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, banks, act, active, execs, xt));
     let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &now, || {
         // A waiting race keeps no weight alive.
         let weak = (banks.each_ref().map(Arc::downgrade), execs.iter().map(Arc::downgrade).collect::<Vec<_>>());
@@ -264,44 +325,40 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
                 let execs = weak.1.iter().map(std::sync::Weak::upgrade).collect::<Option<Vec<_>>>()?;
                 let active: Vec<Routed<'_>> = active.iter().map(|(e, r)| (*e, r)).collect();
                 let xt = Tensor::ones(dims, (&device, crate::backend::float_dtype(&device)));
-                race_prompt(t, &device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, &banks, &active, &execs, &xt))
+                race_prompt(t, &device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, &banks, act, &active, &execs, &xt))
             }),
         }
     });
-    run(c[0], &slots, banks, active, execs, xt)
+    run(c[0], &slots, banks, act, active, execs, xt)
 }
 
 /// A prompt's tokens through a row that lies whole and in order on their
 /// card, routed there: the host reads nothing back. The rows each expert got
 /// come along ([`super::moe_tiles_gpu::Plan::counts`]). `None`: the row or
 /// the card is not of that kind, or the route by the host measured faster.
-fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(Tensor<2>, Tensor<1, Int>)> {
+fn prompt_on_card(bank: &Arc<RowBank>, choice: Choice<'_>, xt: &Tensor<2>) -> Option<(Tensor<2>, Tensor<1, Int>)> {
     use super::launch::{Later, Timer};
     use super::tile_gpu::Cores;
-    fn card(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool, cores: Cores) -> Option<(Tensor<2>, Tensor<1, Int>)> {
+    fn card(bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>, cores: Cores) -> Option<(Tensor<2>, Tensor<1, Int>)> {
         let [g, u, d] = bank.native()?;
         let plan = {
             let _s = crate::prof::scope("moe.route");
-            let logits = super::linear2(router, xt.clone());
-            let n = logits.dims()[1];
-            super::moe_tiles_gpu::route_plan(super::kquant_gpu::moe_route(logits, k, norm), n)
+            super::moe_tiles_gpu::route_plan(choice.on_card(xt), bank.len())
         };
         let _s = crate::prof::scope("moe.tiles");
-        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], &plan, cores)?, plan.counts()))
+        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], bank.act(), &plan, cores)?, plan.counts()))
     }
     /// The layer as the host routes it.
-    fn host(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
-        let logits = super::linear2(router, xt.clone());
-        let n = logits.dims()[1];
-        let routing = super::moe::route_logits(logits, n, k, norm);
+    fn host(bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>) -> Tensor<2> {
+        let routing = choice.read(xt, bank.len());
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
         let execs: Vec<_> = active.iter().map(|(e, _)| bank.get(*e).expect("the row is whole")).collect();
         prompt_rows(Some(bank), xt, &active, &execs)
     }
     /// Arm 0 routes on the host; the others are the tiles' levels.
-    fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(super::launch::Config, f64)> {
+    fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>) -> Option<(super::launch::Config, f64)> {
         race_prompt(t, &bank.device, arms, "a prompt's experts routed by the host, or on the card by tiles", &|a| {
-            Cores::of(a).and_then(|cores| card(bank, router, xt, k, norm, cores)).map_or_else(|| host(bank, router, xt, k, norm), |y| y.0)
+            Cores::of(a).and_then(|cores| card(bank, choice, xt, cores)).map_or_else(|| host(bank, choice, xt), |y| y.0)
         })
     }
     let level = tiles_level(bank);
@@ -311,12 +368,16 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
     let banks = bank.native()?;
     let [tokens, hidden] = xt.dims();
     if crate::flex::switches::half_prefill_forced() {
-        return card(bank, router, xt, k, norm, Cores::of(level)?);
+        return card(bank, choice, xt, Cores::of(level)?);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
-    let shape = prompt_shape("moe-prompt-route-v2", bank, banks, tokens, k, level);
-    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, router, xt, k, norm), || {
-        let (bank, router, device, arms) = (Arc::downgrade(bank), router.clone(), bank.device.clone(), arms.clone());
+    let k = choice.k();
+    // A made choice costs neither arm a router.
+    let kernel = if matches!(choice, Choice::Made(_)) { "moe-prompt-made-v1" } else { "moe-prompt-route-v2" };
+    let shape = prompt_shape(kernel, bank, banks, tokens, k, level);
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, choice, xt), || {
+        let router = if let Choice::Router { router, shares, .. } = choice { Some((router.clone(), shares)) } else { None };
+        let (bank, device, arms) = (Arc::downgrade(bank), bank.device.clone(), arms.clone());
         Later {
             bytes: (tokens * k * (3 * banks[0].out() + 3 * hidden) * 4) as u64,
             long: false,
@@ -331,11 +392,33 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
                     })
                     .collect();
                 let xt = Tensor::from_data(TensorData::new(v, [tokens, hidden]), (&device, crate::backend::float_dtype(&device)));
-                race(t, &arms, &bank, &router, &xt, k, norm)
+                let made = made_up(tokens, bank.len(), k, tokens, &device);
+                let choice = router.as_ref().map_or(Choice::Made(&made), |(router, shares)| Choice::Router { router, k, shares: *shares });
+                race(t, &arms, &bank, choice, &xt)
             }),
         }
     });
-    card(bank, router, xt, k, norm, Cores::of(c[0])?)
+    card(bank, choice, xt, Cores::of(c[0])?)
+}
+
+/// A choice for `rows` rows that no router made, spread over `n` experts: what
+/// a layer that follows another's is timed with.
+pub(crate) fn made_up(rows: usize, n: usize, k: usize, seed: usize, device: &Device) -> Tensor<2> {
+    let k = k.min(n);
+    let v: Vec<f32> = (0..rows)
+        .flat_map(|r| {
+            let from = seed.wrapping_add(r).wrapping_mul(2_654_435_761) >> 7;
+            let weight = 1.0 / mummu_num::f32_from_usize(k);
+            (0..k).map(move |_| weight).chain((0..k).map(move |s| mummu_num::f32_from_usize((from + s) % n)))
+        })
+        .collect();
+    Tensor::from_data(TensorData::new(v, [rows, 2 * k]), (device, DType::F32))
+}
+
+/// The activation `homes`, experts of one row, have in common.
+fn act_of(homes: &[Arc<dyn ExpertExec>]) -> Result<Activation, String> {
+    let act = homes.first().and_then(|h| h.act()).ok_or("an expert without a gate cannot be copied to a device")?;
+    if homes.iter().all(|h| h.act() == Some(act)) { Ok(act) } else { Err("experts of one row differ in their gates' activation".into()) }
 }
 
 /// One routed expert of a layer call: its index and `(rows, weights)`.
@@ -372,12 +455,19 @@ impl ExpertPool {
     /// activations and answers; expert by expert the rows are gathered too.
     #[must_use]
     pub fn prompt_batch(&self, layer: usize, k: usize, device: &Device) -> usize {
-        let (wide, hidden) = self.home(layer, 0).kquant_sites().map_or((0, 0), |s| s[0].shape());
+        let home = self.home(layer, 0);
+        let free = || self.prompt_room(device).map_or(0, |m| m / 2);
+        if let Some((row, _)) = home.packed() {
+            // Every unit there is, for each token, whoever it goes to.
+            let [units, hidden] = row.shape();
+            let token = 4 * (3 * units + 4 * hidden + 2 * k + self.routed_len(layer));
+            return usize::try_from(free() / token as u64).unwrap_or(usize::MAX);
+        }
+        let (wide, hidden) = home.kquant_sites().map_or((0, 0), |s| s[0].shape());
         let row = if crate::flex::switches::lossy_prefill() > 0 { 2 * (wide + hidden) } else { 4 * (3 * wide + 2 * hidden) };
         // The layer's own rows in and out, and the router's logits.
         let token = k * row + 4 * (4 * hidden + self.routed_len(layer));
-        let free = self.prompt_room(device).map_or(0, |m| m / 2);
-        usize::try_from(free / token.max(1) as u64).unwrap_or(usize::MAX)
+        usize::try_from(free() / token.max(1) as u64).unwrap_or(usize::MAX)
     }
 
     /// `layer`'s resident experts, if any.
@@ -386,10 +476,18 @@ impl ExpertPool {
         self.banks.get(layer)?.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// Device bytes one routed expert of `layer` takes on an accelerator.
+    /// Device bytes the routed experts of `layer` take on an accelerator, one
+    /// with another.
     #[must_use]
     pub fn unit_device_bytes(&self, layer: usize) -> u64 {
-        if self.row_len(layer) == 0 { 0 } else { self.home(layer, 0).device_bytes() }
+        let n = self.row_len(layer) as u64;
+        self.expert_device_bytes(layer).iter().sum::<u64>().checked_div(n).unwrap_or(0)
+    }
+
+    /// Device bytes of each routed expert of `layer`.
+    #[must_use]
+    pub fn expert_device_bytes(&self, layer: usize) -> Vec<u64> {
+        (0..self.row_len(layer)).map(|e| self.home(layer, e).device_bytes()).collect()
     }
 
     /// Put `experts` of `layer` on `device`, replacing whatever the row held
@@ -419,11 +517,16 @@ impl ExpertPool {
     /// ([`Self::set_resident`] is the way then).
     pub fn exchange(&self, layer: usize, experts: &[u16]) -> Option<u64> {
         let bank = self.bank(layer)?;
-        let table = bank.native().and(bank.table())?;
+        if bank.table().is_none() || !bank.launches() {
+            return None;
+        }
         let now = bank.experts();
         let leaving: Vec<u16> = now.iter().copied().filter(|e| !experts.contains(e)).collect();
         let arriving: Vec<u16> = experts.iter().copied().filter(|e| !now.contains(e)).collect();
         if experts.len() != now.len() || leaving.len() != arriving.len() || arriving.iter().any(|&e| usize::from(e) >= self.routed_len(layer)) {
+            return None;
+        }
+        if leaving.iter().zip(&arriving).any(|(&out, &e)| bank.slot(usize::from(out)).is_none_or(|s| !bank.takes(s, usize::from(e)))) {
             return None;
         }
         let device = bank.device.clone();
@@ -437,8 +540,7 @@ impl ExpertPool {
                 m.slot_of[usize::from(e)] = u16::try_from(slot).ok();
                 m.slots[slot] = x;
             }
-            let new = table_of(&bank.members().slot_of, &device);
-            done.push(super::kquant_gpu::write_rows(table, new, 0));
+            done.extend(bank.tell());
             Ok(())
         })();
         let landed = wrote.and_then(|()| confirmed(done));
@@ -447,7 +549,7 @@ impl ExpertPool {
             let _ = self.set_resident(layer, &[], &device);
             return None;
         }
-        Some(arriving.len() as u64 * self.unit_device_bytes(layer))
+        Some(arriving.iter().map(|&e| self.home(layer, usize::from(e)).device_bytes()).sum())
     }
 
     /// Let experts change places without waiting for their bytes. First
@@ -477,10 +579,13 @@ impl ExpertPool {
         // Who leaves, and the slot that is free then.
         let mut free: Vec<(Swap, u16, Arc<RowBank>)> = Vec::new();
         for s in swaps {
-            let Some(bank) = self.bank(s.row).filter(|b| b.native().is_some() && b.table().is_some()) else { continue };
+            let Some(bank) = self.bank(s.row).filter(|b| b.table().is_some()) else { continue };
             {
+                let fits: Vec<bool> = (0..bank.len()).map(|slot| bank.takes(slot, usize::from(s.into))).collect();
+                let fits = |slot: usize| fits.get(slot) == Some(&true);
                 let mut m = bank.members.write().unwrap_or_else(PoisonError::into_inner);
-                if m.slot_of.get(usize::from(s.into)) != Some(&None) {
+                let there = m.slot_of.get(usize::from(s.out)).copied().flatten();
+                if m.slot_of.get(usize::from(s.into)) != Some(&None) || !there.is_some_and(|slot| fits(usize::from(slot))) {
                     continue;
                 }
                 let Some(slot) = m.slot_of.get_mut(usize::from(s.out)).and_then(Option::take) else { continue };
@@ -492,7 +597,7 @@ impl ExpertPool {
         }
         // The device has to know before anything is written over, and before
         // the host leaves an expert to it.
-        let tables = touched.iter().filter_map(|(_, b)| Some(super::kquant_gpu::write_rows(b.table()?, table_of(&b.members().slot_of, &b.device), 0))).collect();
+        let tables = touched.iter().flat_map(|(_, b)| b.tell()).collect();
         if let Err(e) = confirmed(tables) {
             lose(self, &mut lost, touched.iter().map(|(l, b)| (*l, b)), &e);
             return (lost, None);
@@ -521,6 +626,10 @@ impl ExpertPool {
     /// gets says when it is there.
     fn start(&self, layer: usize, expert: usize, bank: &RowBank, slot: usize, done: &mut Vec<Tensor<1>>) -> Result<Arc<dyn ExpertExec>, String> {
         let home = self.home(layer, expert);
+        if let Some(p) = &bank.packed {
+            p.write(expert, slot, done)?;
+            return Ok(Arc::new(PackedCopy::new(Arc::clone(p), expert)));
+        }
         let (sites, banks) = (home.kquant_sites().ok_or("not native")?, bank.native().ok_or("not native")?);
         let mut guard = SiteGuard::default();
         let mut put = |p: usize| super::kquant::resident_at(&sites[p], &banks[p], slot, &bank.device, &mut guard).map(|(w, d)| {
@@ -528,7 +637,7 @@ impl ExpertPool {
             w
         });
         let (gate, up, down) = (put(0)?, put(1)?, put(2)?);
-        let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, bank.device.clone(), home.tier(), home.device_bytes());
+        let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: bank.act }, bank.device.clone(), home.tier(), home.device_bytes());
         x.sites = Arc::new(guard);
         Ok(Arc::new(x))
     }
@@ -544,8 +653,17 @@ impl ExpertPool {
         }
         let homes: Vec<Arc<dyn ExpertExec>> = experts.iter().map(|&e| self.home(layer, usize::from(e))).collect();
         let bytes = homes.iter().map(|h| h.device_bytes()).sum();
+        if let Some(row) = super::packed::row_of(&homes).filter(|_| super::packed_gpu::runs_on(device)) {
+            let which: Vec<usize> = experts.iter().map(|&e| usize::from(e)).collect();
+            let packed = Arc::new(PackedBank::upload(row, &which, device)?);
+            let slots = which.iter().map(|&e| Arc::new(PackedCopy::new(Arc::clone(&packed), e)) as Arc<dyn ExpertExec>).collect();
+            let table = crate::backend::persistent(device, || table_of(&slot_of, true, device));
+            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), packed: Some(packed), banks: None, act: row.act, bytes });
+        }
+        let gates = act_of(&homes);
         let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>().filter(|_| super::kquant::supported(device));
         if let Some(sites) = sites {
+            let act = gates?;
             // Every slot's sites, freed with the last executor.
             let mut guard = SiteGuard::default();
             let mut put = |p: usize| super::kquant::resident(&sites.iter().map(|s| Arc::clone(&s[p])).collect::<Vec<_>>(), device, &mut guard);
@@ -557,13 +675,13 @@ impl ExpertPool {
                 .zip(d)
                 .zip(&homes)
                 .map(|(((gate, up), down), h)| {
-                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
+                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act }, device.clone(), h.tier(), h.device_bytes());
                     x.sites = Arc::clone(&guard);
                     Arc::new(x) as Arc<dyn ExpertExec>
                 })
                 .collect();
-            let table = crate::backend::persistent(device, || table_of(&slot_of, device));
-            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), banks: Some([gb, ub, db]), bytes });
+            let table = crate::backend::persistent(device, || table_of(&slot_of, false, device));
+            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), packed: None, banks: Some([gb, ub, db]), act, bytes });
         }
         let slots = homes
             .iter()
@@ -574,7 +692,14 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Device::sync(device).map_err(|e| format!("the upload did not land: {e:?}"))?;
-        Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, bytes })
+        // Copies run themselves: a gate's activation only matters to the
+        // kernels of native banks, which experts without a gate never get.
+        let act = match gates {
+            Ok(a) => a,
+            Err(_) if homes.iter().all(|h| h.act().is_none()) => Activation::Silu,
+            Err(e) => return Err(e),
+        };
+        Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, packed: None, banks: None, act, bytes })
     }
 
     /// Copies of the experts `which` of `layer` on `device` for one batch of
@@ -586,6 +711,7 @@ impl ExpertPool {
             return None;
         }
         let homes: Vec<Arc<dyn ExpertExec>> = which.iter().map(|&e| self.home(layer, e)).collect();
+        let act = act_of(&homes).ok()?;
         let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>()?;
         if !sites.iter().flatten().all(|s| s.is_native()) {
             return None;
@@ -613,12 +739,12 @@ impl ExpertPool {
             let mut slots = Vec::with_capacity(part.len());
             for (((((e, h), _), gate), up), down) in part.iter().zip(g).zip(u).zip(d) {
                 slot_of[*e] = u16::try_from(slots.len()).ok();
-                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act }, device.clone(), h.tier(), h.device_bytes());
                 x.sites = Arc::clone(&guard);
                 slots.push(Arc::new(x) as Arc<dyn ExpertExec>);
             }
             let bytes = part.iter().map(|((_, h), _)| h.device_bytes()).sum();
-            Some(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: Some([gb, ub, db]), bytes })
+            Some(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, packed: None, banks: Some([gb, ub, db]), act, bytes })
         }))
     }
 
@@ -644,9 +770,15 @@ impl ExpertPool {
 
     /// [`prompt_on_card`] for `layer`, its use of the row noted for
     /// [`Self::take_uses`].
-    pub(super) fn run_prompt_on_card(&self, layer: usize, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<Tensor<2>> {
+    pub(super) fn run_prompt_on_card(&self, layer: usize, choice: Choice<'_>, xt: &Tensor<2>) -> Option<Tensor<2>> {
         let bank = self.bank(layer)?;
-        let (y, counts) = prompt_on_card(&bank, router, xt, k, norm)?;
+        let (y, counts) = match bank.packed() {
+            Some(p) if bank.whole() && bank.device == xt.device() => {
+                let route = choice.on_card(xt);
+                (p.run(xt.clone(), &route), super::moe_tiles_gpu::route_plan(route, bank.len()).counts())
+            }
+            _ => prompt_on_card(&bank, choice, xt)?,
+        };
         let mut seen = self.card_uses.lock().unwrap_or_else(PoisonError::into_inner);
         let tokens = xt.dims()[0] as u64;
         // One small buffer per row, however many prompts pass before somebody
@@ -687,6 +819,11 @@ impl ExpertPool {
         }
         let x = crate::backend::move_to(xt.clone(), &bank.device);
         let [bt, _] = x.dims();
+        if let Some(p) = &bank.packed {
+            let y = p.run(x, &route_of(&here, bt, &bank.device));
+            bank.device.flush();
+            return Some(y);
+        }
         let y = match bank.native() {
             // One token: one grouped launch over a host-made route whose
             // ids are slots. `k` stays the layer's own, so every step uses
@@ -699,7 +836,7 @@ impl ExpertPool {
                     route[k + i] = mummu_num::f32_from_usize(bank.slot(*e).expect("resident"));
                 }
                 let route = Tensor::<2>::from_data(TensorData::new(route, [1, 2 * k]), (&bank.device, burn::tensor::DType::F32));
-                super::kquant_gpu::moe_swiglu(g, u, d, x.clone(), &route, k)
+                super::kquant_gpu::moe_swiglu(g, u, d, bank.act(), x.clone(), &route, k)
             }
             _ => None,
         };
@@ -864,13 +1001,14 @@ mod tests {
         let xt = fill(tokens, hidden, 37) / 20.0;
         let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
 
+        let choice = Choice::Router { router: &router, k, shares: crate::nn::Shares::Renormalized };
         let routing = crate::nn::moe::softmax_route(&router, xt.clone(), n, k, true);
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
         let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
         let want = read(ExpertPool::run_each_resident(&xt, &active, &execs));
         let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
         let uses: Vec<u64> = routing.per_expert.iter().map(|r| r.0.len() as u64).collect();
-        assert!(pool.run_prompt_on_card(0, &router, &xt, k, true).is_none(), "tiles round, and nobody allowed it");
+        assert!(pool.run_prompt_on_card(0, choice, &xt).is_none(), "tiles round, and nobody allowed it");
         let _ = pool.take_uses();
 
         let p = Arc::new(crate::flex::switches::Profile::default());
@@ -881,7 +1019,7 @@ mod tests {
                 let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(peak > 0.0 && worst <= 4e-3 * peak, "{what}: {worst} of {peak}");
             };
-            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, &router, &xt, k, true));
+            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, choice, &xt));
             for _ in 0..2 {
                 close(read(judged().expect("a whole row of tiles")), "routed on the card");
             }
@@ -891,7 +1029,7 @@ mod tests {
             close(read(crate::flex::switches::judged(|| pool.run_layer(0, xt.clone(), &routing))), "routed by the host");
             assert_eq!(pool.take_uses().0[0], uses);
             // Whichever wins the race.
-            let y = pool.run_routed_device(0, &router, xt.clone(), k, true, false, &|x| pool.run_layer(0, x, &routing));
+            let y = pool.run_routed_device(0, choice, xt.clone(), false, &|x| pool.run_layer(0, x, &routing));
             close(read(y), "raced");
         });
     }

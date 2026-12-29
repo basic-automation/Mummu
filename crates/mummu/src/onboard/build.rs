@@ -9,9 +9,9 @@ use burn::module::Param;
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 use burn::tensor::Tensor;
 
-use super::features::{Attention, CROSS_NORM, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
-use super::ir::{AttnKind, Block, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, Routed, Slot, StateKind, Tag};
-use super::weights::Weights;
+use super::features::{Attention, CROSS_NORM, Chosen, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
+use super::ir::{AttnKind, Block, By, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, RouteLayer, Routed, Router, Slot, StateKind, Tag};
+use super::weights::{End, Weights};
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
@@ -56,7 +56,11 @@ enum Mix {
 #[derive(Clone)]
 enum Ffn {
     Tower { up: Linear, down: Linear, act: Activation },
-    Routed { router: Linear, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Param<Tensor<1>>> },
+    /// `router`: none in a layer that runs what another chose. `bias`: added
+    /// to its output whichever experts ran (experts without a gate).
+    /// `plain`: the expert without a gate every token runs, beside experts
+    /// without one.
+    Routed { router: Option<Router>, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Tensor<1>>, plain: Option<Arc<dyn crate::nn::ExpertExec>> },
 }
 
 #[derive(Clone)]
@@ -121,13 +125,23 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    fn mlp(&mut self, l: usize, suffix: &str) -> Result<SwiGluMlp, String> {
-        Ok(SwiGluMlp {
-            gate_proj: self.linear(&format!("blk.{l}.ffn_gate{suffix}.weight"))?,
-            up_proj: self.linear(&format!("blk.{l}.ffn_up{suffix}.weight"))?,
-            down_proj: self.linear(&format!("blk.{l}.ffn_down{suffix}.weight"))?,
-            act: Activation::Silu,
-        })
+    /// The expert of `width` units every token of layer `l` runs, stored as
+    /// the ones it is routed to: `ffn_{gate,up,down}_shexp`.
+    fn plain_shared(&mut self, l: usize, width: usize, of: End) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
+        let one = self.src.packed_experts(l, "shexp", &[width], of)?;
+        one.into_iter().next().ok_or_else(|| format!("blk.{l} has no shared expert"))
+    }
+
+    /// The gated part every token runs, its down matrix rounded up to whole
+    /// blocks of units: the other two get as many, the last ones zeros.
+    fn shared(&mut self, l: usize, width: usize, act: Activation) -> Result<SwiGluMlp, String> {
+        let wide = self.x.shared_columns(l, width);
+        let mut filled = |p: &str| {
+            let name = format!("blk.{l}.ffn_{p}_shexp.weight");
+            if wide == width { self.src.matrix(&name) } else { self.src.matrix_filled(&name, wide) }
+        };
+        let (gate, up) = (filled("gate")?, filled("up")?);
+        Ok(SwiGluMlp { gate_proj: Linear { weight: gate, bias: None }, up_proj: Linear { weight: up, bias: None }, down_proj: self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?, act })
     }
 
     fn streams(&mut self, prefix: &str, inject: bool) -> Result<HyperConnection, String> {
@@ -202,17 +216,22 @@ impl Reader<'_> {
     }
 
     /// The router of layer `l`, once it is known to choose.
-    fn router(&mut self, l: usize, biased: bool, experts: usize, top_k: usize) -> Result<Linear, String> {
+    /// `own_bias`: the router has a bias of its own on its scores
+    /// (`ffn_gate_inp.bias`).
+    fn router(&mut self, l: usize, biased: bool, own_bias: bool, experts: usize, top_k: usize) -> Result<Linear, String> {
         let name = format!("blk.{l}.ffn_gate_inp.weight");
         let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
         let bias = biased.then(|| self.src.vector(&format!("blk.{l}.exp_probs_b.bias")).and_then(host)).transpose()?;
         super::mixture::check_router(&self.src.whose(), l, &self.src.router(&name)?, bias.as_deref(), experts, top_k)?;
-        self.linear(&name)
+        self.biased(&format!("blk.{l}.ffn_gate_inp"), own_bias)
     }
 
     fn parts(&mut self, l: usize, layer: &Layer) -> Result<Parts, String> {
         let b = |f: &str| format!("blk.{l}.{f}");
         let e = self.x.hidden;
+        // A layer whose experts lie end to end has what every token runs
+        // stored the same way, and runs it by the same kernels.
+        let packed = self.x.expert_widths.get(l).is_some_and(|w| !w.is_empty());
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
@@ -235,13 +254,30 @@ impl Reader<'_> {
         let ffn = match layer.ffn {
             FeedForward::Tower { act, bias, .. } if self.x.given => Ffn::Tower { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act },
             FeedForward::Tower { .. } | FeedForward::Unrouted { .. } => return Err(format!("blk.{l} has no router")),
-            FeedForward::Routed { shared, route, experts, top_k, .. } => Ffn::Routed {
-                router: self.router(l, route.biased, experts, top_k)?,
+            FeedForward::Routed { shared, by, experts, top_k, act, ungated, .. } => Ffn::Routed {
+                router: match by {
+                    Chosen::Router(route) => Some(Router {
+                        linear: self.router(l, route.biased, ungated.is_some_and(|u| u.router_bias), experts, top_k)?,
+                        gate: Gate {
+                            score: route.score,
+                            renormalize: route.renormalize,
+                            bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
+                            weighted: route.weighted,
+                        },
+                    }),
+                    Chosen::Block { .. } => None,
+                },
                 shared: shared
                     .iter()
-                    .map(|x| Ok::<_, String>((self.mlp(l, "_shexp")?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
+                    .filter(|x| ungated.is_none() && !(packed && !x.gated))
+                    .map(|x| Ok::<_, String>((self.shared(l, x.width, act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
                     .collect::<Result<_, _>>()?,
-                bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
+                bias: ungated.filter(|u| u.down_bias).map(|_| self.src.vector(&b("ffn_down.bias"))).transpose()?,
+                plain: match (ungated, shared) {
+                    (Some(u), Some(x)) => Some(self.plain_shared(l, x.width, End { act, gated: false, bias: u.shared_bias })?),
+                    (None, Some(x)) if packed && !x.gated => Some(self.plain_shared(l, x.width, End { act, gated: true, bias: false })?),
+                    _ => None,
+                },
             },
         };
         let ngram = layer
@@ -286,6 +322,10 @@ struct Slots {
 /// Where every layer's own rows wait for it (a plain residual uses the first
 /// two slots).
 const SIDE: Slot = 2;
+
+/// Where the choice of experts of a block of layers waits for them, behind
+/// every slot of either residual.
+const ROUTE: Slot = 4;
 
 /// A graph being written.
 struct Write<'a> {
@@ -412,7 +452,18 @@ impl<'a> Write<'a> {
         self.enter(&p.around, 1, li);
         let (mut from, last) = (self.read(), ffn.len() - 1);
         for (i, block) in ffn.into_iter().enumerate() {
-            self.push(block, &[from], s.out, || Tag::new(if i == last { format!("ffn_out-{li}") } else { String::new() }));
+            let follows = match &block {
+                // It stays there for the rest of the block, whose layers all
+                // read what goes into them beside it.
+                Block::Route(_) => {
+                    self.quiet(block, &[from], ROUTE);
+                    continue;
+                }
+                Block::Experts(e) => matches!(e.routed.by, By::Block { .. }),
+                _ => false,
+            };
+            let inputs = [from, ROUTE];
+            self.push(block, &inputs[..1 + usize::from(follows)], s.out, || Tag::new(if i == last { format!("ffn_out-{li}") } else { String::new() }));
             from = s.out;
         }
         self.leave(&p.around, 1, li);
@@ -676,7 +727,8 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
 
 /// The nodes of a layer's feed-forward part.
 enum Fed {
-    Experts(ExpertLayer),
+    /// `route`: the choice this layer makes first, for its block.
+    Experts { layer: ExpertLayer, route: Option<RouteLayer> },
     Tower { up: Linear, down: Linear, act: Activation },
 }
 
@@ -684,7 +736,7 @@ impl Fed {
     fn blocks(&self) -> Vec<Block> {
         let linear = |l: &Linear| Block::Linear(super::layers::linear(l.clone(), super::layers::EXPERTS));
         match self {
-            Self::Experts(e) => vec![Block::Experts(e.clone())],
+            Self::Experts { layer, route } => route.clone().map(Block::Route).into_iter().chain([Block::Experts(layer.clone())]).collect(),
             Self::Tower { up, down, act } => vec![linear(up), Block::Act(*act), linear(down)],
         }
     }
@@ -699,26 +751,59 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         None => None,
         Some(&n) if experts.iter().any(|&m| m != n) => return Err(format!("routed layers of {experts:?} experts: one count is implemented (not {n} beside others)")),
         Some(&n) => {
-            let rows = src.experts(&routed, n)?;
+            let mut acts = x.blocks().filter_map(|(_, l)| if let FeedForward::Routed { act, .. } = l.ffn { Some(act) } else { None });
+            let act = acts.next().ok_or("a routed layer")?;
+            if acts.any(|a| a != act) {
+                return Err("routed layers with different activations: one is implemented".into());
+            }
+            // Experts end to end are the units of their layer's matrices, cut
+            // at their widths; the others come from banks.
+            let widths = |l: usize| x.expert_widths.get(l).filter(|w| !w.is_empty());
+            let stacked: Vec<usize> = routed.iter().copied().filter(|&l| widths(l).is_none()).collect();
+            let mut banks = if stacked.is_empty() { Vec::new() } else { src.experts(&stacked, n, act)? }.into_iter();
+            let mut rows = Vec::with_capacity(routed.len());
+            for &l in &routed {
+                let plain = x.blocks().nth(l).and_then(|(_, f)| if let FeedForward::Routed { ungated, .. } = f.ffn { ungated } else { None });
+                if let Some(widths) = widths(l) {
+                    rows.push(src.packed_experts(l, "exps", widths, End { act, gated: plain.is_none(), bias: plain.is_some_and(|u| u.up_bias) })?);
+                } else if plain.is_some() {
+                    return Err(format!("blk.{l}'s experts have no widths"));
+                } else {
+                    rows.push(banks.next().ok_or("a row a routed layer")?);
+                }
+            }
             let shared = routed.iter().map(|&l| if let Ffn::Routed { shared, .. } = &parts[l].ffn { shared.clone() } else { Vec::new() }).collect();
-            Some(Arc::new(super::moe::with_shared(rows, shared)))
+            let pool = super::moe::with_shared(rows, shared);
+            for (row, &l) in routed.iter().enumerate() {
+                if let Ffn::Routed { bias, plain, .. } = &parts[l].ffn {
+                    pool.set_bias(row, bias.clone());
+                    pool.set_plain_always(row, plain.iter().cloned().collect());
+                }
+            }
+            Some(Arc::new(pool))
         }
     };
+    let row = |l: usize| routed.iter().position(|&r| r == l).ok_or_else(|| format!("blk.{l} routes nothing"));
+    let leads = |l: usize| x.blocks().any(|(_, f)| matches!(f.ffn, FeedForward::Routed { by: Chosen::Block { leader }, .. } if leader == l));
     parts
         .iter()
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
             (Ffn::Tower { up, down, act }, _) => Ok(Fed::Tower { up: up.clone(), down: down.clone(), act: *act }),
-            (Ffn::Routed { router, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Fed::Experts(ExpertLayer {
-                pool: Arc::clone(pool.as_ref().ok_or("routed layers have a pool")?),
-                layer: routed.iter().position(|&r| r == l).ok_or("a routed layer")?,
-                routed: Routed {
-                    router: router.clone(),
-                    n_experts: experts,
-                    top_k,
-                    route: Gate { score: route.score, renormalize: route.renormalize, bias: bias.clone() },
-                },
-            })),
+            (Ffn::Routed { router, .. }, FeedForward::Routed { experts: n_experts, top_k, by, .. }) => {
+                let pool = pool.as_ref().ok_or("routed layers have a pool")?;
+                let (by, route) = match (by, router) {
+                    (Chosen::Block { leader }, None) => (By::Block { leader: row(leader)? }, None),
+                    // Its own layer runs the choice like the ones behind it.
+                    (Chosen::Router(_), Some(r)) if leads(l) => {
+                        let route = RouteLayer { pool: Arc::clone(pool), layer: row(l)?, router: r.clone(), n_experts, top_k };
+                        (By::Block { leader: row(l)? }, Some(route))
+                    }
+                    (Chosen::Router(_), Some(r)) => (By::Router(r.clone()), None),
+                    _ => return Err("parts follow the layer's features".into()),
+                };
+                Ok(Fed::Experts { layer: ExpertLayer { pool: Arc::clone(pool), layer: row(l)?, routed: Routed { n_experts, top_k, by } }, route })
+            }
             _ => Err("parts follow the layer's features".into()),
         })
         .collect()

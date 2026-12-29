@@ -107,7 +107,7 @@ pub fn byte_level(path: &Path) -> Result<Vec<(String, GgufValue)>, String> {
 /// The checkpoint cannot be read, `group` does not fit it, or `out` cannot be written.
 pub fn write(dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Result<(), String> {
     let kind = super::kind(dir)?;
-    let f = crate::onboard::hf::open(dir, false).map_err(|e| e.to_string())?;
+    let f = crate::onboard::hf::open_dense_source(dir).map_err(|e| e.to_string())?;
     let rows = f.tensor("token_embd.weight").map(|t| t.dims[1] as usize).ok_or("no token_embd.weight")?;
     let mut extra = super::search_meta(dir, kind)?;
     extra.extend(byte_level(&dir.join("tokenizer.json"))?);

@@ -793,6 +793,9 @@ fn template(arch: Architecture) -> Result<Template, String> {
         Architecture::Qwen3Rerank => {
             return Err("a reranker — not chat-servable (use /v1/rerank)".into());
         }
+        Architecture::Transcriber | Architecture::Speaker => {
+            return Err("a voice model — not chat-servable (this server has no endpoint for speech)".into());
+        }
     })
 }
 
@@ -806,6 +809,10 @@ pub fn not_chat_servable(spec: &ModelSpec) -> String {
         ),
         mummu::registry::Task::Rerank => format!(
             "{} is a reranker — not chat-servable; use /v1/rerank",
+            spec.name
+        ),
+        mummu::registry::Task::Transcribe | mummu::registry::Task::Speak => format!(
+            "{} is a voice model — not chat-servable; this server has no endpoint for speech",
             spec.name
         ),
         mummu::registry::Task::Generate => format!("{} is a chat model", spec.name),
@@ -2869,6 +2876,7 @@ mod plan_fit_tests {
             format: WeightFormat::Gguf {
                 file: "missing.gguf".into(),
             },
+            files: Vec::new(),
             disk_bytes_estimate: 0,
             file: None,
         };

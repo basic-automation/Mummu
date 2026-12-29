@@ -1,14 +1,16 @@
 //! Kokoro-82M parity gate vs the **fp32 PyTorch reference** (`hexgrad/kokoro`
-//! `KModel.forward_with_tokens`, same `kokoro-v1_0.pth`), vocoder noise off
+//! `KModel.forward_with_tokens` on `kokoro-v1_0.pth`), vocoder noise off
 //! on both sides (`torch.rand`/`randn_like` → 0 in the reference; `noise_seed:
-//! None` here).
+//! None` here). Mummu runs Kokoro only from its converted file of experts
+//! (`MUMMU_KOKORO_MOE`: the converter's `model.gguf`, or its directory;
+//! `convert-kokoro-write`), every expert on.
 //!
 //! Golden files come from `tools/kokoro_reference.py` (one `s{i}.dur.i32` and
 //! `s{i}.pcm.f32` per line of `ids.txt`, Tang's own phoneme ids). Ignored by
 //! default; run with
 //!
 //! ```text
-//! MUMMU_KOKORO_PTH=path/to/kokoro-v1_0.pth \
+//! MUMMU_KOKORO_MOE=path/to/converted/model.gguf \
 //! MUMMU_KOKORO_GOLDEN=path/to/golden \
 //! MUMMU_KOKORO_VOICE=path/to/af_heart.f32 \
 //!   cargo test -p mummu --release --test parity_kokoro -- --ignored --nocapture
@@ -18,14 +20,32 @@
 //! for full precision. `MUMMU_KOKORO_GPU=1` runs on wgpu, `MUMMU_KOKORO_STREAM=N`
 //! runs [`Kokoro::synth_stream`] with an `N`-step first window.
 //!
-//! Gate: durations **identical** on every sentence, and the audio
-//! **intelligible**: with a Whisper checkpoint ([`mummu::eval::asr`]) the
-//! mean WER, CER and forced NLL over the sentences
-//! ([`mummu::eval::speech_score`], against the reference audio's own
-//! transcript) may each rise at most their margin
-//! ([`mummu::eval::speech_rise`] ≤ 1); without one, [`mummu::auto::Output::acceptable`] (log-spectral
-//! distance ≤ 2 dB). SNR, max|Δ| and spectral convergence
-//! against the reference are printed as diagnostics only.
+//! Gate: durations **identical** on every sentence; with `MUMMU_AUTO=off`
+//! (plain floats, the teacher's arithmetic) the samples' mean SNR against
+//! the reference over the sentences no worse than the original teacher's
+//! (one dB value a sentence, a line each, in `MUMMU_KOKORO_TEACHER_SNR` or
+//! else `teacher-snr.txt` beside the model file), to within
+//! `MUMMU_KOKORO_SNR_WITHIN` dB (0.3). Why the mean, and why 0.3 dB: a
+//! split adds the same products in another order, and the vocoder
+//! amplifies that rounding into the pitch and phase: one sentence's SNR
+//! swings by up to ±0.9 dB either way with the weights rebuilt exactly.
+//! Measured: five random unit orders of the same weights, every expert on
+//! (converter commit 3ff414e7, files in scratch/kokoro-random), give mean
+//! SNRs of 33.32, 33.63, 33.44, 33.48 and 33.66 dB against the teacher's
+//! 33.52, so summation order alone moves the mean by −0.20 to +0.14 dB.
+//! The bar sits just outside that spread. (The 498-sentence grouping:
+//! 33.36 dB, −0.16, inside it.) The user's rule for Kokoro
+//! is what Whisper hears: its mean WER against the expected text is a hard
+//! gate, never above the reference audio's (0 % on the golden sentences);
+//! and the audio
+//! **intelligible**: by a converted Whisper ([`mummu::eval::asr`],
+//! `MUMMU_WHISPER_DIR`; required) the mean WER, CER and forced NLL over
+//! the sentences ([`mummu::eval::speech_score`], against the input text in
+//! the golden directory's `text.txt`, a line a sentence, or else the
+//! reference audio's own transcript) may each rise at most their margin
+//! ([`mummu::eval::speech_rise`] ≤ 1). Under auto (lossy settings it judged by ear), SNR,
+//! max|Δ| and spectral convergence against the reference are printed as
+//! diagnostics only.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
@@ -71,6 +91,26 @@ fn env(k: &str) -> PathBuf {
     std::env::var_os(k).map_or_else(|| panic!("set {k}"), PathBuf::from)
 }
 
+/// The converted file of experts (`MUMMU_KOKORO_MOE`).
+fn model_path() -> PathBuf {
+    env("MUMMU_KOKORO_MOE")
+}
+
+/// The original teacher's SNR against the reference, per sentence: one dB
+/// value a line of `MUMMU_KOKORO_TEACHER_SNR`, or of `teacher-snr.txt`
+/// beside the model file.
+fn teacher_snr() -> Vec<f64> {
+    let model = model_path();
+    let beside = if model.is_dir() { model.join("teacher-snr.txt") } else { model.with_file_name("teacher-snr.txt") };
+    let path = std::env::var_os("MUMMU_KOKORO_TEACHER_SNR").map_or(beside, PathBuf::from);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (the teacher's SNR a sentence: MUMMU_KOKORO_TEACHER_SNR)", path.display()))
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.trim().parse().unwrap_or_else(|_| panic!("{}: '{l}' is not a dB value", path.display())))
+        .collect()
+}
+
 fn read<T: Copy>(p: &std::path::Path, f: fn([u8; 4]) -> T) -> Vec<T> {
     std::fs::read(p)
         .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
@@ -80,23 +120,30 @@ fn read<T: Copy>(p: &std::path::Path, f: fn([u8; 4]) -> T) -> Vec<T> {
 }
 
 #[test]
-#[ignore = "needs kokoro-v1_0.pth + golden files"]
+#[ignore = "needs the converted Kokoro file + golden files"]
 fn kokoro_matches_pytorch_fp32() {
     let device = if std::env::var_os("MUMMU_KOKORO_GPU").is_some() {
         mummu::backend::gpu_device()
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device)).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &device)).expect("load");
     // Mummu's own choice (`mummu::auto`); `MUMMU_AUTO=off` for the plain
     // fp32 diagnostic. Compared before the output stage (it changes the
     // level) and on the default vocoder: the fine-tuned variant is a
     // different (fine-tuned) waveform, not a reproduction.
     model.set_post_processing(false);
-    model.set_vocoder_variant(false).expect("default vocoder");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
+    let plain = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    let (teacher, within) = if plain {
+        (teacher_snr(), std::env::var("MUMMU_KOKORO_SNR_WITHIN").map_or(0.3, |v| v.parse().expect("MUMMU_KOKORO_SNR_WITHIN dB")))
+    } else {
+        (Vec::new(), 0.0)
+    };
+    let mut snrs: Vec<(f64, f64)> = Vec::new();
+    let texts: Vec<String> = std::fs::read_to_string(golden.join("text.txt")).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
     let mut scores: Vec<(mummu::eval::SpeechScore, mummu::eval::SpeechScore)> = Vec::new();
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
@@ -135,18 +182,29 @@ fn kokoro_matches_pytorch_fp32() {
             ids.len(),
             got_dur.iter().sum::<i32>()
         );
+        if plain {
+            let want = *teacher.get(i).unwrap_or_else(|| panic!("no teacher SNR for sentence {i}"));
+            println!("sentence {i}: SNR {snr:.2} dB, the teacher's {want:.2} dB");
+            snrs.push((snr, want));
+        }
         let rate = mummu::models::kokoro::SAMPLE_RATE;
         let lsd = mummu::auto::log_spectral_distance(&out.pcm, &want, rate);
         println!("sentence {i}: log-spectral distance {lsd:.2} dB");
-        // Intelligibility when Whisper is available: the expected text is
-        // the reference audio's own transcript; Mummu's output is scored
+        // Intelligibility, by Whisper (required: its WER is the hard gate).
+        // The expected text is the sentence's input text (a line of
+        // `text.txt` in the golden directory) when there is one, else the
+        // reference audio's own transcript; Mummu's output is scored
         // against the reference clip ([`mummu::eval::speech_score`]: WER,
-        // CER, and the ASR's surprise at the reference transcript).
-        if let Some(w) = mummu::eval::asr() {
-            let heard = mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference");
+        // CER, and the ASR's surprise at the expected text).
+        {
+            let w = mummu::eval::asr().expect("a converted Whisper (MUMMU_WHISPER_DIR): its WER is the gate");
+            let heard = match texts.get(i) {
+                Some(t) => t.clone(),
+                None => mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference"),
+            };
             let got = mummu::eval::speech_score(&w, &out.pcm, &want, rate, &heard).expect("score output");
             let base = mummu::eval::speech_score(&w, &want, &want, rate, &heard).expect("score reference");
-            println!("sentence {i}: reference heard {heard:?}");
+            println!("sentence {i}: expected {heard:?}");
             println!(
                 "sentence {i}: mummu heard     {:?}  WER {:.1} % CER {:.1} % NLL {:.3} (reference NLL {:.3})",
                 got.heard,
@@ -156,11 +214,13 @@ fn kokoro_matches_pytorch_fp32() {
                 base.nll
             );
             scores.push((got, base));
-            continue;
         }
-        let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate, text: None };
-        let base = mummu::auto::Output::Audio { pcm: want.clone(), rate, text: None };
-        assert!(got.acceptable(&base), "sentence {i}: audio not acceptable (LSD {lsd:.2} dB)");
+    }
+    if plain {
+        let n = snrs.len() as f64;
+        let (got, want) = snrs.iter().fold((0.0, 0.0), |(a, b), (g, w)| (a + g / n, b + w / n));
+        println!("mean SNR over {} sentences: {got:.2} dB, the teacher's {want:.2} dB", snrs.len());
+        assert!(got >= want - within, "mean SNR {got:.2} dB, worse than the teacher's {want:.2} dB by more than {within} dB");
     }
     if !scores.is_empty() {
         // Gate on the means: one sentence's score is too noisy to judge.
@@ -185,24 +245,33 @@ fn kokoro_matches_pytorch_fp32() {
             base.cer * 100.0,
             base.nll
         );
+        // The hard gate: words Whisper gets wrong, no more than in the
+        // reference audio.
+        assert!(got.wer <= base.wer + 1e-9, "Whisper's mean WER {:.1} % is above the reference audio's {:.1} %", got.wer * 100.0, base.wer * 100.0);
         assert!(d <= 1.0, "speech less intelligible than the reference (distance {d:.2} > 1)");
     }
 }
 
 /// Every layer runs on the shared expert path; with every expert active the
 /// pool runs each layer's grouped executor. Here the same model runs again
-/// with each expert on its own ([`mummu::nn::set_experts_only`]). Experts
-/// are views run by the layer's own grouped executor, so the two are the
-/// same samples, bit for bit.
+/// with each expert on its own ([`mummu::nn::set_experts_only`]). A conv's
+/// experts are views run by the layer's own grouped executor; the text
+/// encoder's feed-forward experts are summed, one by one instead of in one
+/// product, which adds the floats in another order: a layer's outputs move by
+/// 3 to 7 parts in ten million (`one_range_rounds_as_its_experts_do` holds
+/// that bar, where the rounding is made). The vocoder makes far more of it.
+/// Measured 2026-12-28 on the three sentences: one product against one by one
+/// 42.0, 32.3 and 42.4 dB; one by one against the same added in reverse, so
+/// rounding and nothing else, 42.4, 37.2 and 35.3 dB. The bar is 4 dB under
+/// the least of the six: what moves the sound more is no rounding.
 #[test]
-#[ignore = "needs kokoro-v1_0.pth + golden files"]
+#[ignore = "needs the converted Kokoro file + golden files"]
 fn kokoro_experts_alone_match_grouped() {
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &mummu::backend::cpu_device())).expect("load");
     // As in `kokoro_matches_pytorch_fp32`: before the output stage (it
     // changes the level, which would swamp the SNR) and on the default
     // vocoder (the fine-tuned variant is a different waveform).
     model.set_post_processing(false);
-    model.set_vocoder_variant(false).expect("default vocoder");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
@@ -223,6 +292,6 @@ fn kokoro_experts_alone_match_grouped() {
         assert_eq!(a.durations, b.durations, "sentence {i}: durations");
         let (sa, sb, sab) = (snr(&a.pcm, &want), snr(&b.pcm, &want), snr(&b.pcm, &a.pcm));
         println!("sentence {i}: vs reference: grouped {sa:.1} dB, experts alone {sb:.1} dB; experts vs grouped {sab:.1} dB");
-        assert!(a.pcm == b.pcm, "sentence {i}: experts alone ({sb:.1} dB) vs grouped ({sa:.1} dB) are not the same samples");
+        assert!(sab >= 28.0, "sentence {i}: experts alone ({sb:.1} dB) vs grouped ({sa:.1} dB): {sab:.1} dB apart, more than rounding");
     }
 }

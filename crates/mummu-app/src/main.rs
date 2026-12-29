@@ -3,6 +3,9 @@
 // (adapter inventory, device policy, listening addresses) stay visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
+// Whether a loaded model may go to another thread is asked through all of its
+// types, down to the backend's: as deep as mummu itself needs.
+#![recursion_limit = "512"]
 
 //! mummu-app — the Windows desktop shell around `mummu-serve`.
 //!

@@ -3,8 +3,11 @@
 //!
 //! ```text
 //! MUMMU_CACHE_DIR=<dir> known-tunes lm <model.gguf> [--take tunes.json] [--give out.json] [--tune]
-//! MUMMU_CACHE_DIR=<dir> known-tunes kokoro <kokoro-v1_0.pth> <ids.txt> <voice.f32> [...]
-//! MUMMU_CACHE_DIR=<dir> known-tunes card <kokoro-v1_0.pth> <ids.txt> <voice.f32> | <model.gguf>  [--take ..] [--give ..]
+//! MUMMU_CACHE_DIR=<dir> known-tunes kokoro <kokoro experts .gguf or its dir> <ids.txt> <voice.f32> [...]
+//! MUMMU_CACHE_DIR=<dir> known-tunes card <kokoro experts .gguf or its dir> <ids.txt> <voice.f32> | <model.gguf>  [--take ..] [--give ..]
+//!
+//! Kokoro loads only from its converted file of experts: tunes shipped for
+//! the dense `kokoro-v1_0.pth` are under another weights id and do not match.
 //! ```
 //!
 //! `card`: on CUDA, with the compiled kernels in the file as well. Prints the time to the first token (or sentence) from the start of the

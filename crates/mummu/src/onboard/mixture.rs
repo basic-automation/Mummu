@@ -2,10 +2,12 @@
 //! passes it, a file's header in [`Features::of`] and a pack's manifest in
 //! [`crate::disk`], before a weight is read.
 //!
-//! Every layer, a draft layer too, needs a router that picks at most half of
-//! its experts for each token, and what it picks must be at least as wide as
-//! the experts every token runs beside them. Mixtures trained with layers
-//! without a router ahead of the routed ones are refused as well.
+//! Every layer, a draft layer too, needs a router that picks among its
+//! experts. How many it runs is not limited here: tuning turns experts on and
+//! off for the hardware (the user: "There shouldn't be any limit to how many
+//! are on or off"), and a model not yet tuned on comparable hardware runs
+//! every expert. Mixtures trained with layers without a router ahead of the
+//! routed ones are refused as well.
 //!
 //! The router itself is read when the graph is built ([`check_router`]): one
 //! that scores every expert alike, or whose stored bias outweighs any score,
@@ -14,7 +16,7 @@
 //! text shows only in what runs ([`crate::nn::ExpertPool::take_hits`]), and
 //! nothing here looks for one.
 
-use super::features::{Features, FeedForward};
+use super::features::{Chosen, Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
 
 /// The refusal of `whose` model, which `why`.
@@ -42,15 +44,32 @@ pub(crate) fn named_pack(pack: &crate::pack::Pack) -> String {
 /// It is not; the message names it and the first layer that is not split.
 pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
     let whole = x.blocks().find_map(|(l, layer)| match layer.ffn {
-        FeedForward::Routed { experts, top_k, .. } if 2 * top_k > experts => {
-            Some(format!("the router of blk.{l} picks {top_k} of {experts} experts for every token, more than half"))
-        }
-        FeedForward::Routed { width, top_k, shared, .. } => shared
-            .filter(|s| s.width > top_k * width)
-            .map(|s| format!("every token runs {} neurons of blk.{l}, its router picks only {}", s.width, top_k * width)),
+        FeedForward::Routed { .. } => None,
         FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
     });
-    whole.map_or(Ok(()), |why| Err(dense(&named(f), &why)))
+    whole.map_or_else(|| x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f))), |why| Err(dense(&named(f), &why)))
+}
+
+/// Does any tensor of a checkpoint's header hold a router? Asked ahead of
+/// [`check`], before anything else about the checkpoint can be wrong.
+///
+/// # Errors
+/// It has feed-forward parts and no router.
+pub(super) fn check_routers(f: &GgufFile) -> Result<(), String> {
+    let has = |part: &str| f.tensors.iter().any(|t| t.name.contains(part));
+    if has(".ffn_") && !has(".ffn_gate_inp.") { Err(dense(&named(f), "no layer has a router that picks experts")) } else { Ok(()) }
+}
+
+/// A layer without a router runs the choice of one that has one, over as
+/// many experts, of which as many are picked.
+fn follows(x: &Features, l: usize, ffn: FeedForward) -> Result<(), String> {
+    let FeedForward::Routed { by: Chosen::Block { leader }, experts, top_k, .. } = ffn else { return Ok(()) };
+    match x.blocks().find(|(i, _)| *i == leader).map(|(_, layer)| layer.ffn) {
+        Some(FeedForward::Routed { by: Chosen::Router(_), experts: n, top_k: k, .. }) if leader < l => {
+            if (n, k) == (experts, top_k) { Ok(()) } else { Err(format!("blk.{l} runs {top_k} of {experts} experts by the choice of blk.{leader}, which picks {k} of {n}")) }
+        }
+        _ => Err(format!("blk.{l} has no router, and blk.{leader}, whose choice it would run, has none either")),
+    }
 }
 
 /// Can the router of `blk.{l}` in `whose` model choose? `rows`: its matrix, a
@@ -59,16 +78,25 @@ pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
 /// # Errors
 /// It gives every token the same experts, whatever the token.
 pub(super) fn check_router(whose: &str, l: usize, rows: &[f32], bias: Option<&[f32]>, experts: usize, top_k: usize) -> Result<(), String> {
+    check_scores(whose, &format!("blk.{l}"), rows, bias, experts, top_k)
+}
+
+/// [`check_router`] for the router of the part `part` (a name the message
+/// gives). One expert, or rows all alike, cannot choose.
+///
+/// # Errors
+/// It gives every input the same experts, whatever the input.
+pub(super) fn check_scores(whose: &str, part: &str, rows: &[f32], bias: Option<&[f32]>, experts: usize, top_k: usize) -> Result<(), String> {
     let mut each = rows.chunks_exact((rows.len() / experts.max(1)).max(1));
     let first = each.next();
     if each.all(|r| Some(r) == first) {
-        return Err(dense(whose, &format!("the router of blk.{l} scores every expert alike, whatever the token")));
+        return Err(dense(whose, &format!("the router of {part} scores every expert alike, whatever the token")));
     }
     // A score is between 0 and 1: none makes up for a bias one lower.
     let mut order = bias.unwrap_or_default().to_vec();
     order.sort_by(|a, b| b.total_cmp(a));
     match order.get(top_k.saturating_sub(1)..=top_k) {
-        Some(&[last, next]) if last - next >= 1.0 => Err(dense(whose, &format!("the bias on blk.{l}'s router picks the same {top_k} experts for every token"))),
+        Some(&[last, next]) if last - next >= 1.0 => Err(dense(whose, &format!("the bias on {part}'s router picks the same {top_k} experts for every token"))),
         _ => Ok(()),
     }
 }

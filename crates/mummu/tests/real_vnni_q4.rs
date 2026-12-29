@@ -60,7 +60,7 @@ fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
     let wq = mummu::quant::quantize_weight(mummu::quant::QuantPolicy::Q4, weight);
 
     // A realistic activation: unit-scale noise with a mild heavy tail, the
-    // regime the quality gate must NOT trip on.
+    // shape real ones have.
     let x_host: Vec<f32> = (0..in_w)
         .map(|i| {
             let t = f32_from_usize(i) * 0.7311;
@@ -70,7 +70,7 @@ fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
     let act = Tensor::<2>::from_data(TensorData::new(x_host.clone(), [1, in_w]), &device);
 
     let time_path = |label: &str, twin: bool| -> (Vec<f32>, f64) {
-        mummu::flex::registry::force_disable(!twin);
+        mummu::flex::registry::enable(twin);
         let out = mummu::nn::try_q4s_gemv(&act, &wq).expect("packed path engages");
         let mut best = f64::INFINITY;
         for _ in 0..10 {
@@ -85,7 +85,7 @@ fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
 
     let (base, base_ms) = time_path("i8-slab", false);
     let (twin, twin_ms) = time_path("vnni-twin", true);
-    mummu::flex::registry::force_disable(false);
+    mummu::flex::registry::enable(false);
 
     // The twin's answer differs from the device grid's by exactly two
     // bounded terms, and both are computable here — so the budget is the

@@ -57,10 +57,16 @@ pub fn wer(reference: &str, hypothesis: &str) -> f64 {
 /// Where a Whisper checkpoint lives, if anywhere: `MUMMU_WHISPER_DIR`, the
 /// path cached under the [`crate::persist`] key `whisper-dir`,
 /// `<persist dir>/whisper-tiny.en`, `~/Projects/whisper-tiny.en`. A
-/// directory counts when it holds `model.safetensors`.
+/// directory counts when it holds a converted Whisper (its `.gguf` of
+/// experts and `config.json`): a dense checkpoint no longer loads.
 #[must_use]
 pub fn whisper_dir() -> Option<PathBuf> {
-    let ok = |p: PathBuf| p.join("model.safetensors").is_file().then_some(p);
+    // Whisper loads only from a file of experts ([`Whisper::load`]): a
+    // directory holding its `.gguf` (a dense `model.safetensors` is refused).
+    let ok = |p: PathBuf| {
+        let gguf = std::fs::read_dir(&p).ok()?.filter_map(Result::ok).any(|e| e.path().extension().is_some_and(|x| x == "gguf"));
+        (gguf && p.join("config.json").is_file()).then_some(p)
+    };
     std::env::var_os("MUMMU_WHISPER_DIR")
         .map(PathBuf::from)
         .and_then(ok)

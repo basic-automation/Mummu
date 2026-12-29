@@ -51,7 +51,7 @@ impl<'a> Shared<'a> {
 
     pub(super) fn of(&self, w: &KQuantWeight) -> &Acts {
         assert_eq!(w.inp, self.x.len(), "activation shape");
-        self.acts[usize::from(w.kind == Kind::Q80)].get_or_init(|| Acts::quantize(w.kind, self.x, 1, w.inp))
+        self.acts[usize::from(w.kind.is_flat())].get_or_init(|| Acts::quantize(w.kind, self.x, 1, w.inp))
     }
 }
 

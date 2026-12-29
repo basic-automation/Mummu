@@ -13,6 +13,9 @@
 //! `MUMMU_FORCE_CPU`.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
+// Whether a loaded model may go to another thread is asked through all of its
+// types, down to the backend's: as deep as mummu itself needs.
+#![recursion_limit = "512"]
 
 use std::process::ExitCode;
 

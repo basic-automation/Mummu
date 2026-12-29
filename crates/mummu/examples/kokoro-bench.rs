@@ -55,13 +55,6 @@ fn main() {
         mummu::backend::cpu_device()
     };
     let mut model = mummu::init::tuning_first(|| Kokoro::load(Path::new(&a[1]), &device)).expect("load");
-    // `KOKORO_VOCODER=default|variant`: force the vocoder either way
-    // (otherwise Mummu's own choice); the variant brings its cleanup chain.
-    match std::env::var("KOKORO_VOCODER").as_deref() {
-        Ok("variant") => model.set_vocoder_variant(true).expect("variant"),
-        Ok("default") => model.set_vocoder_variant(false).expect("default"),
-        _ => {}
-    }
     if std::env::var_os("KOKORO_RAW").is_some() {
         model.set_post_processing(false);
     }
@@ -141,9 +134,8 @@ fn main() {
         audio += secs;
     }
     println!(
-        "mummu {} {} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s first-audio {first_audio:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {} loadavg {}",
+        "mummu {} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s first-audio {first_audio:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {} loadavg {}",
         a[4],
-        if model.vocoder_variant() { "variant" } else { "default" },
         synth / audio,
         peak_rss(),
         std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next().map(str::to_string)).unwrap_or_default()
@@ -154,7 +146,7 @@ fn main() {
     println!(
         "TTS_JSON {}",
         serde_json::json!({
-            "engine": "mummu", "device": a[4], "vocoder": if model.vocoder_variant() { "variant" } else { "default" },
+            "engine": "mummu", "device": a[4],
             "load_s": load, "warm_s": warm, "peak_rss_mib": rss, "rest_rss_mib": rest, "sentences": rows,
         })
     );

@@ -96,6 +96,7 @@ pub mod quant;
 ///
 pub mod rag;
 pub mod registry;
+pub mod release;
 /// Cross-encoder reranking with the Qwen3-Reranker family.
 ///
 pub mod rerank;

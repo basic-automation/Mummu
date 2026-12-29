@@ -1,7 +1,8 @@
 //! First-time auto-tune wall time, on a fresh cache directory.
 //!
 //! ```text
-//! MUMMU_CACHE_DIR=<empty dir> tune-time kokoro <kokoro-v1_0.pth>
+//! MUMMU_CACHE_DIR=<empty dir> tune-time kokoro <kokoro experts .gguf or its dir>
+//! (the dense `kokoro-v1_0.pth` is refused; its shipped tunes do not match)
 //! MUMMU_CACHE_DIR=<empty dir> tune-time lm <model.gguf>
 //! ```
 //!

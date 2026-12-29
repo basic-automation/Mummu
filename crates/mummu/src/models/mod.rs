@@ -315,6 +315,37 @@ impl Drop for AllRows {
     }
 }
 
+thread_local! {
+    static BEST_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, whoever runs a forward on this thread reads of its logits
+/// only which is the largest, so the output layer may say the others roughly
+/// ([`crate::nn::kquant::coarse`]). Entered by what knows the request's
+/// settings; without it every logit is the weights'. A scope of one thread
+/// over one synchronous forward, as [`AllRows`] is.
+pub(crate) struct BestOnly(bool);
+
+impl BestOnly {
+    /// Set this thread's scope to `on`, also to what [`Self::active`] was on
+    /// the thread a forward came from.
+    pub(crate) fn carry(on: bool) -> Self {
+        Self(BEST_ONLY.with(|c| c.replace(on)))
+    }
+
+    /// Does the caller read the largest logit alone?
+    pub(crate) fn active() -> bool {
+        BEST_ONLY.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for BestOnly {
+    fn drop(&mut self) {
+        let prev = self.0;
+        BEST_ONLY.with(|c| c.set(prev));
+    }
+}
+
 /// `(start, len)` of the positions of a `t`-token forward whose logits are
 /// wanted: `(t - 1, 1)` normally, `(0, t)` inside
 /// [`CausalLm::forward_rows`]. [`logit_rows`] for heads that are not a

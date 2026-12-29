@@ -179,14 +179,15 @@ pub fn kind(dir: &Path) -> Result<Kind, String> {
     }
 }
 
-/// Everything before the reranker's instruction/query/document body: the
-/// bytes of [`crate::rerank::prompt`] (checked by a test).
-fn rerank_prefix() -> String {
-    format!("<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n", crate::rerank::SYSTEM)
+/// The reranker's prompt for one pair split at the document's end, as the
+/// runtime renders it ([`crate::rerank::prompt`], byte for byte): what stands
+/// before the document's end, and what follows it.
+fn rerank_parts(instruction: &str, q: &str, d: &str) -> (String, String) {
+    const MARK: &str = "\u{0}document\u{0}";
+    let whole = crate::rerank::prompt(instruction, q, MARK);
+    let at = whole.find(MARK).expect("the prompt holds the document");
+    (format!("{}{d}", &whole[..at]), whole[at + MARK.len()..].to_owned())
 }
-
-/// Everything after it.
-const RERANK_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
 /// How texts become token ids, as the runtime's embedder or reranker makes them.
 pub enum Texts {
@@ -194,7 +195,7 @@ pub enum Texts {
     /// document, special tokens added, cut at its longest input.
     Embed { tok: Tokenizer, query_prompt: String, doc_prompt: String, pooling: Pooling, max: usize },
     /// [`crate::rerank::Reranker`]: system turn, body, open answer; yes and no.
-    Pair { tok: Tokenizer, prefix: Vec<u32>, suffix: Vec<u32>, instruction: String, yes: u32, no: u32, max: usize },
+    Pair { tok: Tokenizer, instruction: String, yes: u32, no: u32, max: usize },
 }
 
 impl Texts {
@@ -222,10 +223,8 @@ impl Texts {
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .and_then(|v| v.get("prompts")?.get("query")?.as_str().map(str::to_owned))
                     .unwrap_or_else(|| crate::rerank::DEFAULT_INSTRUCTION.to_owned());
-                let enc = |t: &str| tok.encode(t, false).map(|e| e.get_ids().to_vec()).map_err(|e| e.to_string());
-                let (prefix, suffix) = (enc(&rerank_prefix())?, enc(RERANK_SUFFIX)?);
                 let max = positions.min(crate::rerank::MAX_RERANK_TOKENS);
-                Ok(Self::Pair { tok, prefix, suffix, instruction, yes, no, max })
+                Ok(Self::Pair { tok, instruction, yes, no, max })
             }
         }
     }
@@ -248,13 +247,22 @@ impl Texts {
         self.embed_ids(d, false)
     }
 
-    /// Token ids of a (query, document) pair, the body's tail cut to fit.
+    /// Token ids of a (query, document) pair, as the runtime's
+    /// `Reranker::prompt_ids` makes them: the whole prompt when it fits, else
+    /// what stands before the document's end cut and what follows it kept.
     #[must_use]
     pub fn pair_ids(&self, q: &str, d: &str) -> Vec<i32> {
-        let Self::Pair { tok, prefix, suffix, instruction, max, .. } = self else { panic!("not a reranker") };
-        let mut body = tok.encode(crate::rerank::body(instruction, q, d), false).expect("tokenize").get_ids().to_vec();
-        body.truncate(max - prefix.len() - suffix.len());
-        prefix.iter().chain(&body).chain(suffix).map(|&i| i as i32).collect()
+        let Self::Pair { tok, instruction, max, .. } = self else { panic!("not a reranker") };
+        let enc = |t: &str| tok.encode(t, false).expect("tokenize").get_ids().to_vec();
+        let (head, tail) = rerank_parts(instruction, q, d);
+        let mut ids = enc(&format!("{head}{tail}"));
+        if ids.len() > *max {
+            let tail = enc(&tail);
+            ids = enc(&head);
+            ids.truncate(max.saturating_sub(tail.len()).max(1));
+            ids.extend(tail);
+        }
+        ids.into_iter().map(|i| i as i32).collect()
     }
 }
 
@@ -290,7 +298,7 @@ impl Ranker {
         let (encoder, decoder) = match kind {
             Kind::Encoder => (Some(Encoder::open(dir, device)?), None),
             _ => {
-                let f = crate::onboard::hf::open(dir, false).map_err(|e| e.to_string())?;
+                let f = crate::onboard::hf::open_dense_source(dir).map_err(|e| e.to_string())?;
                 (None, Some(Teacher::open(&f, device)?))
             }
         };
@@ -586,7 +594,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mummu-rank-write-{}", std::process::id()));
         let dev = crate::backend::cpu_device();
         tiny_qwen3(&root.join("src"));
-        let f = crate::onboard::hf::open(&root.join("src"), false).unwrap();
+        let f = crate::onboard::hf::open_dense_source(&root.join("src")).unwrap();
         let group: Vec<Vec<i32>> = (0..2).map(|l| (0..24).map(|j| match (j * 7 + l * 3) % 8 { 0 => -1, 1 | 2 => 0, 3 => 1, 4..=6 => 2, _ => 3 }).collect()).collect();
         let file = root.join("out/model.gguf");
         write::write_file(&f, &group, 4, &[], Vec::new(), &file).unwrap();
@@ -639,7 +647,7 @@ mod tests {
             }
         };
         tiny_qwen3(&root.join("qwen3"));
-        let f = crate::onboard::hf::open(&root.join("qwen3"), false).unwrap();
+        let f = crate::onboard::hf::open_dense_source(&root.join("qwen3")).unwrap();
         let m = Teacher::open(&f, &dev).unwrap();
         assert_eq!((m.arch.as_str(), m.bos, Body::layers(&m)), ("qwen3", None, 2));
         let ad = m.on_autodiff();
@@ -661,7 +669,9 @@ mod tests {
     #[test]
     fn the_rerank_prompt_is_the_runtimes() {
         let (i, q, d) = ("Find it", "What is X?", "X is Y.");
-        assert_eq!(format!("{}{}{RERANK_SUFFIX}", rerank_prefix(), crate::rerank::body(i, q, d)), crate::rerank::prompt(i, q, d));
+        let (head, tail) = rerank_parts(i, q, d);
+        assert_eq!(format!("{head}{tail}"), crate::rerank::prompt(i, q, d));
+        assert!(head.ends_with(d) && !tail.is_empty());
     }
 
     #[test]

@@ -343,7 +343,7 @@ impl Weights for Fill<'_> {
         Ok(crate::backend::persistent(device, || Tensor::from_data(TensorData::new(values, [n]), (device, dtype))))
     }
 
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+    fn experts(&mut self, layers: &[usize], n: usize, act: crate::nn::Activation) -> Result<Rows, String> {
         let x = self.experts.ok_or("the pack stores no experts")?;
         let host = crate::backend::cpu_device();
         let one = |l: usize, e: usize| -> Result<Arc<dyn ExpertExec>, String> {
@@ -353,10 +353,10 @@ impl Weights for Fill<'_> {
                 // Experts are at home on the host, wherever the trunk is.
                 Some((_, choose)) => {
                     let precision = stored_level(entry(0), choose).ok_or_else(|| format!("'{}' has no stored level", entry(0).name))?;
-                    x.load(l, e, Tier { device: 0, precision }, &host)?
+                    x.load(l, e, act, Tier { device: 0, precision }, &host)?
                 }
                 None => {
-                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act: crate::nn::Activation::Silu };
+                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act };
                     DeviceExpert::new(weights, host.clone(), Tier { device: 0, precision: Precision::F32 }, 0)
                 }
             }))
@@ -437,11 +437,12 @@ impl Experts {
         &self.pack
     }
 
-    /// Expert `(layer, index)` on `device` at `tier`.
+    /// Expert `(layer, index)` on `device` at `tier`, `act` on its gate: a
+    /// pack's header says which, its tensors do not.
     ///
     /// # Errors
     /// An expert the pack does not have, or a read that fails.
-    pub fn load(&self, layer: usize, index: usize, tier: Tier, device: &Device) -> Result<DeviceExpert, String> {
+    pub fn load(&self, layer: usize, index: usize, act: crate::nn::Activation, tier: Tier, device: &Device) -> Result<DeviceExpert, String> {
         let at = self.at.get(&(layer, index)).ok_or_else(|| format!("the pack has no expert ({layer}, {index})"))?;
         let mut bytes = 0;
         let mut proj = |i: usize| -> Result<Param<Tensor<2>>, String> {
@@ -450,7 +451,7 @@ impl Experts {
             bytes += resident(entry, level);
             Ok(Param::from_tensor(self.pack.tensor::<2>(entry, level, device)?))
         };
-        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu };
+        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act };
         Ok(DeviceExpert::new(weights, device.clone(), tier, bytes))
     }
 }
@@ -593,7 +594,7 @@ mod tests {
         assert!(Stored::open_pack(&dir, "dense-pack", &host).is_err());
         assert!(Stored::read_pack(&dir, &host, &|_| Precision::F32).is_err());
 
-        // A router that picks every expert, in a pack.
+        // A router that runs every expert, in a pack: no limit on how many run.
         let mut t = Toy::routed();
         for l in &mut t.x.layers {
             if let crate::onboard::features::FeedForward::Routed { experts, top_k, .. } = &mut l.ffn {
@@ -601,7 +602,8 @@ mod tests {
             }
         }
         let file = t.file(false);
-        refused(&import(&file), false);
+        let dir = import(&file);
+        Stored::open_pack(&dir, "all-on-pack", &host).expect("every expert on opens");
         // A real mixture opens until spans without a router are put on it.
         let file = Toy::routed().file(false);
         let dir = import(&file);
@@ -837,7 +839,7 @@ mod tests {
                 let found = |g: &crate::onboard::Graph| {
                     let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
                     let h = &g.host;
-                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
+                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.two_pass_head())
                 };
                 let was = found(&idle.graph);
                 ASKED.store(after, std::sync::atomic::Ordering::SeqCst);

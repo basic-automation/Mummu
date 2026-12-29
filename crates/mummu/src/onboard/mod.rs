@@ -38,6 +38,7 @@ pub mod speech;
 pub mod static_step;
 pub mod styled;
 pub mod teacher;
+pub mod voice;
 pub mod run;
 pub mod weights;
 
@@ -129,12 +130,27 @@ pub(crate) fn trunk_of(f: &GgufFile, device: &Device) -> Result<Graph, String> {
 /// As [`onboard_dir`], or a checkpoint of one half.
 pub fn onboard_pair(dir: &Path, device: &Device) -> Result<(Graph, Graph), ImportError> {
     let f = hf::open(dir, false)?;
-    let in_dir = |reason| ImportError::Parse { file: dir.to_path_buf(), reason };
+    pair_of(&f, device).map_err(|reason| ImportError::Parse { file: dir.to_path_buf(), reason })
+}
+
+/// The encoder and the decoder of a GGUF that holds both, its tensors named
+/// as [`hf::open`] names a checkpoint's (`enc.blk.0.…`, `dec.token_embd.weight`)
+/// and its keys `{arch}.encoder.…` and `{arch}.decoder.…` ([`parts`]).
+///
+/// # Errors
+/// A file that does not read, then as [`onboard_pair`].
+pub fn onboard_pair_gguf(path: &Path, device: &Device) -> Result<(Graph, Graph), String> {
+    crate::backend::configure_runtime();
+    pair_of(&GgufFile::open_sharded(path).map_err(|e| e.to_string())?, device)
+}
+
+/// Both halves of `f`, each held to the one check like any model.
+fn pair_of(f: &GgufFile, device: &Device) -> Result<(Graph, Graph), String> {
     let part = |h: parts::Half| -> Result<Graph, String> {
-        let f = parts::half(&f, h)?;
+        let f = parts::half(f, h)?;
         load(&f, &features::Features::of(&f)?, device, Options::default())
     };
-    Ok((part(parts::Half::Encoder).map_err(in_dir)?, part(parts::Half::Decoder).map_err(in_dir)?))
+    Ok((part(parts::Half::Encoder)?, part(parts::Half::Decoder)?))
 }
 
 /// A language model from a GGUF or a checkpoint directory.
@@ -157,9 +173,13 @@ mod graph_tests;
 #[cfg(test)]
 mod loader_tests;
 #[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
 pub(crate) mod reference;
 #[cfg(any(test, feature = "toy-models"))]
 #[doc(hidden)]
 pub mod toys;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod voice_tests;
