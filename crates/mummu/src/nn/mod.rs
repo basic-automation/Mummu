@@ -81,7 +81,7 @@ pub use moe::{
 pub use packed_gemv::{
     Q4GemmOps, Q4GemvOps, Q4HeadOps, try_q4s_gemv, try_q4s_head,
 };
-pub use rope::{Rope, Stretch, apply_rope, rope_tables, rotate_half};
+pub use rope::{QueryTemp, Rope, Stretch, apply_rope, rope_tables, rotate_half};
 
 /// An `RMSNorm` over `dim` at epsilon `eps` — the one constructor every
 /// model's norms come from.

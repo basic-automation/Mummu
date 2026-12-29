@@ -8025,7 +8025,12 @@
     encoder converter is BERT-shaped), a real file compared, and the tokenizer texts above.)
 - [ ] **Files whose tokenizer is named `default`** (some Mistral 3 files) load but cannot turn text
   into tokens. Find out which tokenizer they mean and map it, or refuse with that reason.
-  Done 2026-12-29: they mean tekken — a properly converted Mistral 3 file says `gpt2` with `pre`
+- [x] **Mistral 3 is capped at the 16,384 tokens it was trained on.** Beyond them the model scales
+  its queries by position, which no block does. (2026-12-29: the scaling is done — a query at
+  position p is multiplied by 1 + beta ln(1 + floor(p / trained)), carried row by row in the
+  queries' own rotary tables on the dynamic, borrowed and static paths; the beta is read as
+  llama.cpp writes it, attention.temperature_scale, and as a checkpoint's llama_4_scaling_beta.
+  The cap is gone. Not yet compared past 16,384 tokens on a real file — release testing.)  Done 2026-12-29: they mean tekken — a properly converted Mistral 3 file says `gpt2` with `pre`
   `tekken`, and `default` is a converter that never named the kind or the split. A `default` kind
   that lists merges is now read as byte-level BPE, a `default` or missing split on a `mistral3`
   file as tekken's (BOS included), and the `default` split elsewhere as llama.cpp's GPT-2 regex;
@@ -8033,8 +8038,7 @@
   (release testing); a tekken vocabulary under another architecture name with a `default` split
   still gets the GPT-2 regex, as llama.cpp would give it.
 - [ ] **Mistral 3 is capped at the 16,384 tokens it was trained on.** Beyond them the model scales
-  its queries by position, which no block does.
-- [ ] **Image towers use more card memory than planned for.** The tower of the 27B model peaked at
+  its queries by position, which no block does.- [ ] **Image towers use more card memory than planned for.** The tower of the 27B model peaked at
   3,186 MiB, against 2,450 MiB before #178, while the server sets aside 1,397 MiB; the request still
   worked because placement gave up room. Find the extra 736 MiB and reserve from the graph's own
   estimate. That 27B request also took 747 s to load from a hard disk and 314 s for 44 tokens on a

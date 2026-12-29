@@ -230,6 +230,10 @@ pub struct GqaAttentionConfig {
 pub struct PositionTables<'a> {
     pub cos: &'a Tensor<4>,
     pub sin: &'a Tensor<4>,
+    /// The queries' own tables when the model scales them by position
+    /// ([`super::QueryTemp`]); `None` turns queries by `cos`/`sin`.
+    pub qcos: Option<&'a Tensor<4>>,
+    pub qsin: Option<&'a Tensor<4>>,
     pub mask: Option<&'a Tensor<4>>,
     /// `mask` is exactly [`causal_mask`]`(t, past)` (or absent): the fused
     /// kernel may then apply causality itself. False for any other mask
@@ -388,7 +392,7 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: false, window: None }, kv, None)
+        self.forward_folded(x, shape, &PositionTables { cos, sin, qcos: None, qsin: None, mask, causal_mask: false, window: None }, kv, None)
     }
 
     /// [`Self::forward`] where `mask` is exactly [`causal_mask`] of this call
@@ -407,7 +411,7 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: true, window: None }, kv, None)
+        self.forward_folded(x, shape, &PositionTables { cos, sin, qcos: None, qsin: None, mask, causal_mask: true, window: None }, kv, None)
     }
 
     /// [`Self::forward`] with every option of the one attention path:
@@ -433,10 +437,10 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
             turned,
-        } = self.project(x, shape, had, Some((pos.cos, pos.sin)), None, false);
+        } = self.project(x, shape, had, Some((pos.qcos.unwrap_or(pos.cos), pos.qsin.unwrap_or(pos.sin), pos.cos, pos.sin)), None, false);
         drop(prof_qkv);
         let prof_rope = crate::prof::scope("fa.rope");
-        let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.cos, pos.sin), rope_heads(k_new, pos.cos, pos.sin)) };
+        let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.qcos.unwrap_or(pos.cos), pos.qsin.unwrap_or(pos.sin)), rope_heads(k_new, pos.cos, pos.sin)) };
         drop(prof_rope);
         let prof_cache = crate::prof::scope("fa.kv");
 
@@ -457,7 +461,7 @@ impl GqaAttention {
     /// An empty cache.
     #[must_use]
     pub fn forward_borrowed(&self, x: Tensor<3>, shape: HeadShape, pos: &PositionTables<'_>, kv: &LayerKv) -> Tensor<3> {
-        let query = rope_heads(self.queries(&x, shape), pos.cos, pos.sin);
+        let query = rope_heads(self.queries(&x, shape), pos.qcos.unwrap_or(pos.cos), pos.qsin.unwrap_or(pos.sin));
         let entry = kv.clone().expect("the layer that makes the keys runs first");
         let (here, there) = (x.device(), entry.k.device());
         if here == there {
@@ -483,7 +487,7 @@ impl GqaAttention {
         let (here, there) = (x.device(), k.device());
         let query = self.queries(&x, shape);
         let query = if here == there { query } else { query.to_device(&there) };
-        let ctx = self.attend_step(rope_heads(query, &step.cos, &step.sin), view(k), view(v), shape, step);
+        let ctx = self.attend_step(rope_heads(query, step.qcos.as_ref().unwrap_or(&step.cos), step.qsin.as_ref().unwrap_or(&step.sin)), view(k), view(v), shape, step);
         self.output(if here == there { ctx } else { ctx.to_device(&here) }, None, None, None)
     }
 
@@ -593,7 +597,7 @@ impl GqaAttention {
         x: Tensor<3>,
         shape: HeadShape,
         had: Option<&LayerHadamard>,
-        rope: Option<(&Tensor<4>, &Tensor<4>)>,
+        rope: Option<(&Tensor<4>, &Tensor<4>, &Tensor<4>, &Tensor<4>)>,
         norm: Option<&RmsNorm>,
         raw: bool,
     ) -> Projected {
@@ -636,7 +640,7 @@ impl GqaAttention {
         // A prompt on an accelerator: everything between the products and the
         // attention at once.
         let gated = self.q_proj.weight.dims()[1] != nh * hd;
-        if let Some((cos, sin)) = rope
+        if let Some((qcos, qsin, cos, sin)) = rope
             && b == 1
             && t > 1
             && !gated
@@ -647,7 +651,7 @@ impl GqaAttention {
             && !super::refarith::enabled()
         {
             drop(x);
-            let heads = |lin: &Linear, x: Tensor<3>, norm: Option<&RmsNorm>, heads: usize, rope: bool| {
+            let heads = |lin: &Linear, x: Tensor<3>, norm: Option<&RmsNorm>, heads: usize, rope: Option<(&Tensor<4>, &Tensor<4>)>| {
                 let mut y = super::linear::product2(lin, x.reshape([t, h]));
                 let mut bias = lin.bias.as_ref().map(|b| b.val());
                 let mut norm = norm;
@@ -662,15 +666,15 @@ impl GqaAttention {
                     y,
                     bias,
                     norm: norm.map(|n| (n.gamma.val(), n.epsilon)),
-                    rope: rope.then(|| (cos.clone(), sin.clone())),
+                    rope: rope.map(|(c, s)| (c.clone(), s.clone())),
                     heads,
                 })
             };
             return Projected {
-                query: heads(&self.q_proj, xq, self.q_norm.as_ref(), nh, true),
+                query: heads(&self.q_proj, xq, self.q_norm.as_ref(), nh, Some((qcos, qsin))),
                 gate: None,
-                keys: heads(self.k(), xk, self.k_norm.as_ref(), nkv, true),
-                values: heads(self.v(), xv, self.v_norm.as_ref(), nkv, false),
+                keys: heads(self.k(), xk, self.k_norm.as_ref(), nkv, Some((cos, sin))),
+                values: heads(self.v(), xv, self.v_norm.as_ref(), nkv, None),
                 turned: true,
             };
         }
@@ -857,6 +861,7 @@ impl GqaAttention {
         // accelerator runs it: the same f32 arithmetic as below.
         let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
         if step.causal
+            && step.qcos.is_none()
             && all_f32
             && let Some(cache) = kv.take_if(|e| e.scales.is_none() && super::step_gpu::attention_supported(&e.k.device(), hd, nh / nkv, e.k.dtype()))
         {
@@ -869,7 +874,7 @@ impl GqaAttention {
             Some(n) => qk_norm_forward(n, x.swap_dims(1, 2)).swap_dims(1, 2),
             None => x,
         };
-        let query = rope_heads(done(&self.q_norm, query), &step.cos, &step.sin);
+        let query = rope_heads(done(&self.q_norm, query), step.qcos.as_ref().unwrap_or(&step.cos), step.qsin.as_ref().unwrap_or(&step.sin));
         let k_new = rope_heads(done(&self.k_norm, k_new), &step.cos, &step.sin);
 
         let (keys, values) =

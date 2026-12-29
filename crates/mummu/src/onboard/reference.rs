@@ -167,19 +167,21 @@ impl Reference<'_> {
                 }
                 Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
+                    let q = rope.query_temp.map(|_| rope.query_tables(t, past, device));
                     let mask = band_mask(t, past, *window, device);
                     let NodeState::Kv(kv) = &cache.states[*state] else { unreachable!() };
-                    attn.forward_borrowed(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: Some(&mask), causal_mask: false, window: None }, kv)
+                    attn.forward_borrowed(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, qcos: q.as_ref().map(|q| &q.0), qsin: q.as_ref().map(|q| &q.1), mask: Some(&mask), causal_mask: false, window: None }, kv)
                 }
                 Block::Attn { attn, shape, rope: Some(rope), state, had, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
+                    let q = rope.query_temp.map(|_| rope.query_tables(t, past, device));
                     let sparse = kept.take();
                     // A window is a mask over the whole cache here.
                     let causal = sparse.is_none() && window.is_none();
                     let mask = sparse.or_else(|| (t > 1 || window.is_some()).then(|| band_mask(t, past, *window, device)));
                     let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!() };
                     let had = had.as_ref().map(|h| h.on(device));
-                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: causal, window: None }, kv, had.as_ref())
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, qcos: q.as_ref().map(|q| &q.0), qsin: q.as_ref().map(|q| &q.1), mask: mask.as_ref(), causal_mask: causal, window: None }, kv, had.as_ref())
                 }
                 Block::Delta { net, cfg, state, had } => {
                     let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!() };

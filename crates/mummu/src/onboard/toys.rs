@@ -81,7 +81,7 @@ impl Toy {
             types: None,
             emb_normed: false,
             given: false,
-            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0, stretch: None },
+            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0, stretch: None, query_temp: None },
             local: None,
             scales: Scales::NONE,
             caps: Caps::default(),

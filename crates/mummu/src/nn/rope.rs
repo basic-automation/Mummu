@@ -67,6 +67,27 @@ impl Stretch {
     }
 }
 
+/// Queries scaled by position past the trained context (llama-4
+/// temperature tuning, as Mistral 3 declares it): a query at position `p`
+/// is multiplied by `1 + beta * ln(1 + floor(p / every))`, so scores keep
+/// their sharpness as the keys multiply. One at every trained position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueryTemp {
+    pub beta: f32,
+    /// The trained context: the span each step of the logarithm covers.
+    pub every: usize,
+}
+
+impl QueryTemp {
+    /// The factor on a query at `pos`.
+    #[must_use]
+    pub fn at(&self, pos: usize) -> f32 {
+        #[allow(clippy::cast_precision_loss)]
+        let steps = (pos / self.every.max(1)) as f32;
+        1.0 + self.beta * (1.0 + steps).ln()
+    }
+}
+
 /// The rotation of one attention: how fast each pair of components turns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
@@ -81,19 +102,23 @@ pub struct Rope {
     /// Length-dependent scaling, settled per table; never set together with
     /// `divide`.
     pub stretch: Option<Arc<Stretch>>,
+    /// Queries scaled by position ([`QueryTemp`]): their tables carry the
+    /// factor row by row, the keys' do not. The whole head must turn, or
+    /// the unturned part would go unscaled.
+    pub query_temp: Option<QueryTemp>,
 }
 
 impl Rope {
     /// Every pair at its own frequency, nothing scaled.
     #[must_use]
     pub const fn plain(dim: usize, theta: f32) -> Self {
-        Self { dim, theta, divide: None, gain: 1.0, stretch: None }
+        Self { dim, theta, divide: None, gain: 1.0, stretch: None, query_temp: None }
     }
 
     /// Whether this is [`Self::plain`].
     #[must_use]
     pub fn is_plain(&self) -> bool {
-        self.divide.is_none() && self.stretch.is_none() && self.gain.to_bits() == 1f32.to_bits()
+        self.divide.is_none() && self.stretch.is_none() && self.gain.to_bits() == 1f32.to_bits() && self.query_temp.is_none()
     }
 
     /// The frequency of pair `k`, divided by `divide[k]` when there is one.
@@ -109,7 +134,18 @@ impl Rope {
     /// As [`rope_tables`], or for factors that are not one a pair.
     #[must_use]
     pub fn tables(&self, t: usize, past: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
-        tables(self, t, past, device)
+        tables(self, t, past, device, false)
+    }
+
+    /// The queries' tables: [`Self::tables`] with each row scaled by
+    /// [`QueryTemp::at`] when the model scales its queries, the same
+    /// tables when it does not.
+    ///
+    /// # Panics
+    /// As [`Self::tables`].
+    #[must_use]
+    pub fn query_tables(&self, t: usize, past: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
+        tables(self, t, past, device, true)
     }
 }
 
@@ -131,10 +167,10 @@ pub fn rope_tables(
     theta: f32,
     device: &Device,
 ) -> (Tensor<4>, Tensor<4>) {
-    tables(&Rope::plain(head_dim, theta), t, past, device)
+    tables(&Rope::plain(head_dim, theta), t, past, device, false)
 }
 
-fn tables(rope: &Rope, t: usize, past: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
+fn tables(rope: &Rope, t: usize, past: usize, device: &Device, queries: bool) -> (Tensor<4>, Tensor<4>) {
     let head_dim = rope.dim;
     assert!(t >= 1, "rope_tables: need at least one position, got t=0");
     assert!(
@@ -164,6 +200,7 @@ fn tables(rope: &Rope, t: usize, past: usize, device: &Device) -> (Tensor<4>, Te
     let freq: Vec<f32> = (0..half).map(|k| rope.frequency(k, divide)).collect();
     for i in 0..t {
         let pos = f32_from_usize(past + i);
+        let gain = if queries { gain * rope.query_temp.map_or(1.0, |q| q.at(past + i)) } else { gain };
         for k in 0..half {
             let (s, c) = (pos * freq[k]).sin_cos();
             let (s, c) = (s * gain, c * gain);
@@ -291,6 +328,26 @@ mod tests {
         // Said outright, the gain is that at any length.
         let s = Stretch::Long { short: [1.0].into(), long: [1.0].into(), trained: 100, attention_factor: Some(1.5) };
         assert!((s.at(2, 10_000).1 - 1.5).abs() < 1e-9);
+    }
+
+    /// Temperature tuning by hand: beta 0.1 every 16,384 — one through the
+    /// trained context, `1 + 0.1 ln 2` at its end, `1 + 0.1 ln 3` a span
+    /// later; the keys' rows never move.
+    #[test]
+    fn query_tables_scale_by_position_and_key_tables_do_not() {
+        let device = crate::backend::cpu_device();
+        let rope = Rope { query_temp: Some(QueryTemp { beta: 0.1, every: 16_384 }), ..Rope::plain(4, 1e4) };
+        assert_eq!(rope.query_temp.unwrap().at(16_383), 1.0);
+        for (pos, want) in [(16_384, 1.0 + 0.1 * 2f32.ln()), (32_768, 1.0 + 0.1 * 3f32.ln())] {
+            let (qc, qs) = rope.query_tables(1, pos, &device);
+            let (kc, ks) = rope.tables(1, pos, &device);
+            for (q, k) in to_vec(qc).iter().zip(to_vec(kc)).chain(to_vec(qs).iter().zip(to_vec(ks))) {
+                assert!((q - k * want).abs() < 1e-6, "pos {pos}: {q} vs {k} * {want}");
+            }
+        }
+        // No temperature: the queries' tables are the keys'.
+        let plain = Rope::plain(4, 1e4);
+        assert_eq!(to_vec(plain.query_tables(2, 3, &device).0), to_vec(plain.tables(2, 3, &device).0));
     }
 
     #[test]
