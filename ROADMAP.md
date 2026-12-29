@@ -875,8 +875,8 @@
         *(2026-12-28, done: A weight's home is the host and the card holds a copy, so a native weight goes up from the mapped file in memory and comes back without an upload (`onboard/rehome.rs`, #163). Only files that keep several precisions still read the wanted level from the file.)*
         it from the array (~107 MB/s here) even when the same precision is already in host RAM; a
         host->card copy at PCIe speed would make improvements ~50x cheaper and change what (4) admits.
-      - [ ] **A `placement` view on `/logs`/status.** Placement is only visible as log lines; the status
-        *(2026-12-28, still open: No placement view was found in `status.rs` on main; what runs where is still only in log lines.)*
+      - [x] **A `placement` view on `/logs`/status.** Placement is only visible as log lines; the status
+        *(2026-12-28, done: The status object carries `placement` — trunk parts and expert rows per device, the parts histogram by level, card capacity/guard/residual, and the last hold reason, retained by the placement watch where the model is held so the poll never waits on the slot.)*
         object should carry layers-per-device, the parts histogram, capacity/guard/residual, and the last
         hold reason.
 - [ ] **What v0.3.1's review left open on `/logs`** *(2026-09-18)* — none blocked the deploy; each is

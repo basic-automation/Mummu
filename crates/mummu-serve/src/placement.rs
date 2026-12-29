@@ -298,6 +298,65 @@ pub(super) fn free_for_new(backend: BackendChoice) -> u64 {
         .saturating_sub(super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// The last placement view taken, and when: what the status object carries.
+///
+/// Placement used to be visible only as log lines. The status poll cannot
+/// take this reading itself — it would wait on the model slot behind a
+/// generation, and on the pool behind queued device work — so the reading
+/// is taken where the model is already held (the idle [`tick`], and
+/// [`before_request`]) and retained here. A generation therefore shows the
+/// placement it started with, with its age beside it, rather than a blank
+/// or a stall.
+static VIEW: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
+
+/// Take the placement view of the held model `m`, for [`VIEW`]. A model
+/// placement does not move clears it: there is no placement to show.
+fn refresh_view(m: &Loaded) {
+    let view = place::view(&m.lm.graph).map(|v| {
+        let card = card(m.backend).map(|c| {
+            let ambient = ambient(&c);
+            let guard = guard(ambient);
+            serde_json::json!({
+                "total": c.total, "used": c.used, "ambient": ambient,
+                "guard": guard, "capacity": c.total.saturating_sub(guard),
+                "reserved": c.reserved, "in_use": c.in_use,
+                // What our pool holds empty: taken from the driver, held by
+                // no tensor. The residual the capacity arithmetic cannot
+                // spend and the log never named.
+                "residual": c.reserved.saturating_sub(c.in_use),
+            })
+        });
+        serde_json::json!({
+            "arm": v.arm, "hosted": v.hosted,
+            "parts_held": v.parts_held, "parts": v.parts,
+            "rows_whole": v.rows_whole, "rows": v.rows, "slots": v.slots,
+            "hit_rate": (v.hit_rate * 1000.0).round() / 1000.0,
+            "held_bytes": v.held_bytes, "reserve_bytes": v.reserve_bytes,
+            "room_bytes": v.room_bytes, "keep_free_bytes": v.keep_free_bytes,
+            "levels": v.levels.iter().map(|(there, level, n)| serde_json::json!({
+                "side": if *there { "accelerator" } else { "host" }, "level": level, "parts": n,
+            })).collect::<Vec<_>>(),
+            "last_hold": v.last_hold,
+            "card": card,
+        })
+    });
+    *VIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = view.map(|v| (Instant::now(), v));
+}
+
+/// The retained placement view for the status object, with its age in
+/// seconds; `null` when no placed model has been looked at.
+pub(super) fn view_json() -> serde_json::Value {
+    let slot = VIEW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*slot {
+        Some((at, v)) => {
+            let mut v = v.clone();
+            v["age_s"] = serde_json::json!((at.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            v
+        }
+        None => serde_json::Value::Null,
+    }
+}
+
 /// When the vision tower was last used, for [`TOWER_IDLE`].
 static TOWER_USED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -634,6 +693,7 @@ pub(super) fn before_request(m: &mut Loaded, ctx: usize, needs_tower: bool) {
     if mummu::home::HOME.run(|| place::before_request(&mut m.lm.graph, ctx, tower)) {
         weights_moved(m);
     }
+    refresh_view(m);
 }
 
 /// One idle look at a model nobody holds: give the card away or take it back,
@@ -682,6 +742,7 @@ fn tick() {
         .is_some_and(|t| t.elapsed() > TOWER_IDLE);
     let mut failure: Option<(String, BackendChoice, String)> = None;
     let _ = SLOT.try_with_mut(|key, m: &mut Loaded| {
+        refresh_view(m);
         if idle_tower && super::drop_tower() {
             *TOWER_USED
                 .lock()

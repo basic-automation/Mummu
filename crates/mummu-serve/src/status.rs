@@ -631,7 +631,18 @@ fn finite(v: Option<f64>) -> Value {
 ///   "bytes": 15527000000,
 ///   "rate_bps": 169000000.0, "elapsed_s": 91.2, "eta_s": 24.0,
 ///   "host": {"rss": 22000000000, "available": 90000000000, "total": 133000000000},
-///   "vram": {"used": 7900000000, "free": 9300000000, "total": 17170000000}
+///   "vram": {"used": 7900000000, "free": 9300000000, "total": 17170000000},
+///   "placement": {"arm": "Mixed", "hosted": false, "parts_held": 40,
+///     "parts": 64, "rows_whole": 30, "rows": 64, "slots": 128,
+///     "hit_rate": 0.83, "held_bytes": 9000000000,
+///     "reserve_bytes": 2000000000, "room_bytes": 11000000000,
+///     "keep_free_bytes": 3000000000,
+///     "levels": [{"side": "accelerator", "level": "Q8", "parts": 40}],
+///     "last_hold": "auto is timing arms", "age_s": 1.2,
+///     "card": {"total": 17170000000, "used": 12000000000,
+///       "ambient": 3100000000, "guard": 3900000000,
+///       "capacity": 13270000000, "reserved": 8900000000,
+///       "in_use": 8500000000, "residual": 400000000}}
 /// }
 /// ```
 ///
@@ -716,6 +727,13 @@ pub fn with_error(error: Option<&crate::recovery::BackendError>, poisoned: bool)
         "vram": mem.vram.map_or(Value::Null, |v| json!({
             "used": v.used, "free": v.free, "total": v.total,
         })),
+        // Where the weights run, retained by the placement watch where the
+        // model is held (`engine::placement_json`): parts and expert rows
+        // per device, the parts histogram by level, capacity/guard/residual,
+        // and why placement last held still. `null` until a placed model
+        // has been looked at; `age_s` says how old the reading is, since a
+        // generation shows the placement it started with.
+        "placement": crate::engine::placement_json(),
     })
 }
 
@@ -753,6 +771,7 @@ mod tests {
             "eta_s",
             "host",
             "vram",
+            "placement",
             "error",
         ] {
             assert!(o.contains_key(key), "status is missing {key}");
@@ -772,6 +791,49 @@ mod tests {
                 "{key} must be a number or null, got {}",
                 s[key]
             );
+        }
+    }
+
+    /// Placement rides the same object, retained by the watch: absent as
+    /// `null` (never a missing field, never zeroes invented for a model
+    /// nobody has looked at), or the whole view with its age.
+    #[test]
+    fn placement_is_null_or_the_whole_view() {
+        let s = to_json();
+        let p = &s["placement"];
+        if p.is_null() {
+            return;
+        }
+        for key in [
+            "arm",
+            "hosted",
+            "parts_held",
+            "parts",
+            "rows_whole",
+            "rows",
+            "slots",
+            "hit_rate",
+            "held_bytes",
+            "reserve_bytes",
+            "room_bytes",
+            "keep_free_bytes",
+            "levels",
+            "last_hold",
+            "card",
+            "age_s",
+        ] {
+            assert!(p.get(key).is_some(), "placement is missing {key}");
+        }
+        assert!(p["parts_held"].as_u64() <= p["parts"].as_u64());
+        assert!(p["rows_whole"].as_u64() <= p["rows"].as_u64());
+        assert!(p["levels"].is_array());
+        if let Some(card) = p["card"].as_object() {
+            for key in ["total", "used", "ambient", "guard", "capacity", "reserved", "in_use", "residual"] {
+                assert!(card.contains_key(key), "placement.card is missing {key}");
+            }
+            // capacity is total minus guard, residual what the pool holds empty.
+            assert_eq!(card["capacity"].as_u64(), Some(card["total"].as_u64().unwrap() - card["guard"].as_u64().unwrap()));
+            assert_eq!(card["residual"].as_u64(), Some(card["reserved"].as_u64().unwrap() - card["in_use"].as_u64().unwrap()));
         }
     }
 
