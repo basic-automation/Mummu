@@ -6,8 +6,11 @@
 //!
 //! Its encoder and its decoder are two graphs of the shared blocks, loaded
 //! like any checkpoint ([`crate::onboard::onboard_pair`]). What is here is
-//! what surrounds them: the spectrogram, the prompt, and a greedy decode
-//! under its suppress lists.
+//! what surrounds them: the spectrogram and the prompt. The greedy decode
+//! is the general loop ([`crate::decode::generate_loop`]) under its
+//! suppress lists, log-probabilities included; only teacher forcing
+//! ([`Whisper::force_logprobs`]) keeps a loop of its own, since it scores
+//! given ids rather than picking any.
 
 use std::path::Path;
 
@@ -30,6 +33,22 @@ pub struct WhisperConfig {
     pub begin_suppress_tokens: Vec<u32>,
     #[serde(default)]
     pub forced_decoder_ids: Option<Vec<(usize, u32)>>,
+}
+
+impl WhisperConfig {
+    /// The general loop's options for a transcript: greedy, the configured
+    /// suppress list, the begin-suppress list on the first token, every
+    /// special token past EOS (SOT, language, task, timestamps — text is
+    /// all we want), and each token's log-probability.
+    fn decode_options(&self) -> crate::decode::SamplerOptions {
+        crate::decode::SamplerOptions {
+            suppress: self.suppress_tokens.clone(),
+            begin_suppress: self.begin_suppress_tokens.clone(),
+            suppress_above: Some(self.eos_token_id),
+            logprobs: true,
+            ..crate::decode::SamplerOptions::greedy()
+        }
+    }
 }
 
 /// A loaded Whisper.
@@ -105,16 +124,44 @@ impl Whisper {
         prompt
     }
 
-    /// Decode over the onboarded graphs — greedily, or along `force` (then
-    /// EOS) — calling `step` with each step's logits (before the pick):
+    /// Greedy decode over the onboarded graphs through the general loop:
     /// `(ids, log-probs)`, EOS's log-prob last when reached.
-    fn decode_with(
-        &self,
-        pcm: &[f32],
-        force: Option<&[u32]>,
-        max_tokens: usize,
-        mut step: impl FnMut(&[f32]),
-    ) -> (Vec<u32>, Vec<f32>) {
+    fn decode_greedy(&self, pcm: &[f32], max_tokens: usize) -> (Vec<u32>, Vec<f32>) {
+        use crate::models::CausalLm;
+        let c = &self.config;
+        let prompt = self.prompt();
+        let limit = max_tokens.min(c.max_target_positions.saturating_sub(prompt.len()));
+        if limit == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let enc = self.encoder.encode(self.mel(pcm), &self.device);
+        let dec_g = &self.decoder;
+        let mut cache = dec_g.fresh_cache();
+        dec_g.set_memory(&mut cache, &enc);
+        let device = &self.device;
+        let out = pollster::block_on(crate::decode::generate_loop(
+            |ids, past, need_logits| {
+                if need_logits {
+                    Some(dec_g.forward(ids, past, &mut cache, device))
+                } else {
+                    dec_g.forward_advance(ids, past, &mut cache, device);
+                    None
+                }
+            },
+            &prompt,
+            limit,
+            &c.decode_options(),
+            |id| id == c.eos_token_id,
+            |_| std::ops::ControlFlow::Continue(()),
+            None,
+        ))
+        .expect("whisper decode: logits readback");
+        (out.ids, out.logprobs)
+    }
+
+    /// Teacher-forced log-probabilities of `force` (then EOS):
+    /// `force.len() + 1` values, capped by the decoder's positions.
+    fn decode_forced(&self, pcm: &[f32], force: &[u32]) -> Vec<f32> {
         use crate::models::CausalLm;
         let dec_g = &self.decoder;
         let enc = self.encoder.encode(self.mel(pcm), &self.device);
@@ -126,23 +173,19 @@ impl Whisper {
         let mut lps: Vec<f32> = Vec::new();
         let mut new = prompt.clone();
         let mut past = 0usize;
-        let limit = max_tokens.min(c.max_target_positions.saturating_sub(prompt.len()));
+        let limit = (force.len() + 1).min(c.max_target_positions.saturating_sub(prompt.len()));
         while lps.len() < limit {
             let logits = f32s(dec_g.forward(&new, past, &mut cache, &self.device));
-            step(&logits);
             past += new.len();
-            let id = match force {
-                Some(f) => f.get(out.len()).copied().unwrap_or(c.eos_token_id),
-                None => pick(&logits, c, out.is_empty()),
-            };
-            lps.push(log_softmax_at(&logits, id as usize));
+            let id = force.get(out.len()).copied().unwrap_or(c.eos_token_id);
+            lps.push(crate::decode::log_softmax_at(&logits, id as usize));
             if id == c.eos_token_id {
                 break;
             }
             out.push(id);
             new = vec![id];
         }
-        (out, lps)
+        lps
     }
 }
 
@@ -162,13 +205,6 @@ fn model_gguf(dir: &Path) -> Result<Option<std::path::PathBuf>, ImportError> {
     }
 }
 
-/// `log softmax(logits)[i]`.
-fn log_softmax_at(logits: &[f32], i: usize) -> f32 {
-    let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let z: f64 = logits.iter().map(|v| f64::from(v - m).exp()).sum();
-    (f64::from(logits.get(i).copied().unwrap_or(f32::NEG_INFINITY) - m) - z.ln()) as f32
-}
-
 impl Whisper {
     /// Greedy transcript of 16 kHz mono `pcm` (≤ 30 s).
     ///
@@ -182,7 +218,7 @@ impl Whisper {
     /// Greedy token ids (no prompt, no EOS).
     #[must_use]
     pub fn transcribe_ids(&self, pcm: &[f32], max_tokens: usize) -> Vec<u32> {
-        self.decode_with(pcm, None, max_tokens, |_| {}).0
+        self.decode_greedy(pcm, max_tokens).0
     }
 
     /// Greedy transcript of 16 kHz mono `pcm` (≤ 30 s) with each emitted
@@ -191,7 +227,7 @@ impl Whisper {
     /// # Errors
     /// Token decoding fails.
     pub fn transcribe_scored(&self, pcm: &[f32]) -> Result<(String, Vec<f32>), String> {
-        let (ids, lp) = self.decode_with(pcm, None, 128, |_| {});
+        let (ids, lp) = self.decode_greedy(pcm, 128);
         let t = self.tokenizer.decode(&ids, true).map_err(|e| e.to_string())?;
         Ok((t.trim().to_string(), lp))
     }
@@ -209,33 +245,37 @@ impl Whisper {
     /// transcript of 16 kHz `pcm` (≤ 30 s): `ids.len() + 1` values.
     #[must_use]
     pub fn force_logprobs(&self, pcm: &[f32], ids: &[u32]) -> Vec<f32> {
-        self.decode_with(pcm, Some(ids), ids.len() + 1, |_| {}).1
+        self.decode_forced(pcm, ids)
     }
-}
-
-/// Greedy pick under Whisper's suppression: the configured suppress list,
-/// the begin-suppress list on the first step, and every special token
-/// (> EOS: SOT, language, task, timestamps) since text is all we want.
-fn pick(logits: &[f32], c: &WhisperConfig, first: bool) -> u32 {
-    let mut best = (f32::NEG_INFINITY, c.eos_token_id);
-    for (i, &v) in logits.iter().enumerate() {
-        let id = i as u32;
-        if id > c.eos_token_id
-            || c.suppress_tokens.contains(&id)
-            || (first && c.begin_suppress_tokens.contains(&id))
-        {
-            continue;
-        }
-        if v > best.0 {
-            best = (v, id);
-        }
-    }
-    best.1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The suppress lists reach the general loop as Whisper means them:
+    /// EOS itself is pickable, everything past it is not, and the
+    /// begin-suppress list binds only the first token.
+    #[test]
+    fn decode_options_suppress_as_whisper_means() {
+        let c = WhisperConfig {
+            num_mel_bins: 80,
+            max_target_positions: 448,
+            decoder_start_token_id: 50258,
+            eos_token_id: 50257,
+            suppress_tokens: vec![220],
+            begin_suppress_tokens: vec![50257],
+            forced_decoder_ids: None,
+        };
+        let opts = c.decode_options();
+        assert_eq!(opts.temperature, 0.0);
+        assert!(opts.logprobs);
+        assert!(opts.suppressed(220, false), "suppress list always");
+        assert!(opts.suppressed(50258, false), "specials past EOS");
+        assert!(opts.suppressed(50257, true), "begin-suppress on the first token");
+        assert!(!opts.suppressed(50257, false), "EOS pickable after the first token");
+        assert!(!opts.suppressed(1000, true), "ordinary text");
+    }
 
     /// A converted Whisper (a GGUF of both halves with experts, beside its
     /// `config.json` and `tokenizer.json`: `MUMMU_WHISPER_MOE_DIR`) transcribes

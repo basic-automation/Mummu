@@ -1349,6 +1349,7 @@ fn sampler_options(o: &ChatOptions) -> Result<SamplerOptions, String> {
         frequency_penalty,
         presence_penalty,
         logit_bias,
+        ..Default::default()
     })
 }
 

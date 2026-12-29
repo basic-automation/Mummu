@@ -8372,7 +8372,13 @@
   but the greedy loop with lists of suppressed tokens, log-probabilities and a prompt of forced ids
   is separate, so it gets no drafting and no recorded step. Next step: teach the general decode loop
   suppression and log-probability output, then compare transcripts and speed. Whether drafting pays
-  for speech is not known.
+  for speech is not known. (29 December: the general loop learned both — `SamplerOptions` suppress /
+  begin-suppress / suppress-above lists as an absolute veto in `Picker` (plain, batched, and draft
+  verification, lossy included), and opt-in per-token log-probabilities in `Generated`, EOS's last;
+  Whisper's greedy transcript now runs on `generate_loop` with its lists, and only teacher forcing
+  keeps its own loop. Asking for log-probabilities takes the one-token loop rather than drafting, and
+  the reuse store is not consulted there. Still owed: the transcript and speed comparison on real
+  clips, and whether drafting pays for speech — so no drafting or recorded step yet.)
 - [ ] **Models found by name instead of by fact.** Left from the inventory of 21 Dec 2026: OLMoE's
   Tulu prompt is written by hand in the server because its file's template was not used, and
   `registry::Architecture` survives as the catalogue's list of prompt formats and tasks (nothing
@@ -13775,7 +13781,9 @@
 - [ ] **Whisper keeps its own greedy decoding loop.** Its suppress lists, log-probabilities and
   forced prompt keep it apart from the shared decoder, so it gets no speculative drafting and no
   recorded card step. Left on purpose in December. Reopen if the speed table shows decoding
-  dominates.
+  dominates. (29 December: the greedy loop moved onto the shared decoder — suppression and
+  log-probabilities are sampler options now; see the earlier occurrence. Drafting and the recorded
+  step still wait on the speed table.)
 - [x] **Whisper tiny.en, base.en and small.en converted and published (28 December).** Every expert
   on, encoder and decoder in one GGUF, GELU experts without a gate, in `voice-moe-v1` (153,671,680,
   293,201,920 and 970,577,920 bytes). Mummu's word error rate from the files as stored, on 95 judged
