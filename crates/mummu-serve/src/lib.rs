@@ -2383,4 +2383,33 @@ mod tests {
             "a server message reached innerHTML"
         );
     }
+
+    /// Documents attach accepts PDF and DOCX, not just text: the picker
+    /// offers them, extraction runs on the page (the files never leave it),
+    /// and a file with no extractable text is refused by name with the
+    /// reason, never attached as binary noise.
+    #[test]
+    fn documents_attach_extracts_pdf_and_docx_on_the_page() {
+        assert!(
+            UI_HTML.contains("accept=\".pdf,.docx,.txt,"),
+            "the document picker does not offer PDF/DOCX"
+        );
+        for needle in [
+            "async function documentText(f) {",
+            "async function docxText(buf) {",
+            "async function pdfText(buf) {",
+            "new DecompressionStream(format)",
+            "word/document.xml",
+            "beginbfchar",
+            "no extractable text (scanned or image PDF?)",
+            "refused.push(`${f.name} (${err.message})`)",
+        ] {
+            assert!(UI_HTML.contains(needle), "ui.html is missing {needle}");
+        }
+        // Extraction is client-side: no upload endpoint is called for it.
+        assert!(
+            !UI_HTML.contains("/api/extract"),
+            "document extraction left the page"
+        );
+    }
 }
