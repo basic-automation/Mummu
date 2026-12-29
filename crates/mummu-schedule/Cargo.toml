@@ -1,6 +1,6 @@
 [package]
 name = "mummu-schedule"
-description = "Scheduler A: divide work across heterogeneous devices to minimize makespan."
+description = "Residency arithmetic: VRAM watermark, online quantile, priced placement choices."
 keywords = ["scheduling", "makespan", "heterogeneous", "llm"]
 categories = ["algorithms", "no-std"]
 version.workspace = true
@@ -9,8 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 # Deliberately dependency-free but for `mummu-num`, which is itself
-# dependency-free. Dividing work across devices is arithmetic over
-# throughputs and capacities — it needs no tensor library, and keeping
+# dependency-free. Residency arithmetic needs no tensor library, and keeping
 # burn out means this compiles and tests in a second and can be reasoned
 # about (and fuzzed, and reused) without a GPU anywhere in sight.
 [dependencies]

@@ -28,7 +28,6 @@
 // `clippy::too_long_first_doc_paragraph` (whose report carries no span, so it is
 // a long hunt from scratch).
 
-pub mod adapt;
 #[cfg(target_vendor = "apple")]
 pub mod apple;
 pub mod attn_config;
