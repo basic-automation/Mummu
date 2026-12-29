@@ -23,7 +23,8 @@ use tokenizers::Tokenizer;
 
 fn spm_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MUMMU_SPM_DIR")?);
-    dir.join("tokenizer.json").is_file().then_some(dir)
+    assert!(dir.join("tokenizer.json").is_file(), "MUMMU_SPM_DIR has no tokenizer.json: {}", dir.display());
+    Some(dir)
 }
 
 /// The proto file under either of its conventional names.
@@ -39,7 +40,10 @@ fn proto_path(dir: &std::path::Path) -> PathBuf {
 #[test]
 #[ignore = "needs a local SentencePiece checkpoint dir (MUMMU_SPM_DIR) with tokenizer.json"]
 fn spm_proto_ids_byte_match_the_reference_tokenizer_json() {
-    let dir = spm_dir().expect("set MUMMU_SPM_DIR to a dir with spiece.model + tokenizer.json");
+    let Some(dir) = spm_dir() else {
+        eprintln!("skipped: set MUMMU_SPM_DIR to a dir with spiece.model + tokenizer.json");
+        return;
+    };
     let proto = proto_path(&dir);
     assert!(
         proto.is_file(),
@@ -108,10 +112,11 @@ fn spm_proto_ids_byte_match_the_reference_tokenizer_json() {
 #[test]
 #[ignore = "needs a local BPE-type SentencePiece dir (MUMMU_SPM_BPE_DIR) with tokenizer.json"]
 fn spm_bpe_proto_ids_byte_match_the_reference_tokenizer_json() {
-    let dir = PathBuf::from(
-        std::env::var_os("MUMMU_SPM_BPE_DIR")
-            .expect("set MUMMU_SPM_BPE_DIR to a dir with tokenizer.model + tokenizer.json"),
-    );
+    let Some(dir) = std::env::var_os("MUMMU_SPM_BPE_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_SPM_BPE_DIR to a dir with tokenizer.model + tokenizer.json");
+        return;
+    };
+    assert!(dir.join("tokenizer.json").is_file(), "MUMMU_SPM_BPE_DIR has no tokenizer.json: {}", dir.display());
     let proto = proto_path(&dir);
     assert!(proto.is_file(), "no tokenizer.model in {dir:?}");
 

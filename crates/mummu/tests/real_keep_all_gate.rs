@@ -79,31 +79,35 @@ fn agreement(name: &str, f32: &[f32], native: &[f32], vocab: usize) -> usize {
 }
 
 fn path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var).map(PathBuf::from).filter(|p| p.exists())
+    let p = PathBuf::from(std::env::var_os(var)?);
+    assert!(p.exists(), "{var} does not exist: {}", p.display());
+    Some(p)
 }
 
 #[test]
 #[ignore = "needs real weights"]
 fn keep_all_on_real_weights() {
     let device = mummu::backend::cpu_device();
-    if let Some(p) = path("MUMMU_OLMOE_GGUF") {
-        let load = || mummu::onboard::open(&p, &device).expect("olmoe");
-        let f = run(&mummu::import::with_float_load(load));
-        gate("olmoe", &f);
-        let m = load();
-        // Regression: the native load once left OLMoE's attention and head
-        // as the store's zero blocks (0/9). k-quant rounding may flip a
-        // close call, not most rows.
-        let same = agreement("olmoe", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
-        assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
-        // Packed experts: the grouped routed decode vs the per-expert loop.
-        let q = mummu::onboard::onboard_gguf(&p, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4 }).expect("olmoe q4").graph;
-        let grouped = run(&q);
-        mummu::nn::set_experts_only(true);
-        let alone = run(&q);
-        mummu::nn::set_experts_only(false);
-        let same = grouped.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits());
-        println!("olmoe q4: grouped routed decode vs per-expert loop: bit-identical {same}");
-        assert!(same, "olmoe q4: grouped routed decode moved");
-    }
+    let Some(p) = path("MUMMU_OLMOE_GGUF") else {
+        eprintln!("1 leg skipped for missing fixtures: olmoe (MUMMU_OLMOE_GGUF)");
+        return;
+    };
+    let load = || mummu::onboard::open(&p, &device).expect("olmoe");
+    let f = run(&mummu::import::with_float_load(load));
+    gate("olmoe", &f);
+    let m = load();
+    // Regression: the native load once left OLMoE's attention and head
+    // as the store's zero blocks (0/9). k-quant rounding may flip a
+    // close call, not most rows.
+    let same = agreement("olmoe", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
+    assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
+    // Packed experts: the grouped routed decode vs the per-expert loop.
+    let q = mummu::onboard::onboard_gguf(&p, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4 }).expect("olmoe q4").graph;
+    let grouped = run(&q);
+    mummu::nn::set_experts_only(true);
+    let alone = run(&q);
+    mummu::nn::set_experts_only(false);
+    let same = grouped.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits());
+    println!("olmoe q4: grouped routed decode vs per-expert loop: bit-identical {same}");
+    assert!(same, "olmoe q4: grouped routed decode moved");
 }

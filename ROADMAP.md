@@ -3396,8 +3396,8 @@
       byte-identical to the family renderer at 142 / 748 / 324 B for qwen3, 157 / 379 B for lfm2, plus
       the no-family-renderer fallback at 57 B). Anything further on tokenizers is its own item, not
       this one.
-- [ ] **The real-file gates panic on a missing env var instead of reporting a skip** — already recorded
-  *(2026-12-28, still open: Several real-file tests still stop with `expect` on a missing variable, for example `real_placement.rs`, `real_capture_session.rs` and `template_gate.rs`.)*
+- [x] **The real-file gates panic on a missing env var instead of reporting a skip** — already recorded
+  *(2026-12-28, done: every real-file gate now skips with a printed line when its fixture var is unset — single-fixture tests print `skipped: set VAR to …`, multi-fixture tests one summary naming every unset var, and leg loops collect and print `N leg(s) skipped for missing fixtures: …` while the runnable legs still run. A var that IS set but names a missing/invalid file still panics, so "no fixture" never hides "wrong answer".)*
       operationally for `parity_gguf` (its lfm2 leg has no local GGUF, so the whole binary reports
       FAILED even when every other leg passes); `imported_render` did the same thing this run, failing
       on an unset `MUMMU_LFM2_DIR` while both other legs were byte-identical. The tension is real and

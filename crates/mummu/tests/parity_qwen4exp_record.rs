@@ -52,7 +52,8 @@ use qwen4exp_fixture::{
 fn first_shard() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR")?);
     let p = dir.join(FIRST_SHARD);
-    p.is_file().then_some(p)
+    assert!(p.is_file(), "MUMMU_QWEN4EXP_DIR holds no first shard: {}", p.display());
+    Some(p)
 }
 
 fn tokenizer(first: &std::path::Path) -> tokenizers::Tokenizer {

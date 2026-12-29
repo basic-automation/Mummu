@@ -17,14 +17,16 @@ use mummu_num::f64_from_u64;
 
 fn gguf_path() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH")?);
-    path.is_file().then_some(path)
+    assert!(path.is_file(), "MUMMU_GGUF_PATH is not a file: {}", path.display());
+    Some(path)
 }
 
 #[test]
 #[ignore = "needs a local GGUF model file (MUMMU_GGUF_PATH)"]
 fn real_qwen2_gguf_header_parses_and_describes_the_model() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_GGUF_PATH to a local .gguf model file");
+        eprintln!("skipped: set MUMMU_GGUF_PATH to a local .gguf model file");
+        return;
     };
     let f = GgufFile::open(&path).expect("header parses");
 
@@ -94,7 +96,8 @@ fn real_qwen2_gguf_header_parses_and_describes_the_model() {
 #[ignore = "needs a local GGUF model file (MUMMU_GGUF_PATH)"]
 fn real_qwen2_gguf_header_declares_no_rope_scaling_and_no_window() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_GGUF_PATH to a local .gguf model file");
+        eprintln!("skipped: set MUMMU_GGUF_PATH to a local .gguf model file");
+        return;
     };
     let f = GgufFile::open(&path).expect("header parses");
 
@@ -168,12 +171,14 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 #[ignore = "needs the local GGUF (MUMMU_GGUF_PATH) + safetensors (MUMMU_QWEN2_DIR) of the same model"]
 fn real_qwen2_gguf_dequant_matches_the_true_weights() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_GGUF_PATH to the qwen2.5-1.5b-instruct q4_k_m gguf");
+        eprintln!("skipped: set MUMMU_GGUF_PATH to the qwen2.5-1.5b-instruct q4_k_m gguf");
+        return;
     };
-    let st_dir = std::env::var_os("MUMMU_QWEN2_DIR").map(PathBuf::from);
-    let Some(st) = st_dir.filter(|d| d.join("model.safetensors").is_file()) else {
-        panic!("set MUMMU_QWEN2_DIR to the same model's safetensors dir");
+    let Some(st) = std::env::var_os("MUMMU_QWEN2_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_QWEN2_DIR to the same model's safetensors dir");
+        return;
     };
+    assert!(st.join("model.safetensors").is_file(), "MUMMU_QWEN2_DIR has no model.safetensors: {}", st.display());
     let st = st.join("model.safetensors");
     let f = GgufFile::open(&path).expect("header parses");
 
@@ -218,12 +223,14 @@ fn real_qwen2_gguf_dequant_matches_the_true_weights() {
 #[ignore = "needs the local GGUF (MUMMU_GGUF_PATH) + safetensors dir (MUMMU_QWEN2_DIR)"]
 fn real_qwen2_gguf_tokenizer_matches_the_hf_tokenizer() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_GGUF_PATH to the qwen2.5-1.5b-instruct q4_k_m gguf");
+        eprintln!("skipped: set MUMMU_GGUF_PATH to the qwen2.5-1.5b-instruct q4_k_m gguf");
+        return;
     };
-    let dir = std::env::var_os("MUMMU_QWEN2_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer.json").is_file())
-        .expect("set MUMMU_QWEN2_DIR to the same model's safetensors dir (tokenizer.json)");
+    let Some(dir) = std::env::var_os("MUMMU_QWEN2_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_QWEN2_DIR to the same model's safetensors dir (tokenizer.json)");
+        return;
+    };
+    assert!(dir.join("tokenizer.json").is_file(), "MUMMU_QWEN2_DIR has no tokenizer.json: {}", dir.display());
 
     let f = GgufFile::open(&path).expect("header parses");
     let ours = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer builds from metadata");
@@ -268,13 +275,14 @@ fn real_qwen2_gguf_tokenizer_matches_the_hf_tokenizer() {
 
 fn lfm2_gguf_path() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("MUMMU_LFM2_GGUF_PATH")?);
-    path.is_file().then_some(path)
+    assert!(path.is_file(), "MUMMU_LFM2_GGUF_PATH is not a file: {}", path.display());
+    Some(path)
 }
 
 fn lfm2_dir() -> Option<PathBuf> {
-    std::env::var_os("MUMMU_LFM2_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.join("model.safetensors").is_file())
+    let dir = PathBuf::from(std::env::var_os("MUMMU_LFM2_DIR")?);
+    assert!(dir.join("model.safetensors").is_file(), "MUMMU_LFM2_DIR has no model.safetensors: {}", dir.display());
+    Some(dir)
 }
 
 /// LFM2.5 mapping proof against the TRUE weights: every F32 tensor in the
@@ -284,10 +292,12 @@ fn lfm2_dir() -> Option<PathBuf> {
 #[ignore = "needs the local LFM2.5 GGUF (MUMMU_LFM2_GGUF_PATH) + safetensors (MUMMU_LFM2_DIR)"]
 fn real_lfm2_gguf_f32_tensors_match_the_true_weights() {
     let Some(path) = lfm2_gguf_path() else {
-        panic!("set MUMMU_LFM2_GGUF_PATH to the lfm2.5-1.2b q4_k_m gguf");
+        eprintln!("skipped: set MUMMU_LFM2_GGUF_PATH to the lfm2.5-1.2b q4_k_m gguf");
+        return;
     };
     let Some(dir) = lfm2_dir() else {
-        panic!("set MUMMU_LFM2_DIR to the same model's safetensors dir");
+        eprintln!("skipped: set MUMMU_LFM2_DIR to the same model's safetensors dir");
+        return;
     };
     let st = dir.join("model.safetensors");
     let f = GgufFile::open(&path).expect("header parses");
@@ -336,9 +346,13 @@ fn real_lfm2_gguf_f32_tensors_match_the_true_weights() {
 #[ignore = "needs the local LFM2.5 GGUF (MUMMU_LFM2_GGUF_PATH) + safetensors dir (MUMMU_LFM2_DIR)"]
 fn real_lfm2_gguf_tokenizer_matches_the_hf_tokenizer() {
     let Some(path) = lfm2_gguf_path() else {
-        panic!("set MUMMU_LFM2_GGUF_PATH to the lfm2.5-1.2b q4_k_m gguf");
+        eprintln!("skipped: set MUMMU_LFM2_GGUF_PATH to the lfm2.5-1.2b q4_k_m gguf");
+        return;
     };
-    let dir = lfm2_dir().expect("set MUMMU_LFM2_DIR to the safetensors dir");
+    let Some(dir) = lfm2_dir() else {
+        eprintln!("skipped: set MUMMU_LFM2_DIR to the safetensors dir");
+        return;
+    };
     let f = GgufFile::open(&path).expect("header parses");
     let ours = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer builds");
     let reference =

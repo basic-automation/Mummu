@@ -17,14 +17,16 @@ use mummu::quant::QuantPolicy;
 
 fn gguf_path() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF_PATH")?);
-    p.is_file().then_some(p)
+    assert!(p.is_file(), "MUMMU_OLMOE_GGUF_PATH is not a file: {}", p.display());
+    Some(p)
 }
 
 #[tokio::test]
 #[ignore = "needs the local OLMoE GGUF (MUMMU_OLMOE_GGUF_PATH)"]
 async fn olmoe_per_expert_q8_agrees_with_f32_and_answers() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_OLMOE_GGUF_PATH to an OLMoE GGUF file");
+        eprintln!("skipped: set MUMMU_OLMOE_GGUF_PATH to an OLMoE GGUF file");
+        return;
     };
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");

@@ -39,10 +39,13 @@ const LOGPROB_ABS_TOLERANCE: f64 = 7.5e-1;
 /// `parity_f16`'s so concurrent legs never collide.
 const PORT_BASE: u16 = 18481;
 
-fn env_path(var: &str, what: &str) -> PathBuf {
-    let p = std::env::var_os(var).map_or_else(|| panic!("set {var} to {what}"), PathBuf::from);
+fn env_path(var: &str, what: &str) -> Option<PathBuf> {
+    let Some(p) = std::env::var_os(var).map(PathBuf::from) else {
+        eprintln!("skipped: set {var} to {what}");
+        return None;
+    };
     assert!(p.is_file(), "{var} is not a file: {}", p.display());
-    p
+    Some(p)
 }
 
 #[tokio::test]
@@ -53,10 +56,7 @@ async fn olmoe_q4_gguf_matches_llama_cpp_on_the_same_file() {
     // The zoo's first MoE leg. Our side runs on the CPU backend — the ~28 GB
     // f32 resident-everything build does not fit a 16 GB card; parity is
     // backend-independent by construction (same weights, same math).
-    let gguf = env_path(
-        "MUMMU_OLMOE_GGUF_PATH",
-        "the OLMoE-1B-7B-0125-Instruct q4_k_m gguf",
-    );
+    let Some(gguf) = env_path("MUMMU_OLMOE_GGUF_PATH", "the OLMoE-1B-7B-0125-Instruct q4_k_m gguf") else { return };
     // OLMoE has no hardcoded ChatMl renderer yet: render its zephyr-style
     // template (from the GGUF's own chat_template metadata) by hand, BOS
     // first — both sides get the identical id array, so no template stack is

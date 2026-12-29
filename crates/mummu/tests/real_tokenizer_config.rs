@@ -17,15 +17,18 @@ use mummu::tok_config::{TokenizerConfig, ToolCallConvention};
 use tokenizers::Tokenizer;
 
 fn dir() -> Option<PathBuf> {
-    std::env::var_os("MUMMU_QWEN3_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.join("tokenizer_config.json").is_file())
+    let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN3_DIR")?);
+    assert!(dir.join("tokenizer_config.json").is_file(), "MUMMU_QWEN3_DIR has no tokenizer_config.json: {}", dir.display());
+    Some(dir)
 }
 
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn qwen3_config_special_ids_agree_with_the_tokenizer() {
-    let dir = dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let cfg = TokenizerConfig::from_dir(&dir).expect("tokenizer_config.json parses");
 
     // Qwen3 declares ChatML's <|im_end|> as EOS and <|endoftext|> as PAD, with

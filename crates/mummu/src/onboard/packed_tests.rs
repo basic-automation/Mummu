@@ -479,7 +479,13 @@ fn layers_may_have_down_in_types_of_their_own() {
 #[test]
 #[ignore = "writes a real model's file"]
 fn a_real_file_is_written_end_to_end() {
+    let missing: Vec<&str> = ["MUMMU_SPLIT_GGUF", "MUMMU_SPLIT_OUT"].into_iter().filter(|k| std::env::var_os(k).is_none()).collect();
+    if !missing.is_empty() {
+        eprintln!("skipped: {} fixture var(s) unset: {}", missing.len(), missing.join(", "));
+        return;
+    }
     let (from, to) = ["MUMMU_SPLIT_GGUF", "MUMMU_SPLIT_OUT"].map(|k| std::path::PathBuf::from(std::env::var_os(k).expect(k))).into();
+    assert!(from.is_file(), "MUMMU_SPLIT_GGUF is not a file: {}", from.display());
     let ty = if std::env::var_os("MUMMU_SPLIT_F16").is_some() { GgmlType::F16 } else { GgmlType::Q80 };
     let bytes = end_to_end(&GgufFile::open(&from).unwrap(), ty, ty);
     println!("{} bytes from {}", bytes.len(), std::fs::metadata(&from).unwrap().len());

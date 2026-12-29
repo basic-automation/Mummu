@@ -26,7 +26,8 @@ use mummu::template::{ImportedTemplate, Renderer};
 
 fn qwen3_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN3_DIR")?);
-    dir.is_dir().then_some(dir)
+    assert!(dir.is_dir(), "MUMMU_QWEN3_DIR is not a directory: {}", dir.display());
+    Some(dir)
 }
 
 fn weather_spec() -> ToolSpec {
@@ -68,7 +69,10 @@ fn diff(label: &str, ours: &str, reference: &str) -> String {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn imported_qwen3_template_byte_matches_the_family_renderer() {
-    let dir = qwen3_dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = qwen3_dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let imported = ImportedTemplate::from_dir(&dir).expect("the checkpoint's template compiles");
     let family = ChatMl::qwen3();
 
@@ -119,12 +123,11 @@ fn imported_qwen3_template_byte_matches_the_family_renderer() {
 #[test]
 #[ignore = "needs the local LFM2.5 checkpoint dir (MUMMU_LFM2_DIR) with chat_template.jinja"]
 fn imported_lfm2_template_byte_matches_the_family_renderer() {
-    let Some(dir) = std::env::var_os("MUMMU_LFM2_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir())
-    else {
-        panic!("set MUMMU_LFM2_DIR to an LFM2.5 checkpoint dir");
+    let Some(dir) = std::env::var_os("MUMMU_LFM2_DIR").map(PathBuf::from) else {
+        eprintln!("skipped: set MUMMU_LFM2_DIR to an LFM2.5 checkpoint dir");
+        return;
     };
+    assert!(dir.is_dir(), "MUMMU_LFM2_DIR is not a directory: {}", dir.display());
     let imported = ImportedTemplate::from_dir(&dir).expect("standalone chat_template.jinja loads");
     let family = ChatMl::lfm2();
 
@@ -168,7 +171,10 @@ fn imported_lfm2_template_byte_matches_the_family_renderer() {
 #[test]
 #[ignore = "needs the local Qwen3 checkpoint dir (MUMMU_QWEN3_DIR)"]
 fn renderer_falls_back_to_the_checkpoint_template_when_no_family_renderer() {
-    let dir = qwen3_dir().expect("set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+    let Some(dir) = qwen3_dir() else {
+        eprintln!("skipped: set MUMMU_QWEN3_DIR to a Qwen3 checkpoint dir");
+        return;
+    };
     let fallback = Renderer::for_checkpoint(None, &dir).expect("falls back to the template");
     assert!(matches!(fallback, Renderer::Imported(_)));
 

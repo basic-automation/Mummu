@@ -5027,7 +5027,11 @@ mod device_tests {
         }
         let over = || END.lock().unwrap().is_some_and(|t| Instant::now() >= t);
         let _restore = Restore(KNOB_LIMIT.replace(Duration::from_secs(10)));
-        let path = std::path::PathBuf::from(std::env::var("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+        let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: set MUMMU_OLMOE_GGUF to a local OLMoE GGUF");
+            return;
+        };
+        assert!(path.is_file(), "MUMMU_OLMOE_GGUF is not a file: {}", path.display());
         let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
         let id = format!("sliced-{}", std::process::id());
         let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the model loads");

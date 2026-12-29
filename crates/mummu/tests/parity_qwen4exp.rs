@@ -47,7 +47,8 @@ use qwen4exp_fixture::{FIRST_SHARD, Fixture, compare_leg};
 fn first_shard() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR")?);
     let p = dir.join(FIRST_SHARD);
-    p.is_file().then_some(p)
+    assert!(p.is_file(), "MUMMU_QWEN4EXP_DIR holds no first shard: {}", p.display());
+    Some(p)
 }
 
 /// `(VmRSS, VmHWM)` of this process in MiB, from `/proc/self/status`.
