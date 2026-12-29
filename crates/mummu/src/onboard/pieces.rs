@@ -15,6 +15,13 @@
 //!   the residents' recorded launch, computes the others meanwhile and
 //!   writes their sum where the next piece adds it. One transfer each way,
 //!   the second only when an expert was at home;
+//! - a sparse-attention indexer while attention is dense: its key write
+//!   is recorded with its neighbours and the host keeps the key after the
+//!   replay. Once its rows select, the recordings are remade with the
+//!   indexer and the attention behind it left out;
+//! - a per-layer embedding whose table is at home: the row depends on the
+//!   token alone, so it is looked up at the start of the token into a
+//!   fixed buffer and the rest of the node is recorded;
 //! - any other node nothing can record: run op by op, its outputs copied
 //!   into fixed buffers the next piece reads.
 //!
@@ -27,8 +34,8 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
 
-use super::ir::{Block, ExpertLayer, Graph, StateKind};
-use super::run::{Exec, Slots};
+use super::ir::{Block, ExpertLayer, Graph, Node, StateKind};
+use super::run::{Exec, NodeState, Slots};
 use super::static_step::{GraphStatic, StaticSteps};
 use crate::capture::{StaticState as _, lock};
 use crate::nn::static_kv::{StepInputs, overwrite};
@@ -79,6 +86,8 @@ struct Left {
     slots: Vec<(usize, Tensor<3>)>,
     logits: Option<Tensor<2>>,
     routed: Option<Sent>,
+    /// Indexer keys written in the piece, by node, for the host to keep.
+    keys: Vec<(usize, Tensor<3>)>,
 }
 
 /// A split layer's routing.
@@ -174,6 +183,9 @@ pub(super) struct Parts {
     under: Arc<Under>,
     tokens: Arc<Mutex<Tensor<2, Int>>>,
     positions: Arc<Mutex<Tensor<1, Int>>>,
+    /// Per-layer row buffers, by node: looked up where the table lives at
+    /// the start of the token, read by the recording that holds the node.
+    rows: Vec<(usize, Arc<Mutex<Tensor<3>>>)>,
     pieces: Vec<Piece>,
     /// The positions' tensors, recorded.
     inputs: Option<(Recording<Vec<StepInputs>>, Arc<StaticSteps>)>,
@@ -242,14 +254,47 @@ pub(super) fn always_on(r: &ExpertLayer, device: &Device) -> bool {
         && r.pool.bias(r.layer).is_none_or(|b| b.device() == *device)
 }
 
+/// A per-layer embedding node split for a recording: its table is at home
+/// and the rest of it runs on `device`, so the row is looked up at the
+/// start of the token and only the rest is recorded.
+fn split_rows<'a>(n: &'a Node, device: &Device) -> Option<&'a crate::nn::LayerRows> {
+    match &n.block {
+        Block::LayerRows(r)
+            if n.device.as_ref().unwrap_or(device) == device
+                && r.table.weight.val().device() != *device
+                && r.proj.weight.val().device() == *device
+                && r.norm.gamma.val().device() == *device =>
+        {
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+/// Has an indexer of `g` reached the rows it selects among? Its cached
+/// keys are the position of the next token, so this needs no read-back.
+fn indexer_sparse(g: &Graph, st: &mut GraphStatic) -> bool {
+    g.nodes.iter().any(|n| match &n.block {
+        Block::Indexer { indexer, state } => {
+            let NodeState::Index(ix) = st.slot_state(*state, 0) else { unreachable!("per-slot indexer") };
+            ix.len(indexer.dim) >= indexer.keep()
+        }
+        _ => false,
+    })
+}
+
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
     let mut behind_indexer = false;
     g.nodes
         .iter()
         .map(|n| {
-            if matches!(n.block, Block::Indexer { .. }) {
+            if let Block::Indexer { indexer, .. } = &n.block {
                 behind_indexer = sparse;
-                return Kind::Plain;
+                // While attention is dense the node is its key write
+                // alone, and that records; selection is the host's, and
+                // the recordings are remade for it (`indexer_sparse`).
+                let writes = !sparse && n.device.as_ref().unwrap_or(device) == device && indexer.k_proj.weight.val().device() == *device;
+                return if writes { Kind::Recorded } else { Kind::Plain };
             }
             let attn = matches!(n.block, Block::Attn { .. });
             let hold = behind_indexer;
@@ -257,7 +302,7 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
             if hold {
                 return Kind::Plain;
             }
-            if g.recordable(n, device) {
+            if split_rows(n, device).is_some() || g.recordable(n, device) {
                 return Kind::Recorded;
             }
             match &n.block {
@@ -356,6 +401,15 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
         kept.clear();
         crate::backend::return_memory(&device);
     }
+    // The dense recordings hold an indexer's key write alone. Once its
+    // rows select, this step runs op by op and the next records the form
+    // with the indexer and the attention behind it left out.
+    if !kept.sparse && indexer_sparse(g, st) {
+        kept.clear();
+        kept.sparse = true;
+        st.kept = kept;
+        return None;
+    }
     if kept.parts.is_empty() && !applies(g, &device) {
         kept.not_for = Some(of);
         st.kept = kept;
@@ -386,6 +440,16 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
                 under: Arc::default(),
                 tokens: Arc::new(Mutex::new(Tensor::zeros([1, 1], (&device, tokens.dtype())))),
                 positions: Arc::new(Mutex::new(Tensor::zeros([1], (&device, positions.dtype())))),
+                rows: g
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ni, n)| {
+                        let r = split_rows(n, &device)?;
+                        let w = r.table.weight.val().dims()[1];
+                        Some((ni, Arc::new(Mutex::new(Tensor::zeros([1, 1, w], (&device, r.table.weight.val().dtype()))))))
+                    })
+                    .collect(),
                 pieces: plan(&kinds(g, &device, kept.sparse)),
                 inputs: None,
                 parts: Vec::new(),
@@ -439,6 +503,13 @@ impl Parts {
     fn run(&mut self, g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, len: usize, device: &Device) -> Ran {
         refresh(&mut lock(&self.tokens), [0..1, 0..1], tokens);
         refresh(&mut lock(&self.positions), [0..1], positions);
+        // The per-layer rows depend on the token alone: look them up where
+        // the table lives now, into the buffers the recordings read.
+        for (ni, buf) in &self.rows {
+            let Block::LayerRows(r) = &g.nodes[*ni].block else { unreachable!("a row buffer's node") };
+            overwrite(&mut lock(buf), r.row(lock(&self.tokens).clone()).to_device(device));
+        }
+        let rows: Vec<(usize, Tensor<3>)> = self.rows.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
         let under = Arc::clone(&self.under);
         // Stores on other devices are read by plain nodes only.
         let elsewhere = |st: &GraphStatic| -> Vec<Option<StepInputs>> {
@@ -493,6 +564,19 @@ impl Parts {
                         unsafe { step.replay() }
                     };
                     logits = left.logits.clone();
+                    // The indexer keys this piece wrote, kept for the rows
+                    // that will select among them. A copy each: the
+                    // recording's buffer is overwritten by the next replay.
+                    let keys = left.keys.clone();
+                    if !keys.is_empty() {
+                        under.with(|g, st| {
+                            for (ni, k) in keys {
+                                let Block::Indexer { indexer, state } = &g.nodes[ni].block else { unreachable!("a key's node") };
+                                let NodeState::Index(ix) = st.slot_state(*state, 0) else { unreachable!("per-slot indexer") };
+                                indexer.push_pending(ix, k.add_scalar(0.0));
+                            }
+                        });
+                    }
                     if let (Some(s), Some(sent)) = (split.as_mut(), &left.routed) {
                         let r = g.nodes[s.node].block.routed().expect("a split node routes");
                         s.middle(r, sent, device);
@@ -503,7 +587,7 @@ impl Parts {
                     let mut slots = slots_of(reads);
                     let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
                     let (out, sparse) = under.with(|g, st| {
-                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None };
+                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None, keys: None, rows: &rows };
                         let out = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
                         let Exec::Static { sparse, .. } = cx else { unreachable!() };
                         (out, sparse)
@@ -515,7 +599,7 @@ impl Parts {
                         // The rest of this step reads the indexer's mask.
                         let from = nodes.end;
                         let y = under.with(|g, st| {
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse };
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse, keys: None, rows: &rows };
                             g.walk_part(&mut cx, device, &mut slots, from..g.nodes.len())
                         });
                         return Ran::Sparse(y.expect("a causal-LM graph ends in a head"));
@@ -603,6 +687,7 @@ impl Parts {
                     r.pool.bank(r.layer).and_then(|b| b.table().cloned())
                 });
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
+                let row_bufs = self.rows.clone();
                 let step = record(
                     under,
                     device,
@@ -617,7 +702,12 @@ impl Parts {
                                 slots[node.output] = Some(y.reshape([1, 1, w]));
                             }
                             let (tk, ps) = (lock(&tk).clone(), lock(&ps).clone());
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None };
+                            // Taken anew each call, as a plain piece's
+                            // buffers are: the row buffer is written in
+                            // place at the start of every token.
+                            let rows: Vec<(usize, Tensor<3>)> = row_bufs.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
+                            let mut keys = Vec::new();
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None, keys: Some(&mut keys), rows: &rows };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
                             let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
                             // A value that is a view of a buffer or of another
@@ -625,7 +715,8 @@ impl Parts {
                             // leaves is held for good.
                             let own = |t: Tensor<3>| if t.can_mut() { t } else { t.add_scalar(0.0) };
                             let left = last.iter().map(|&s| (s, own(slots[s].take().expect("a live slot was written")))).collect();
-                            Left { slots: left, logits, routed }
+                            let keys = keys.into_iter().map(|(n, k)| (n, own(k))).collect();
+                            Left { slots: left, logits, routed, keys }
                         })
                     }),
                 );
@@ -647,7 +738,8 @@ impl Parts {
             let mark = st.mark();
             let mut slots = slots_of(reads);
             let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
-            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None };
+            let rows: Vec<(usize, Tensor<3>)> = self.rows.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
+            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None, keys: None, rows: &rows };
             let _ = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
             let Exec::Static { st, .. } = cx else { unreachable!() };
             st.rewind(mark);
@@ -883,6 +975,31 @@ mod tests {
             }
             assert_eq!(seen, (0..9).collect::<Vec<_>>(), "{ks:?}");
         }
+    }
+
+    /// An indexer's key write records with its neighbours while attention
+    /// is dense, and cuts the step once its rows select; a per-layer
+    /// embedding node records either way (its table here, split where the
+    /// table is at home).
+    #[test]
+    fn indexer_and_layer_rows_record_in_the_dense_range() {
+        let device = crate::backend::cpu_device();
+        let g = super::super::toys::Toy::streams().graph(&device);
+        let at: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.block, Block::Indexer { .. })).map(|(i, _)| i).collect();
+        assert!(!at.is_empty(), "the streams toy has indexers");
+        let dense = kinds(&g, &device, false);
+        let sparse = kinds(&g, &device, true);
+        for i in at {
+            assert_eq!(dense[i], Recorded, "node {i} dense");
+            assert_eq!(sparse[i], Plain, "node {i} sparse");
+            // The attention behind it is held out only in the sparse form.
+            let attn = g.nodes[i..].iter().position(|n| matches!(n.block, Block::Attn { .. })).map(|p| i + p).expect("attention behind the indexer");
+            assert_eq!(sparse[attn], Plain, "attention at {attn} sparse");
+        }
+        let g = super::super::toys::Toy::borrowing().graph(&device);
+        let at: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.block, Block::LayerRows(_))).map(|(i, _)| i).collect();
+        assert_eq!(at.len(), 1, "the borrowing toy has one per-layer embedding node");
+        assert_eq!(kinds(&g, &device, false)[at[0]], Recorded);
     }
 
     fn pool(g: &Graph) -> Arc<crate::nn::ExpertPool> {

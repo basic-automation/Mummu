@@ -580,6 +580,14 @@ pub(super) enum Exec<'a> {
         /// A QSA indexer's kept-cell mask for the next attention node,
         /// `[k, 1, 1, len]` (replaces the step's causal mask).
         sparse: Option<Tensor<4>>,
+        /// Indexer keys a recorded piece leaves for the host to keep, by
+        /// node: the key write is recorded and selection is not this
+        /// step's (attention is dense). `None`: indexers select as usual.
+        keys: Option<&'a mut Vec<(usize, Tensor<3>)>>,
+        /// Per-layer rows looked up before the step, by node: a recorded
+        /// [`Block::LayerRows`] whose table is at home reads its row here
+        /// instead of gathering it inside the recording.
+        rows: &'a [(usize, Tensor<3>)],
     },
 }
 
@@ -1245,8 +1253,17 @@ impl Graph {
                     crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device()))
                 }
                 Block::LayerRows(r) => {
-                    let ids = token_ids(cx, &r.table.weight.val().device());
-                    r.forward(arg(0), ids)
+                    let row = match &*cx {
+                        Exec::Static { rows, .. } => rows.iter().find(|(n, _)| *n == ni).map(|(_, t)| t.clone()),
+                        Exec::Dynamic { .. } => None,
+                    };
+                    match row {
+                        Some(row) => r.forward_rows(arg(0), row),
+                        None => {
+                            let ids = token_ids(cx, &r.table.weight.val().device());
+                            r.forward(arg(0), ids)
+                        }
+                    }
                 }
                 Block::LayerInput(l) => {
                     let x = arg(0);
@@ -1608,6 +1625,13 @@ impl Graph {
                         Exec::Dynamic { past, cache, pos, .. } => {
                             let NodeState::Index(st) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                             pos.sparse = indexer.select(&x, *past, st);
+                        }
+                        Exec::Static { keys: Some(keys), .. } => {
+                            // A recorded piece in the dense range: the key
+                            // write alone, left for the host to keep after
+                            // the replay. Selection starts where the
+                            // recordings are remade without this form.
+                            keys.push((ni, crate::nn::linear(&indexer.k_proj, x.clone())));
                         }
                         Exec::Static { st, positions, steps, sparse, .. } => {
                             let pos = host_ints(*positions);
