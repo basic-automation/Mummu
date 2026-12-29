@@ -42,7 +42,10 @@ const SERIAL_MACS: usize = 1 << 17;
 
 /// Attention on the host: `q [b, nh, t, hd]`, `k`/`v [b, nkv, kv, hd]` →
 /// `[b, nh, t, hd]` in `q`'s dtype, each row over the keys `sight` gives
-/// it (row `i` is at `kv - t + i`). An f16 cache is read as it is.
+/// it (row `i` is at `kv - t + i`). An f16 cache is read as it is, and an
+/// e4m3 cache (codes in a `U8` tensor) as its codes: its per-head scales
+/// are the caller's to fold into `q` and the result, which is where a
+/// scalar a head belongs.
 ///
 /// # Panics
 ///
@@ -54,7 +57,8 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Si
     assert!(nkv >= 1 && nh.is_multiple_of(nkv), "host attention: {nh} heads over {nkv} kv heads");
     assert!(!sight.causal || kv >= t, "host attention: causal with fewer keys ({kv}) than queries ({t})");
     let f = |x: Tensor<4>| x.cast(DType::F32).into_dispatch();
-    let (k, v) = if (k.dtype(), v.dtype()) == (DType::F16, DType::F16) { (k.into_dispatch(), v.into_dispatch()) } else { (f(k), f(v)) };
+    let stored = matches!((k.dtype(), v.dtype()), (DType::F16, DType::F16) | (DType::U8, DType::U8));
+    let (k, v) = if stored { (k.into_dispatch(), v.into_dispatch()) } else { (f(k), f(v)) };
     Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention(f(q), k, v, scale, sight)).cast(dt)
 }
 
@@ -63,14 +67,20 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Si
 /// read in place (it is shared with the cache entry, so taking its data
 /// would copy every cached key and value on every step).
 pub trait HostAttnOps: Backend {
-    /// [`attention`] in f32, over keys and values in f32 or f16.
+    /// [`attention`] in f32, over keys and values in f32, f16 or e4m3.
     fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
-    /// [`append`] of the same dtype, f32 or f16.
+    /// [`append`] of the same dtype, f32, f16 or e4m3 codes.
     fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self>;
-    /// [`reserve`] in f32 or f16.
+    /// [`reserve`] in f32, f16 or e4m3 codes.
     fn host_reserve(past: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
     /// [`halved`].
     fn host_halved(x: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
+    /// [`quantized`]: `x` as e4m3 codes at `scales` a head.
+    fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
+    /// [`append_quantized`]: `new` encoded at `scales` a head, appended.
+    fn host_append_quantized(past: FloatTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self>;
+    /// [`dequantized`]: codes at `scales` a head, in f32.
+    fn host_dequantized(codes: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self>;
 }
 
 mod flex_impl {
@@ -106,6 +116,8 @@ mod flex_impl {
             let (k0, v0) = (k.layout().start_offset(), v.layout().start_offset());
             let out = if k.dtype() == DType::F16 {
                 super::attend_host(qs, (&k.storage::<f16>()[k0..], kc), (&v.storage::<f16>()[v0..], vc), dims, [nkv, kv], scale, sight)
+            } else if k.dtype() == DType::U8 {
+                super::attend_host(qs, (&k.storage::<u8>()[k0..], kc), (&v.storage::<u8>()[v0..], vc), dims, [nkv, kv], scale, sight)
             } else {
                 super::attend_host(qs, (&k.storage::<f32>()[k0..], kc), (&v.storage::<f32>()[v0..], vc), dims, [nkv, kv], scale, sight)
             };
@@ -132,6 +144,7 @@ mod flex_impl {
         fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self> {
             match past.dtype() {
                 DType::F16 => append_f16(past, &new),
+                DType::U8 => append_u8(past, &new),
                 _ => append_f32(past, &new),
             }
         }
@@ -142,7 +155,89 @@ mod flex_impl {
             }
             match past.dtype() {
                 DType::F16 => grow_f16(past, rows, roomy(rows)).0,
+                DType::U8 => grow_u8(past, rows, roomy(rows)).0,
                 _ => grow_f32(past, rows, roomy(rows)).0,
+            }
+        }
+
+        fn host_quantized(x: FloatTensor<Self>, scales: FloatTensor<Self>, rows: usize) -> FloatTensor<Self> {
+            let dims @ [b, n, have, hd]: [usize; 4] = x.layout().shape().dims();
+            let cap = roomy(rows.max(have));
+            let mut buf = FlexTensor::zeros([b, n, cap, hd].into(), DType::U8);
+            let (x, from) = match heads(&x) {
+                Some(from) => (x, from),
+                None => (x.to_contiguous(), have),
+            };
+            let scales = scales.to_contiguous();
+            let scales = scales.as_slice::<f32>().expect("contiguous f32 scales");
+            let to = buf.try_storage_mut::<u8>().expect("a fresh buffer");
+            encode(&x, from, have, hd, scales, to, cap);
+            buf.with_layout(spaced(dims, cap))
+        }
+
+        fn host_append_quantized(past: FloatTensor<Self>, new: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self> {
+            let [b, n, rows, hd]: [usize; 4] = past.layout().shape().dims();
+            let t = new.layout().shape()[2];
+            let all = rows + t;
+            let new = new.to_contiguous();
+            let scales = scales.to_contiguous();
+            let scales = scales.as_slice::<f32>().expect("contiguous f32 scales");
+            let (mut to, cap) = grow_u8(past, all, roomy(all));
+            let slots = to.try_storage_mut::<u8>().expect("a cache of its own");
+            // The new rows land behind each head's cached ones, encoded
+            // at the head's scale (past it, they saturate).
+            let mut room = vec![0u8; b * n * t * hd];
+            encode(&new, t, t, hd, scales, &mut room, t);
+            for (h, src) in room.chunks_exact((t * hd).max(1)).enumerate() {
+                slots[(h * cap + rows) * hd..][..t * hd].copy_from_slice(src);
+            }
+            to.with_layout(spaced([b, n, all, hd], cap))
+        }
+
+        fn host_dequantized(codes: FloatTensor<Self>, scales: FloatTensor<Self>) -> FloatTensor<Self> {
+            let dims @ [b, n, rows, hd]: [usize; 4] = codes.layout().shape().dims();
+            let (codes, from) = match heads(&codes) {
+                Some(from) => (codes, from),
+                None => (codes.to_contiguous(), rows),
+            };
+            let scales = scales.to_contiguous();
+            let scales = scales.as_slice::<f32>().expect("contiguous f32 scales");
+            let old = &codes.storage::<u8>()[codes.layout().start_offset()..];
+            let mut out = vec![0f32; b * n * rows * hd];
+            for h in 0..b * n {
+                let (src, dst) = (&old[h * from * hd..][..rows * hd], &mut out[h * rows * hd..][..rows * hd]);
+                for (d, &c) in dst.iter_mut().zip(src) {
+                    *d = super::cell::e4m3_decode(c) * scales[h];
+                }
+            }
+            FlexTensor::from_data(TensorData::new(out, dims))
+        }
+    }
+
+    /// `x`'s heads (each `from` rows of room, `have` filled) as e4m3
+    /// codes in `to` (each head `cap` rows of room), at `scales` a head.
+    fn encode(x: &FlexTensor, from: usize, have: usize, hd: usize, scales: &[f32], to: &mut [u8], cap: usize) {
+        let heads = scales.len();
+        let at = x.layout().start_offset();
+        let put = |h: usize, src: &[f32], to: &mut [u8]| {
+            let by = 1.0 / scales[h];
+            for (d, &v) in to[h * cap * hd..][..have * hd].iter_mut().zip(src) {
+                *d = super::cell::e4m3_encode(v * by);
+            }
+        };
+        if x.dtype() == DType::F16 {
+            let old = &x.storage::<f16>()[at..];
+            let mut row = vec![0f32; have * hd];
+            for h in 0..heads {
+                for (d, &v) in row.iter_mut().zip(&old[h * from * hd..][..have * hd]) {
+                    *d = v.to_f32();
+                }
+                put(h, &row, to);
+            }
+        } else {
+            let old = &x.storage::<f32>()[at..];
+            for h in 0..heads {
+                put(h, &old[h * from * hd..][..have * hd], to);
             }
         }
     }
@@ -189,7 +284,7 @@ mod flex_impl {
             }
         )*};
     }
-    append_rows!(append_f32, grow_f32: f32, append_f16, grow_f16: f16);
+    append_rows!(append_f32, grow_f32: f32, append_f16, grow_f16: f16, append_u8, grow_u8: u8);
 
     /// `[b, heads, rows, hd]` with each head's rows at the front of room for
     /// `cap`.
@@ -218,6 +313,32 @@ pub fn reserve(past: Tensor<4>, rows: usize) -> Tensor<4> {
 /// `x` (f32) as an f16 cache with room for `rows` rows in all.
 pub fn halved(x: Tensor<4>, rows: usize) -> Tensor<4> {
     Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_halved(x.into_dispatch(), rows))
+}
+
+/// The scales of an e4m3 cache as a tensor for the host ops.
+fn scales_tensor(scales: &[f32], device: &burn::tensor::Device) -> burn::backend::tensor::FloatTensor<burn::backend::Dispatch> {
+    burn::tensor::Tensor::<1>::from_data(burn::tensor::TensorData::new(scales.to_vec(), [scales.len()]), device).into_dispatch()
+}
+
+/// `x` (f32 or f16) as an e4m3 cache — codes in a `U8` tensor — at
+/// `scales` a head (`b * nkv` of them), with room for `rows` rows.
+pub fn quantized(x: Tensor<4>, scales: &[f32], rows: usize) -> Tensor<4> {
+    let scales = scales_tensor(scales, &x.device());
+    Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_quantized(x.into_dispatch(), scales, rows))
+}
+
+/// `new` encoded at `scales` a head and appended to the e4m3 cache
+/// `past`, into the room behind its rows where it is uniquely held.
+pub fn append_quantized(past: Tensor<4>, new: Tensor<4>, scales: &[f32]) -> Tensor<4> {
+    let scales = scales_tensor(scales, &past.device());
+    Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_append_quantized(past.into_dispatch(), new.into_dispatch(), scales))
+}
+
+/// An e4m3 cache's values in f32, at `scales` a head: what every path
+/// that does not read codes where they lie attends over.
+pub fn dequantized(codes: Tensor<4>, scales: &[f32]) -> Tensor<4> {
+    let scales = scales_tensor(scales, &codes.device());
+    Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_dequantized(codes.into_dispatch(), scales))
 }
 
 /// Host body of [`attention`] over row-major slices; `k` and `v` come with
@@ -782,6 +903,14 @@ mod tests {
             let got = attend_host(&q, (&kh, kv), (&vh, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
             let want = attend_host(&q, (&kb, kv), (&vb, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
             assert_eq!(got, want, "f16, shape {:?}", (b, nh, nkv, t, kv, hd, sight));
+            // An e4m3 cache gives what its codes' values in f32 give.
+            let codes = |x: &[f32]| x.iter().map(|&x| super::cell::e4m3_encode(x)).collect::<Vec<_>>();
+            let back8 = |x: &[u8]| x.iter().map(|&x| super::cell::e4m3_decode(x)).collect::<Vec<_>>();
+            let (kc, vc) = (codes(&k), codes(&v));
+            let (kb, vb) = (back8(&kc), back8(&vc));
+            let got = attend_host(&q, (&kc, kv), (&vc, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
+            let want = attend_host(&q, (&kb, kv), (&vb, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
+            assert_eq!(got, want, "e4m3, shape {:?}", (b, nh, nkv, t, kv, hd, sight));
         }
     }
 
