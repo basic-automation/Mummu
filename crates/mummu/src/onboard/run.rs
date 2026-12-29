@@ -2172,6 +2172,15 @@ impl CausalLm for Graph {
         let _ = self.run_micro(new_ids, past, cache, device, &Until::State);
     }
 
+    fn forward_placed(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device, placed: &[crate::vision::Placed], need_logits: bool) -> Option<Tensor<2>> {
+        // An image has no token to look its rows for every layer up by.
+        if self.nodes.iter().any(|n| matches!(n.block, Block::LayerRows(_))) {
+            return None;
+        }
+        let x = crate::vision::splice(crate::disk::token_rows(self, new_ids, device), past, placed);
+        self.forward_embeds(x, past, cache, device, need_logits)
+    }
+
     fn is_eos(&self, id: u32) -> bool {
         self.eos.contains(&id)
     }

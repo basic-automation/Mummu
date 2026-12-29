@@ -63,6 +63,24 @@ pub trait CausalLm {
         let _ = self.forward(new_ids, past, cache, device);
     }
 
+    /// Prefill `new_ids` with image rows spliced over their placeholder
+    /// positions ([`crate::vision::Placed`], absolute positions), logits
+    /// for the last position when `need_logits`. `None`: this model takes
+    /// no placed rows — the caller keeps the ordinary multimodal path.
+    /// Only prefill carries them; decode steps are plain tokens, which is
+    /// what lets a picture request take the recorded step after its prompt.
+    fn forward_placed(
+        &self,
+        _new_ids: &[u32],
+        _past: usize,
+        _cache: &mut Self::Cache,
+        _device: &Device,
+        _placed: &[crate::vision::Placed],
+        _need_logits: bool,
+    ) -> Option<Tensor<2>> {
+        None
+    }
+
     /// Tokens of a prompt the drivers hand over at once.
     fn prompt_piece(&self) -> usize {
         crate::decode::prefill_chunk_len()
