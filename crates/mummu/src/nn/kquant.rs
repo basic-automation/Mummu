@@ -642,7 +642,7 @@ pub(super) fn by_panels(w: &KQuantWeight, m: usize) -> bool {
     if PANELS.get() {
         return true;
     }
-    route_verdict(&route_key(w.kind, w.inp, w.out, route_bucket(m), &crate::backend::cpu_device())) == Some(3)
+    super::launch::known(&host_route_shape(w.kind, w.inp, w.out, route_bucket(m), &crate::backend::cpu_device())) == Some([3, 0, 0])
 }
 
 /// Every weight times its input, `[m, out]` each, in one parallel job. The
@@ -2665,48 +2665,21 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
     fused(&sites, x.clone(), act, Cores::of(c[0])?)
 }
 
-/// The race key of a host site's prefill route (an accelerator's:
-/// [`Site::accelerator_route`]): what the two arms' timing
-/// depends on (block kind, shape, row bucket, machine and device), not
-/// which layer the site is. Every site of one shape shares one race, and
-/// the verdict persists ([`crate::persist`]) so the next process on this
-/// machine does not race again at its first prompt of a new size.
-fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
-    let machine = crate::persist::machine_fingerprint();
-    format!("kq-route-v4-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
+/// The shape of a host site's prefill route race (an accelerator's:
+/// [`Site::accelerator_route`]): what the arms' timing depends on (block
+/// kind, shape, row bucket, device), not which layer the site is. Every
+/// site of one shape shares one race, through [`super::launch::pick`] like
+/// the accelerator's: a process with idle time answers on the fixed
+/// default (the integer arm, as one row does) and races later while idle,
+/// so a first answer's rounding does not depend on a race on its own
+/// prompt; the pick then persists for every later start.
+fn host_route_shape(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> super::launch::Shape {
+    super::launch::Shape { kernel: "kq-prefill-host-v1", device: format!("{device:?}"), dims: [inp, out, kind as usize, bucket, 0, 0, 0, 0] }
 }
 
 /// Which race of a shape `m` rows belong to.
 fn route_bucket(m: usize) -> usize {
     (m.next_power_of_two().trailing_zeros() as usize).min(11)
-}
-
-fn routes() -> &'static RwLock<HashMap<String, u8>> {
-    static R: OnceLock<RwLock<HashMap<String, u8>>> = OnceLock::new();
-    R.get_or_init(RwLock::default)
-}
-
-/// The route already raced for `key`, in this process or persisted.
-fn route_verdict(key: &str) -> Option<u8> {
-    if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
-        return Some(r);
-    }
-    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1..=3))?;
-    if let Ok(mut m) = routes().write() {
-        m.insert(key.to_string(), r);
-    }
-    Some(r)
-}
-
-/// Keep a fresh race's verdict for every site of the shape; persist it
-/// unless the machine was busy (a loaded race is not a machine fact).
-fn record_route(key: String, route: u8) {
-    if !crate::spec::machine_busy() {
-        crate::persist::write(&key, &route.to_string());
-    }
-    if let Ok(mut m) = routes().write() {
-        m.insert(key, route);
-    }
 }
 
 impl Site {
@@ -2795,73 +2768,56 @@ impl Site {
             3 => self.panels(x),
             r @ (4..=7) => self.on_route(u32::from(r), x),
             _ if self.gpu.is_some() => self.accelerator_route(x, b, half),
-            _ => {
-                let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
-                if let Some(r) = route_verdict(&key) {
-                    self.route[slot].store(r, Ordering::Relaxed);
-                    return match r {
-                        2 => self.dequantized(x),
-                        3 => self.panels(x),
-                        _ => self.integer(x),
-                    };
-                }
-                // Race on the device clock: warm each arm, then the best
-                // of three synced runs (a read-back alone does not bound
-                // the work on every backend, and one sample under load is
-                // a coin flip).
-                let device = x.device();
-                let t = |f: &dyn Fn() -> Tensor<2>| {
-                    // Outputs live until after the sync: a fusion backend
-                    // may drop work whose result is never held.
-                    let y = f();
-                    let _ = burn::tensor::Device::sync(&device);
-                    drop(y);
-                    (0..3)
-                        .map(|_| {
-                            let s = std::time::Instant::now();
-                            let y = f();
-                            let _ = burn::tensor::Device::sync(&device);
-                            let e = s.elapsed();
-                            drop(y);
-                            e
-                        })
-                        .min()
-                        .unwrap_or_default()
-                };
-                let ti = t(&|| self.integer(x.clone()));
-                let td = t(&|| self.dequantized(x.clone()));
-                // The panel GEMM: the integer arm's own sums, tiled; raced
-                // like the other two. Not at one row: a GEMM tile has
-                // nothing to tile there.
-                let tp = (m > 1 && self.w.has_gemm())
-                    .then(|| t(&|| self.panels(x.clone())));
-                if crate::auto::trace_on() { eprintln!(
-                    "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms, panels {}",
-                    self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
-                    tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
-                ); }
-                let mut mine = if td < ti { 2 } else { 1 };
-                if tp.is_some_and(|tp| tp < ti.min(td)) {
-                    mine = 3;
-                }
-                // One route per bucket: the first racer to finish decides
-                // (sites of one shape share the route, and their races can
-                // run concurrently). Every call, the racing one included,
-                // answers with the decided route, so a site's bits never
-                // depend on which call raced.
-                let route = match self.route[slot].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => {
-                        record_route(key, mine);
-                        mine
-                    }
-                    Err(r) => r,
-                };
-                match route {
-                    2 => self.dequantized(x),
-                    3 => self.panels(x),
-                    _ => self.integer(x),
-                }
+            _ => self.host_route(x, b),
+        }
+    }
+
+    /// The host's prefill at a row bucket (`2^b` rows) without a route yet:
+    /// raced once per machine ([`super::launch`]), as the accelerator's is.
+    /// While the race waits it runs the integer arm, the one a single row
+    /// takes, so a first answer rounds as every later start's does until
+    /// the pick lands. The panel GEMM joins the race where it runs.
+    fn host_route(&self, x: Tensor<2>, b: usize) -> Tensor<2> {
+        use super::launch::{Later, Timer};
+        fn race(s: &Site, x: &Tensor<2>, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
+            // Outputs live until after the sync: a fusion backend may drop
+            // work whose result is never held.
+            let held = std::cell::RefCell::new(None);
+            let arms = [1, 2, 3].into_iter().filter(|a| *a < 3 || s.w.has_gemm()).map(|a| [a, 0, 0]);
+            let best = t.fastest(arms, 1, &|c| *held.borrow_mut() = Some(s.on_host_route(c[0], x.clone())), &|| {
+                let _ = burn::tensor::Device::sync(&s.device);
+            })?;
+            if crate::auto::trace_on() {
+                let arm = ["", "integer", "dequantized", "panels"][best.0[0] as usize];
+                eprintln!("[mummu] k-quant prefill [{} x {}] m={}: {arm} {:.3} ms", s.w.inp, s.w.out, x.dims()[0], best.1);
             }
+            Some(best)
+        }
+        let shape = host_route_shape(self.w.kind, self.w.inp, self.w.out, b, &self.device);
+        let (c, raced) = super::launch::pick(&shape, || [1, 0, 0], &|t| race(self, &x, t), || {
+            // A waiting race keeps no weight alive.
+            let find = registry().read().ok().and_then(|r| r.iter().find(|(_, s)| std::ptr::eq(&***s, self)).map(|(_, s)| Arc::downgrade(s)));
+            let (rows, inp) = (x.dims()[0], self.w.inp);
+            Later {
+                bytes: 0,
+                long: false,
+                race: Box::new(move |t| {
+                    let s = find.as_ref()?.upgrade()?;
+                    race(&s, &Tensor::ones([rows, inp], (&s.device, crate::backend::float_dtype(&s.device))), t)
+                }),
+            }
+        });
+        if raced {
+            self.route[b].store(u8::try_from(c[0]).unwrap_or(1), Ordering::Relaxed);
+        }
+        self.on_host_route(c[0], x)
+    }
+
+    fn on_host_route(&self, route: u32, x: Tensor<2>) -> Tensor<2> {
+        match route {
+            2 => self.dequantized(x),
+            3 => self.panels(x),
+            _ => self.integer(x),
         }
     }
 
@@ -3276,6 +3232,45 @@ pub(crate) mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
+    }
+
+    /// In a process with idle time to race in, a host prompt over a shape it
+    /// has not met is answered on the fixed default (the integer arm) with
+    /// the same bits every time, and the route race runs later, in no room
+    /// and no quiet moment: it holds no device buffers. A shape this
+    /// machine already has a pick for has nothing to defer.
+    #[test]
+    fn host_races_wait_for_idle_time() {
+        use crate::nn::launch;
+        struct Later;
+        impl Drop for Later {
+            fn drop(&mut self) {
+                launch::race_later(false);
+            }
+        }
+        let device = crate::backend::cpu_device();
+        let (out, inp, m) = (232usize, 768usize, 5usize);
+        if launch::known(&host_route_shape(Kind::Q4K, inp, out, route_bucket(m), &device)).is_some() {
+            return;
+        }
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "host-races-wait");
+        let site = site(&p.id).expect("a site");
+        let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device);
+        let prof = Arc::new(crate::flex::switches::Profile::default());
+        (crate::flex::switches::int_prefill_knob(&prof).1)(1);
+        let _later = Later;
+        launch::race_later(true);
+        let (first, second) = crate::flex::switches::scoped(Some(prof), || {
+            let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            (v(site.forward(x.clone())), v(site.forward(x.clone())))
+        });
+        assert_eq!(first, second, "the default, bit for bit");
+        assert_eq!(site.route[route_bucket(m)].load(Ordering::Relaxed), 0, "noted, not raced on the prompt");
+        let s = launch::settle(0, false, || false);
+        assert!(s.raced >= 1, "{s:?}");
+        assert_ne!(site.route[route_bucket(m)].load(Ordering::Relaxed), 0, "raced while idle");
     }
 
     /// A prompt goes through the panels in one part of 8 bits, but a block with

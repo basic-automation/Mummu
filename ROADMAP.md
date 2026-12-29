@@ -8490,6 +8490,14 @@
   while several rows ran in exact floats, so OLMoE's greedy text could depend on the draft length
   (scores move by up to 0.30; much reduced by the two-part rounding merged with #270, not
   re-measured for this). Next step: answer first on a fixed default and race later while idle.
+  2026-12-29: the two host races that still ran on the first prompt itself — host attention
+  (tiled vs materialised) and the k-quant host prefill route (integer/dequantised/panels) —
+  now go through `launch::pick` like the card paths: fixed default first (tiled; integer, as
+  one row takes), race noted and settled while idle, pick persisted under new keys
+  (`host-attention-v1`, `kq-prefill-host-v1`; the old `host-attn-*`/`kq-route-*` verdicts are
+  no longer read, so each shape re-races once). Still open: the prompt route (`LendRace`)
+  races on live prompts by design and periodically re-times a slower way on one, and a first
+  load's knob tune is remembered rather than fixed.
 - [ ] **Qwen3.5 delta network in chunks on the card.** The converter saw chunks of 32 drift on the
   card (0.37 nats away from llama.cpp) while chunks of 8 did not. Check whether Mummu's own delta
   network has the same drift; it computes the recurrence in one kernel since #217, so it may not.
@@ -10022,6 +10030,8 @@
 - [ ] **The same model and tune can word its answer differently after a restart.** The races at the
   first prompt pick kernels that round differently (three different first rows seen on LFM2.5, one
   per combination of attention and prompt route). Inside the quality budget, but not repeatable.
+  2026-12-29: host attention and the k-quant host route now answer on a fixed default and race
+  while idle (see the same item above); the prompt route still races on live prompts.
 - [ ] **LFM2-MoE 8B: judge the 8-bit input rounding against floats at load.** Q4_K_M, 25 tokens, so
   rough: the processor drifted from a float load by a mean KL of 0.39, the card by 0.014.
   llama.cpp's processor answers were as far off, so the budget against llama.cpp was kept, but the
