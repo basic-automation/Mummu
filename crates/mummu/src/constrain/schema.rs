@@ -864,7 +864,7 @@ impl Schema {
                 None => match additional {
                     Additional::Allow => None,
                     Additional::Deny => return false,
-                    Additional::Schema(node) => Some(node),
+                    Additional::Schema(node) => Some(&**node),
                 },
             };
             if let (Some(node), Some(value)) = (node, &entry.value)
