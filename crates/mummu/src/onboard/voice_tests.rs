@@ -670,6 +670,61 @@ fn stacks_leave_experts_out_with_their_convs_on_int8_too() {
     assert!(off < apart / 5.0 && off < 0.03, "int8 with experts left out: {off} from the float run ({apart} with every expert on)");
 }
 
+/// 8-bit weights kept for a stack's first conv and dropped for the rest
+/// (calibration releasing one site, a conv that cannot take them): the
+/// stack runs float whole, bit for bit the unquantised run — the int8
+/// path reads every conv's 8-bit weights, so taking it in part crashed.
+#[test]
+fn a_stack_quantised_in_part_runs_float_whole() {
+    use super::styled::{Layer, Levels, ResStack, Stacks};
+    use crate::nn::conv::{Conv, ConvSpec, Pad};
+    use burn::tensor::{Tensor, TensorData};
+    let d = crate::backend::cpu_device();
+    let (c, t, s) = (8usize, 48usize, 4usize);
+    let val = |n: usize, k: u64, scale: f32| -> Vec<f32> { router(1, n, k).iter().map(|v| v * scale).collect() };
+    let t3 = |v: Vec<f32>, sh: [usize; 3]| Tensor::<3>::from_data(TensorData::new(v, sh), &d);
+    let t1 = |v: Vec<f32>| Tensor::<1>::from_data(TensorData::new(v.clone(), [v.len()]), &d);
+    let conv = |k: u64, dil: usize| Conv::new(t3(val(c * c * 3, k, 40.0), [c, c, 3]), Some(t1(val(c, k + 1, 10.0))), ConvSpec::new(3).with_dilation(dil).with_pad(Pad::Explicit(dil, dil)));
+    let fc = |k: u64| super::layers::linear(crate::nn::linear_from(Tensor::<2>::from_data(TensorData::new(val(s * 2 * c, k, 30.0), [s, 2 * c]), &d), Some(t1(val(2 * c, k + 1, 10.0)))), 1);
+    let layers = [1usize, 3]
+        .iter()
+        .enumerate()
+        .map(|(j, &dil)| {
+            let k = 100 + 10 * j as u64;
+            Layer {
+                convs: [super::layers::conv(conv(k, dil), 1), super::layers::conv(conv(k + 2, 1), 1)],
+                norms: [fc(k + 4), fc(k + 6)],
+                slopes: [t3(vec![1.0; c], [1, c, 1]), t3(vec![0.7; c], [1, c, 1])],
+                gate: None,
+            }
+        })
+        .collect();
+    let mut stacks = Stacks::new(vec![ResStack::new(layers, 0)], std::sync::Arc::new(Levels::default()), None);
+    let x = t3(val(c * t, 7, 100.0), [1, c, t]);
+    let style = t3(val(s, 8, 100.0), [1, 1, s]);
+    let energy = t3(vec![1.0; t], [1, 1, t]);
+    let run = |st: &Stacks| values3(st.forward(x.clone(), style.clone(), energy.clone()));
+    let reference = run(&stacks);
+    // Only the first conv quantised; the rest dropped. Then all but the
+    // last conv quantised. Neither may take the int8 path or crash.
+    for keep in [1, 3] {
+        for (i, q) in stacks.stacks[0].sites().enumerate() {
+            if i < keep {
+                crate::auto::QuantSite::quantise(q, None).unwrap();
+            } else {
+                crate::auto::QuantSite::release(q);
+            }
+        }
+        assert_eq!(run(&stacks), reference, "{keep} of 4 convs quantised: the float run, bit for bit");
+    }
+    // Every conv quantised still takes the int8 path (near, not equal).
+    for q in stacks.stacks[0].sites() {
+        crate::auto::QuantSite::quantise(q, None).unwrap();
+    }
+    let got = run(&stacks);
+    assert!(got.iter().all(|v| v.is_finite()) && got != reference, "all quantised: the int8 path runs");
+}
+
 /// Every part of Kokoro with units of its own has a router, whatever its
 /// width; only the output heads and a one-channel F0_conv / N_conv are
 /// kept whole. The message names the part.
