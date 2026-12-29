@@ -129,9 +129,11 @@ impl RopeScaling {
         if kind == "longrope" && self.factor.is_some_and(|f| !(f.is_finite() && f >= 1.0)) {
             return Err(format!("{whose}: rope_scaling mode 'longrope' with factor {:?}", self.factor));
         }
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 17] = [
             "low_freq_factor", "high_freq_factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim", "yarn_log_multiplier", "attention_factor",
             "attn_factor", "finetuned", "truncate", "rope_theta", "partial_rotary_factor", "mrope_section", "short_factor", "long_factor",
+            // Queries scaled by position; read where the rotation is built.
+            "llama_4_scaling_beta",
         ];
         if let Some(k) = self.extra.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(format!("{whose}: rope_scaling mode '{kind}' has a '{k}', which nothing here computes"));

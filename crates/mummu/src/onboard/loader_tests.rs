@@ -406,6 +406,23 @@ fn attention_beside_the_feed_forward_part_reads_one_norm() {
     load(&write(t.header().kv_u32("cohere2.use_parallel_residual", 1), stored(&t), false));
 }
 
+/// Mistral 3's temperature tuning: the beta a header declares scales the
+/// queries past the trained context instead of capping the model there.
+/// Without the trained context it steps by, it is refused by name.
+#[test]
+fn queries_scaled_by_position_are_not_capped_at_the_trained_context() {
+    let t = Toy::plain();
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let e = refused(t.header().kv_f32(&k("attention.temperature_scale"), 0.1), stored(&t));
+    assert!(e.contains("trained context"), "{e}");
+    let header = t.header().kv_f32(&k("attention.temperature_scale"), 0.1).kv_str(&k("rope.scaling.type"), "yarn").kv_f32(&k("rope.scaling.factor"), 16.0).kv_u32(&k("rope.scaling.original_context_length"), 16);
+    let path = write(header, stored(&t), false);
+    let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap();
+    assert_eq!(x.rope.query_temp, Some(crate::nn::QueryTemp { beta: 0.1, every: 16 }));
+    assert_eq!(x.max_positions, t.x.max_positions, "the context stands, not the trained length");
+    load(&path);
+}
+
 /// The constants a header puts on the table, the parts and the logits,
 /// against the same constants multiplied into the weights where that says the
 /// same: a table twice as large, and a head half as large.

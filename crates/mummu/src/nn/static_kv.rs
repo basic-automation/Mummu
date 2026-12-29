@@ -88,6 +88,10 @@ pub struct StepInputs {
     /// `RoPE` rows at each slot's position, `[slots, 1, 1, rope_dim]`.
     pub cos: Tensor<4>,
     pub sin: Tensor<4>,
+    /// The queries' rows when the model scales them by position
+    /// ([`super::QueryTemp`]); `None` turns queries by `cos`/`sin`.
+    pub qcos: Option<Tensor<4>>,
+    pub qsin: Option<Tensor<4>>,
     /// Flattened cache row each slot's new k/v lands in, `[slots * kv_heads]`.
     pub write_rows: Late<Tensor<1, Int>>,
     /// Additive mask over the bucket, `[slots, 1, 1, len]`: 0 for keys at or
@@ -115,6 +119,9 @@ pub struct StaticKv {
     /// Full `RoPE` tables, `[max_ctx, rope_dim]`.
     cos: Tensor<2>,
     sin: Tensor<2>,
+    /// The queries' tables, when they differ from the keys'.
+    qcos: Option<Tensor<2>>,
+    qsin: Option<Tensor<2>>,
     /// `(slot * kv_heads + h) * max_ctx` for every (slot, head), the flat row
     /// a slot's position offsets.
     row_base: Tensor<1, Int>,
@@ -163,6 +170,12 @@ impl StaticKv {
         let (cos, sin) = cfg.rope.tables(cfg.max_ctx, 0, device);
         let cos = cos.reshape([cfg.max_ctx, cfg.rope.dim]);
         let sin = sin.reshape([cfg.max_ctx, cfg.rope.dim]);
+        let (qcos, qsin) = if cfg.rope.query_temp.is_some() {
+            let (c, s) = cfg.rope.query_tables(cfg.max_ctx, 0, device);
+            (Some(c.reshape([cfg.max_ctx, cfg.rope.dim])), Some(s.reshape([cfg.max_ctx, cfg.rope.dim])))
+        } else {
+            (None, None)
+        };
         let rows = cfg.slots * cfg.kv_heads;
         let base: Vec<i32> = (0..rows)
             .map(|r| i32::try_from(r * cfg.max_ctx).expect("cache rows fit i32"))
@@ -180,6 +193,8 @@ impl StaticKv {
             layers,
             cos,
             sin,
+            qcos,
+            qsin,
             row_base,
             key_index,
             dtype,
@@ -200,7 +215,7 @@ impl StaticKv {
         ]
         .into_iter()
         .fold(dtype_width(kv_dtype(device)), usize::saturating_mul);
-        let tables = 2 * cfg.max_ctx * cfg.rope.dim * 4;
+        let tables = (if cfg.rope.query_temp.is_some() { 4 } else { 2 }) * cfg.max_ctx * cfg.rope.dim * 4;
         kv.saturating_add(tables) as u64
     }
 
@@ -258,6 +273,8 @@ impl StaticKv {
             .clone()
             .select(0, positions.clone())
             .reshape([slots, 1, 1, rope_dim]);
+        let row = |t: &Option<Tensor<2>>| t.as_ref().map(|t| t.clone().select(0, positions.clone()).reshape([slots, 1, 1, rope_dim]));
+        let (qcos, qsin) = (row(&self.qcos), row(&self.qsin));
         let now = !super::step_gpu::attention_supported(&positions.device(), self.cfg.head_dim, 1, self.dtype);
         let (at, base) = (positions.clone(), self.row_base.clone());
         let write_rows = Late::new(now, move || {
@@ -290,6 +307,8 @@ impl StaticKv {
         StepInputs {
             cos,
             sin,
+            qcos,
+            qsin,
             write_rows,
             mask,
             len,

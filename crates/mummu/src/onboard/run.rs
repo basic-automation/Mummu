@@ -497,7 +497,7 @@ fn restore_states(bytes: &[u8], fresh: &[NodeState], device: &Device) -> Option<
 /// Position tables shared by every attention node with the same `RoPE`.
 #[derive(Clone)]
 pub(super) struct Positions {
-    tables: Vec<(super::ir::Rope, (Tensor<4>, Tensor<4>))>,
+    tables: Vec<(super::ir::Rope, (Tensor<4>, Tensor<4>, Option<(Tensor<4>, Tensor<4>)>))>,
     /// The masks made so far, by the keys before the new ones and the window
     /// they are for ([`crate::nn::in_reach`]).
     masks: Vec<((usize, Option<usize>), Tensor<4>)>,
@@ -547,11 +547,13 @@ impl Positions {
         })
     }
 
-    fn get(&mut self, rope: &super::ir::Rope, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
+    fn get(&mut self, rope: &super::ir::Rope, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>, Option<(Tensor<4>, Tensor<4>)>) {
         if let Some(i) = self.tables.iter().position(|(k, _)| k == rope) {
             return &self.tables[i].1;
         }
-        self.tables.push((rope.clone(), rope.tables(t, past, device)));
+        let (cos, sin) = rope.tables(t, past, device);
+        let q = rope.query_temp.map(|_| rope.query_tables(t, past, device));
+        self.tables.push((rope.clone(), (cos, sin, q)));
         &self.tables.last().expect("just pushed").1
     }
 }
@@ -1301,23 +1303,23 @@ impl Graph {
                     }
                     (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.as_ref().expect("causal attention carries its RoPE");
-                        let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
+                        let (cos, sin, q) = pos.get(r, ids.len(), *past, device).clone();
                         let sparse = pos.sparse.take();
                         // A padded batch's mask is no plain causal mask: the
                         // fused kernel must not apply causality in its place.
                         let causal_mask = sparse.is_none() && pos.pad.is_none();
                         let mask = sparse.or_else(|| pos.mask(ids.len(), *past, *window, device));
-                        let (cos, sin, mask) = if nd == device {
-                            (cos, sin, mask)
+                        let (cos, sin, q, mask) = if nd == device {
+                            (cos, sin, q, mask)
                         } else {
-                            (cos.to_device(nd), sin.to_device(nd), mask.map(|m| m.to_device(nd)))
+                            (cos.to_device(nd), sin.to_device(nd), q.map(|(c, s)| (c.to_device(nd), s.to_device(nd))), mask.map(|m| m.to_device(nd)))
                         };
                         let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         let lh = had.as_ref().map(|h| h.on(nd));
                         attn.forward_folded(
                             arg(0),
                             *shape,
-                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask, window: *window },
+                            &PositionTables { cos: &cos, sin: &sin, qcos: q.as_ref().map(|q| &q.0), qsin: q.as_ref().map(|q| &q.1), mask: mask.as_ref(), causal_mask, window: *window },
                             kv,
                             lh.as_ref(),
                         )
@@ -1340,6 +1342,8 @@ impl Graph {
                                 let step = crate::nn::static_kv::StepInputs {
                                     cos: step.cos.clone(),
                                     sin: step.sin.clone(),
+                                    qcos: step.qcos.clone(),
+                                    qsin: step.qsin.clone(),
                                     write_rows: step.write_rows.clone(),
                                     mask: crate::nn::static_kv::Late::Made(mask.to_device(&step.cos.device())),
                                     len: step.len,
@@ -1354,10 +1358,10 @@ impl Graph {
                     }
                     (AttnKind::Borrowed, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.as_ref().expect("causal attention carries its RoPE");
-                        let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
+                        let (cos, sin, q) = pos.get(r, ids.len(), *past, device).clone();
                         let mask = pos.mask(ids.len(), *past, *window, device);
-                        let (cos, sin, mask) = if nd == device { (cos, sin, mask) } else { (cos.to_device(nd), sin.to_device(nd), mask.map(|m| m.to_device(nd))) };
-                        let tables = PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: true, window: *window };
+                        let (cos, sin, q, mask) = if nd == device { (cos, sin, q, mask) } else { (cos.to_device(nd), sin.to_device(nd), q.map(|(c, s)| (c.to_device(nd), s.to_device(nd))), mask.map(|m| m.to_device(nd))) };
+                        let tables = PositionTables { cos: &cos, sin: &sin, qcos: q.as_ref().map(|q| &q.0), qsin: q.as_ref().map(|q| &q.1), mask: mask.as_ref(), causal_mask: true, window: *window };
                         let NodeState::Kv(kv) = &cache.states[*state] else { unreachable!("checked by finalize") };
                         // A span timed on its own has no layer before it.
                         let alone = (kv.is_none() && WITHOUT_EXPERTS.get()).then(|| {
@@ -1397,7 +1401,7 @@ impl Graph {
                     (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
                         let table = |k: &usize| side.get(*k).unwrap_or_else(|| panic!("the graph reads input {k} beside the main one")).clone().to_device(nd).unsqueeze::<4>();
                         let (cos, sin) = (table(cos), table(sin));
-                        attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false, window: None }, &mut None, None)
+                        attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: None, causal_mask: false, window: None }, &mut None, None)
                     }
                     (AttnKind::Turned { .. }, Exec::Static { .. }) => unreachable!("static_form_ok refuses graphs of several inputs"),
                     (AttnKind::Cross { memory }, Exec::Dynamic { cache, .. }) => {

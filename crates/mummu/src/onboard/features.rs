@@ -250,13 +250,16 @@ pub struct Rotary {
     pub gain: f32,
     /// Length-dependent scaling (`dynamic`, `longrope`), settled per table.
     pub stretch: Option<Arc<Stretch>>,
+    /// Queries scaled by position past the trained context (Mistral 3's
+    /// temperature tuning).
+    pub query_temp: Option<crate::nn::QueryTemp>,
 }
 
 impl Rotary {
     /// The rotation as the header has it.
     #[must_use]
     pub fn rope(&self) -> Rope {
-        Rope { dim: self.dim, theta: self.theta, divide: self.divide.clone(), gain: self.gain, stretch: self.stretch.clone() }
+        Rope { dim: self.dim, theta: self.theta, divide: self.divide.clone(), gain: self.gain, stretch: self.stretch.clone(), query_temp: self.query_temp }
     }
 }
 
@@ -506,6 +509,7 @@ const UNDERSTOOD: [&str; 74] = [
     "stem.strides",
     "rows_given",
     "rope.scaling_beta",
+    "attention.temperature_scale",
     "expert_gating_func",
     SELECTION_ONLY,
     "attention.scale",
@@ -859,6 +863,7 @@ impl Features {
             stored: names.index.contains_key("rope_freqs.weight"),
             gain: 1.0,
             stretch: None,
+            query_temp: None,
         };
         if rope.dim < 2 || rope.dim > head_dim || !rope.dim.is_multiple_of(2) || !(rope.theta.is_finite() && rope.theta > 0.0) {
             return Err(format!("{} rotated dimensions at base {} in heads of {head_dim}", rope.dim, rope.theta));
@@ -871,6 +876,22 @@ impl Features {
                 return Err("the header scales the rotary frequencies and 'rope_freqs.weight' does too".into());
             }
             (rope.divide, rope.gain, rope.stretch) = (divide.map(Into::into), gain, stretch.map(Into::into));
+        }
+        // Temperature tuning: queries scaled by position past the trained
+        // context. llama.cpp writes the beta as attention.temperature_scale,
+        // a checkpoint's rope_parameters as llama_4_scaling_beta, and some
+        // converted files as rope.scaling_beta; the span is the trained
+        // context the scaling declares.
+        let beta = ["attention.temperature_scale", "rope.scaling.llama_4_scaling_beta", "rope.scaling_beta"].into_iter().find_map(|k| m.get(k).and_then(GgufValue::as_f32).filter(|b| *b != 0.0));
+        if let Some(beta) = beta {
+            if !(beta.is_finite() && beta > 0.0) {
+                return Err(format!("the header scales its queries by a beta of {beta}"));
+            }
+            if rope.dim != head_dim {
+                return Err("queries scaled by position with heads rotated in part is not implemented".into());
+            }
+            let every = scaling.original_max_position_embeddings.filter(|n| *n > 0).ok_or("the header scales its queries by position and does not say the trained context it steps by")?;
+            rope.query_temp = Some(crate::nn::QueryTemp { beta, every });
         }
         let windows = m.windows(&facts)?;
         // Which layers turn, where the header says it outright: a flag a
@@ -905,12 +926,10 @@ impl Features {
             let dim = m.size("rope.dimension_count_swa").unwrap_or_else(|| if near_dim == head_dim { rope.dim } else { near_dim });
             Ok(Rotary { theta, dim, divide: None, stored: false, gain: 1.0, stretch: None, ..rope.clone() })
         }).transpose()?;
-        let mut max_positions = m.size("context_length").or(positions.map(|p| p.rows));
-        // Past the trained context such a model also scales its queries by
-        // position, which no block does: it is run up to there.
-        if m.get("rope.scaling_beta").and_then(GgufValue::as_f32).is_some_and(|b| b != 0.0) {
-            max_positions = scaling.original_max_position_embeddings.or(max_positions);
+        if rope.query_temp.is_some() && local.as_ref().is_some_and(|l| l.dim != near_dim) {
+            return Err("queries scaled by position with windowed heads rotated in part is not implemented".into());
         }
+        let max_positions = m.size("context_length").or(positions.map(|p| p.rows));
         let scale = |k: &str| -> Result<f32, String> {
             // Zero is how a converter writes "none".
             let v = m.get(k).and_then(GgufValue::as_f32).filter(|&v| v != 0.0).unwrap_or(1.0);
