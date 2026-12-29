@@ -331,6 +331,11 @@ impl Weights for Fill<'_> {
     }
 
     fn table(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        // A pack made before tables were told from linears holds this one
+        // transposed; say so instead of indexing past its width.
+        if matches!(self.entry(name)?.role, Role::Linear) {
+            return Err(format!("the pack holds '{name}' transposed, as a linear: remake the pack from its GGUF"));
+        }
         self.matrix(name)
     }
 
@@ -479,7 +484,11 @@ fn meta(f: &GgufFile, key: &str) -> Option<usize> {
 #[must_use]
 pub fn import_action(t: &GgufTensorInfo, trunk: usize) -> Option<ImportAction> {
     use ImportAction as A;
-    if t.name == "token_embd.weight" {
+    // Tables a token or a position indexes into are stored as they lie,
+    // a row each: transposing one as a linear swaps its rows for its
+    // columns, and the first index past the width is out of bounds
+    // (per-layer token rows, Gemma 4 E2B, found 2026-12-26).
+    if matches!(t.name.as_str(), "token_embd.weight" | "per_layer_token_embd.weight" | "position_embd.weight" | "token_types.weight") {
         return Some(A::Embedding);
     }
     if let Some(layer) = layer_of(&t.name) {
@@ -519,7 +528,7 @@ mod tests {
     /// One toy a kind of layer, and one that mixes them.
     fn all() -> Vec<Toy> {
         // A pack holds no draft layer.
-        Toy::all().into_iter().filter(|t| ["plain", "conv", "routed", "delta", "mixture"].contains(&t.name)).map(Toy::wide).collect()
+        Toy::all().into_iter().filter(|t| ["plain", "conv", "routed", "delta", "mixture", "borrowing"].contains(&t.name)).map(Toy::wide).collect()
     }
 
     fn logits(g: &Graph) -> Vec<f32> {
@@ -545,6 +554,18 @@ mod tests {
 
     fn open(dir: &Path, choose: &dyn Fn(&TensorEntry) -> Precision) -> Stored {
         Stored::read_pack(dir, &crate::backend::cpu_device(), choose).expect("pack reads")
+    }
+
+    /// A table indexed by token or position enters a pack untransposed:
+    /// as a linear its rows and columns swap, and a token id past the
+    /// table's width indexes out of bounds.
+    #[test]
+    fn indexed_tables_are_not_linears_in_a_pack() {
+        let info = |name: &str| GgufTensorInfo { name: name.into(), dims: vec![48, 256], dtype: crate::gguf::GgmlType::F32, offset: 0 };
+        for name in ["token_embd.weight", "per_layer_token_embd.weight", "position_embd.weight", "token_types.weight"] {
+            assert!(matches!(import_action(&info(name), 2), Some(ImportAction::Embedding)), "{name}");
+        }
+        assert!(matches!(import_action(&info("per_layer_model_proj.weight"), 2), Some(ImportAction::Linear)));
     }
 
     /// Every architecture's pack is its GGUF: the one loader fills each

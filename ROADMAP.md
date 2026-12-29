@@ -7527,10 +7527,13 @@
   precisions of a tensor; the compact GGUF solves the first. Decide whether packs of converted
   models are still needed; if yes, teach the pack format the compact layout and a router, if no, say
   so and stop publishing pack files beside the GGUFs.
-- [ ] **Packs of models with per-layer token rows fail with an index error.** Found on 2026-12-26
+- [x] **Packs of models with per-layer token rows fail with an index error.** Found on 2026-12-26
   while adding shared routers, on models that carry extra token rows for each layer (as Gemma 4 E2B
-  does). Not touched and not recorded as fixed. Make a small test file, fix it or refuse it with a
-  reason.
+  does). Fixed 2026-12-29: pack import told only `token_embd.weight` from a linear, so
+  `per_layer_token_embd.weight` was transposed on the way in and a token id past its width indexed
+  out of bounds. Indexed tables (per-layer, position, token types) now enter untransposed, a pack
+  made before the fix refuses with a remake reason, and the borrowing toy (rows for every layer)
+  joins the pack-parity test. Tests written, not run (no build/test until before release).
 - [ ] **Accuracy limits for files that mix number formats.** The test
   `a_converted_model_is_what_its_converter_says` now holds two things apart on main: how far the
   file is from the original in f32, with a limit for each type of down matrix taken from
