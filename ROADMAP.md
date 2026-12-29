@@ -8723,10 +8723,14 @@
   4653caf5, 30 small tests pass); it sits on claude/attention-cold and claude/step-end, never
   merged, the test of three correct picks in a row never finished. #261 has since changed the greedy
   step, so check first whether the fault remains.
-- [ ] **A setting taken from one disturbed sample.** 24 Dec 2026, `raced_inside`: LFM2.5's
+- [x] **A setting taken from one disturbed sample.** 24 Dec 2026, `raced_inside`: LFM2.5's
   half-precision prompt setting 3 read 62.7 ms against a setting 2 that read 28.9 ms before and
   103.4 ms then. Rule to add: time the held setting again when its own time moved by more than the
-  claimed gain.
+  claimed gain. Done 29 Dec 2026 (M-452): a challenger ahead never decides on one pair, pairs
+  repeat (to four) while the held setting reads slower than its last measurement by more than the
+  gain, and a gain inside the race's own spread — the held setting's second-best sample above its
+  best — is not taken. Tests written, not run (buildout rule); the other races (threads, moves,
+  batch sizes) keep their own repeat logic and were not changed.
 - [ ] **Time how long prompts and drafts read, not only one-token steps.** Several races time plain
   one-token steps and hand the pick to wider steps too. Fixed for thread teams (#243) and the f16
   chat cache (#247); the two-pass output layer could hide the same mistake (its race times one-token
@@ -11253,7 +11257,8 @@
   taken out of auto, and saved picks of setting 3 now mean setting 2. What remains is the general
   fault: auto accepts a setting from one disturbed sample. When the held setting's own time moves by
   more than the gain, the race should be repeated, and a margin above the race's own spread should
-  be required.
+  be required. The general fault is fixed 29 Dec 2026 (M-452, see the item above); what remains
+  here is only the timing decision on the saved picks themselves, on the dev machine.
 - [ ] **Read a kept prefix on the card only where that is faster.** On 25 Dec 2026 at 02:54, on a
   busy PC and with one timed repeat, continuing a kept chat of Gemma 4 E2B was right (KL at most
   2e-8, same tokens) but took 118 to 123 ms, against 44 to 45 ms for reading the whole 1,300-token
