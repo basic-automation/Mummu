@@ -394,6 +394,12 @@ impl Embedder {
         })
     }
 
+    /// The experts it runs (their counts say which did); `None` without any.
+    #[must_use]
+    pub fn experts(&self) -> Option<std::sync::Arc<crate::nn::ExpertPool>> {
+        crate::onboard::moe::pool(&self.encoder)
+    }
+
     /// Width of the vectors this embedder returns.
     #[must_use]
     pub const fn dims(&self) -> usize {
