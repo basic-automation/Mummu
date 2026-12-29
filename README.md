@@ -9,6 +9,8 @@ Mummu imports models from HuggingFace (or disk), **(auto-)quantizes** them to fi
 > that always runs", not for a test. A dense model is converted to a mixture first, or it is refused. (An image
 > tower's own layers are the one part without a router.) Numbers below for Qwen2.5, Qwen3, Qwen3.5, LFM2.5,
 > MiniLM or the 27B are from before 2026-12-26, when dense models still ran; none of those files loads now.
+> How a model gets in — the models folder, what a refused file reports, and where the converted files
+> are — is [docs/models.md](docs/models.md).
 
 It exists because two local-first apps — **[laurelane](https://github.com/physics515/laurelane)** (a private budgeting cockpit) and **[Nanna](https://github.com/physics515/Nanna)** (an always-on local AI presence) — were building the *same* runner twice. Mummu is that runner, extracted and generalized: each app consumes it as a dependency and keeps only its own domain glue. Laurelane proved the blueprint (Qwen2.5 / LFM2.5 / all-MiniLM ported to Burn, byte-identical parity vs Candle, validated on an RTX 4070 Ti SUPER 16 GB); Mummu is where it lives, hardens, and grows.
 

@@ -7080,6 +7080,8 @@
   December: six principles, seven steps from a checkpoint to the shared path, how to generalise a
   feature with 19 examples, and the rules. It described some code of that time and some targets.
   Update it for one loader, one placement and converted files only, and say which types and layouts
+  a converted file may have.
+- [x] **Write down how a model gets into Mummu now.** For users: the models folder, what a refused
   a converted file may have. Done 2026-12-29: the header now states one loader (`crate::onboard`,
   `disk::Stored` the one door) and one placement (`onboard::place`, host home, copies on the card),
   names what no longer holds (dense refused and converted first, no split at load time, no checkpoint
@@ -7089,7 +7091,14 @@
   `convert/write.rs`, `convert/rank`, `convert/kokoro/write.rs` and `pack.rs`.
 - [ ] **Write down how a model gets into Mummu now.** For users: the models folder, what a refused
   file reports, that dense files have to be converted first, and where the converted files are. For
-  Tang: it may pick any model, but it has to be converted for Mummu first.
+  Tang: it may pick any model, but it has to be converted for Mummu first. *(2026-12-29:
+  `docs/models.md`, linked from the README's mixtures-only note. Written from the code as it stands:
+  `MUMMU_MODELS_DIR` or `./models`, one folder per model named by its folder, GGUF or
+  safetensors-plus-`tokenizer.json` read from the header, refusals listed with reasons in
+  `GET /api/models` and answered with the same reason, dense files refused until converted, converted
+  files as `basic-automation/mummu-models` releases pulled through the catalog, and Tang picking any
+  model subject to that conversion. The catalog names listed are the converted and voice entries in
+  `registry.rs` at this commit; a new converted release means adding its name there.)*
 - [x] **docs/onboarding.md (12 December, b3c8ff7).** Asked for by the maintainer so that a new
   model's optimisations are shared with all others. Principles: one runtime path, everything runs as
   experts, generalise instead of keep or drop, optimise only after all models are on the path, every
