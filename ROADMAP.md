@@ -3165,8 +3165,13 @@
       ride in the request) because every listener in the live deployment is reachable without
       authentication, and a persistent document store there would be readable by anyone who finds the
       hostname. Needs an auth story first; apps already persist with `rag::Index::{save, load}`.
-- [ ] **Text extraction beyond plain text in the chat UI** — 📎 Documents accepts text files only
+- [x] **Text extraction beyond plain text in the chat UI** — 📎 Documents accepts text files only
       (a binary read as text is refused). PDF and DOCX are where most real documents live.
+      *(2026-12-28) Done in `crates/mummu-serve/src/ui.html`: extraction runs on the page (files
+      still never leave it), inflating with the browser's `DecompressionStream` — DOCX via its zip
+      directory + `word/document.xml` (headers/footers/footnotes too), PDF via FlateDecode content
+      streams, Tj/TJ operators and ToUnicode CMaps. A scanned/image PDF or a binary is refused by
+      name with the reason. Limits: no OCR, no object-stream/xref-stream PDFs, no encrypted files.*
 - [x] A `Model` trait so new architectures (Hermes-class function-callers, Gemma, Qwen3, …) slot in.
       *(2026-07-10) `models::CausalLm<B>` — associated `Cache` type; a port supplies `new_cache` /
       `forward` / `is_eos` and inherits `generate` / `greedy_generate` / `first_token` from the shared
