@@ -14,8 +14,8 @@
 //!
 //! Three evaluations of the same recurrence, chosen inside the layer: the
 //! fused host step (`flex::gdn`, decode on the flex host), the sequential
-//! tensor loop, and the chunkwise-parallel form for prefill spans
-//! ([`chunk_plan`]).
+//! tensor loop, and the chunkwise-parallel form for prefill spans, the
+//! last two raced per shape ([`recurrence_raced`]).
 
 use super::linear::product;
 use burn::module::{Module, Param};
@@ -237,9 +237,9 @@ impl GatedDeltaNet {
         // one full chunk (t > 64), which left every 2..=64-token prompt on
         // the sequential loop at ~9 launches per token — the exact cliff
         // SPEC P5.2 names. A partial chunk is handled exactly (`chunk.min`
-        // below), so the crossover is a cost question that
-        // `chunk_plan` answers; decode (t == 1) stays sequential by
-        // construction.
+        // in `gdn_recurrence_chunked`), so the crossover is a cost question
+        // that a timed race answers per shape (`recurrence_raced`); decode
+        // (t == 1) stays sequential by construction.
         let inputs = RecurrenceInputs {
             q: &query,
             k: &keys,
@@ -250,10 +250,7 @@ impl GatedDeltaNet {
         let (out_heads, s_new) = if super::gdn_gpu::supported(&inputs, &s0) {
             super::gdn_gpu::recurrence(&inputs, s0, scale)
         } else {
-            match chunk_plan(t) {
-                Some(chunk) => gdn_recurrence_chunked(&inputs, s0, scale, chunk),
-                None => gdn_recurrence_sequential(&inputs, s0, scale),
-            }
+            recurrence_raced(&inputs, s0, scale)
         };
         cache.state = Some(s_new); // [b, hv, ds, ds]; out_heads is [b, hv, t, ds]
         drop(prof_recur);
@@ -723,28 +720,182 @@ pub(crate) fn split_qkv(conv_out: Tensor<3>, cfg: &GatedDeltaNetConfig) -> (Tens
 }
 
 
-/// Which evaluation of the recurrence a span of `t` tokens on `device`
-/// takes: `Some(chunk)` the chunkwise-parallel form at that chunk length,
-/// `None` the sequential loop.
+/// The recurrence over a span, by whichever evaluation this machine runs
+/// faster at the shape: the sequential loop, or the chunkwise-parallel
+/// form at one of [`CHUNKS`]' lengths. Raced once per machine, device and
+/// shape like the kernel launches ([`super::launch`]): a span without a
+/// pick yet runs the measured default ([`default_plan`]) and the race
+/// waits for idle time where the process offers it.
 ///
 /// Both are exact (the chunked form is an evaluation-order change, see
-/// [`gdn_recurrence_chunked`]), so this is purely a cost choice: every op
-/// is a kernel launch, and the sequential loop's ~9 launches per token lose
-/// to one partial chunk's ~20 + ~6 per inverse level already at a handful
-/// of tokens. Decode (`t == 1`) is always sequential. The flex host takes
-/// neither: it runs `flex::gdn` over any span of one sequence.
-///
-/// The constants are the measured plan; racing them per machine is the
-/// roadmap's chunk-sizes item.
-pub(crate) fn chunk_plan(t: usize) -> Option<usize> {
-    (t > SEQ_MAX.max(1)).then_some(DEFAULT_CHUNK)
+/// [`gdn_recurrence_chunked`]), so this is purely a cost choice, and it
+/// used to be a hand threshold from one machine: on a busy processor
+/// chunks were about 3x faster at 3 to 6 tokens and 2x at 64, with noisy
+/// reversals at 8 and 16, so the sequential threshold stayed at 4 and the
+/// chunk at 64. Which side of those reversals a machine falls on, and
+/// whether a shorter or longer chunk beats 64 there, is what the race
+/// settles. Decode (`t == 1`) is always sequential, and the flex host
+/// takes neither: it runs `flex::gdn` over any span of one sequence.
+/// Reference arithmetic keeps the default plan unraced, so its rounding
+/// does not depend on the machine.
+pub(crate) fn recurrence_raced(inputs: &RecurrenceInputs<'_>, s0: Tensor<4>, scale: f32) -> (Tensor<4>, Tensor<4>) {
+    let [b, hv, t, ds] = inputs.q.dims();
+    if t <= 1 || super::refarith::enabled() {
+        return run_plan(inputs, s0, scale, default_plan(t));
+    }
+    let bucket = t.next_power_of_two();
+    let device = inputs.q.device();
+    let shape = super::launch::Shape {
+        kernel: "gdn-recurrence-v1",
+        device: format!("{device:?}/{:?}", inputs.q.dtype()),
+        dims: [b, hv, ds, bucket, 0, 0, 0, 0],
+    };
+    // The caller's own buffers, held by handle: a race here re-runs the
+    // recurrence over them and keeps only the timing.
+    let owned = OwnedInputs::of(inputs, &s0);
+    let (c, _) = super::launch::pick(
+        &shape,
+        || config(default_plan(t)),
+        &|timer| race(&owned, scale, bucket, timer),
+        || {
+            // A waiting race holds no model buffers: its own zeros at the
+            // bucket span (values do not change what a launch costs).
+            let (b, hv, ds, dtype) = (b, hv, ds, inputs.q.dtype());
+            let bytes = race_bytes(b, hv, ds, bucket);
+            super::launch::Later {
+                bytes,
+                // One variant is a whole span's tensor ops, compiled and
+                // tuned by the backend on its first run.
+                long: true,
+                race: Box::new(move |timer| {
+                    let owned = OwnedInputs::zeros(b, hv, ds, bucket, &device, dtype);
+                    race(&owned, scale, bucket, timer)
+                }),
+            }
+        },
+    );
+    run_plan(inputs, s0, scale, plan(c))
 }
 
-/// Chunk length of the chunkwise-parallel prefill.
+/// One evaluation of the recurrence: `Some(chunk)` chunkwise at that
+/// length, `None` one token at a time.
+fn run_plan(inputs: &RecurrenceInputs<'_>, s0: Tensor<4>, scale: f32, plan: Option<usize>) -> (Tensor<4>, Tensor<4>) {
+    match plan {
+        Some(chunk) => gdn_recurrence_chunked(inputs, s0, scale, chunk),
+        None => gdn_recurrence_sequential(inputs, s0, scale),
+    }
+}
+
+/// The plan a span runs before its shape is raced: the old hand threshold,
+/// sequential to [`SEQ_MAX`] tokens, then chunks of [`DEFAULT_CHUNK`].
+fn default_plan(t: usize) -> Option<usize> {
+    (t > SEQ_MAX).then_some(DEFAULT_CHUNK)
+}
+
+/// Chunk length of the chunkwise-parallel prefill, before a race.
 const DEFAULT_CHUNK: usize = 64;
-/// Longest span evaluated sequentially (launch arithmetic: even a partial
-/// chunk launches fewer kernels above it).
+/// Longest span the default plan evaluates sequentially.
 const SEQ_MAX: usize = 4;
+/// Chunk lengths a race may pick. The cap bounds a chunk's `c x c` decay
+/// and inverse matrices per head; 64 is the measured length the race has
+/// to beat, not a bound it is trusted under.
+const CHUNKS: [usize; 7] = [2, 4, 8, 16, 32, 64, 128];
+/// Longest span bucket whose race still times the sequential loop. Above
+/// it the loop's ~9 launches a token against a chunk's ~56 launches per
+/// 64 tokens is not a race worth its own cost: timing the loop over a
+/// long prompt costs more than the pick can repay.
+const SEQ_RACED_TO: usize = 64;
+
+/// A plan as a launch-race config: 0 sequential, else the chunk length.
+fn config(plan: Option<usize>) -> super::launch::Config {
+    [plan.map_or(0, |c| u32::try_from(c).expect("a chunk length fits")), 0, 0]
+}
+
+/// The plan a race config names.
+fn plan(c: super::launch::Config) -> Option<usize> {
+    (c[0] > 0).then(|| c[0] as usize)
+}
+
+/// The plans worth timing at span bucket `bucket`: the sequential loop
+/// while it can plausibly win ([`SEQ_RACED_TO`]), and every chunk length
+/// that splits the span differently — one covering it whole included,
+/// longer ones being the same partial chunk again.
+fn candidates(bucket: usize) -> Vec<super::launch::Config> {
+    let mut plans: Vec<Option<usize>> = Vec::new();
+    if bucket <= SEQ_RACED_TO {
+        plans.push(None);
+    }
+    plans.extend(CHUNKS.into_iter().filter(|&c| c < 2 * bucket).map(Some));
+    plans.into_iter().map(config).collect()
+}
+
+/// Device bytes a waiting race's own buffers and chunk matrices take, at
+/// the bucket span: q/k/v and the output, the state, and the largest
+/// chunk's decay and inverse per head, all f32.
+fn race_bytes(b: usize, hv: usize, ds: usize, bucket: usize) -> u64 {
+    let chunk = CHUNKS.into_iter().filter(|&c| c < 2 * bucket).max().unwrap_or(0);
+    (4 * b * hv * (4 * bucket * ds + ds * ds + 2 * chunk * chunk)) as u64
+}
+
+/// Recurrence inputs a race owns, so a waiting race holds no model's
+/// buffers and a race here keeps the caller's by handle.
+struct OwnedInputs {
+    q: Tensor<4>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    g: Tensor<3>,
+    beta: Tensor<3>,
+    state: Tensor<4>,
+}
+
+impl OwnedInputs {
+    fn of(inputs: &RecurrenceInputs<'_>, s0: &Tensor<4>) -> Self {
+        Self {
+            q: inputs.q.clone(),
+            k: inputs.k.clone(),
+            v: inputs.v.clone(),
+            g: inputs.g.clone(),
+            beta: inputs.beta.clone(),
+            state: s0.clone(),
+        }
+    }
+
+    fn zeros(b: usize, hv: usize, ds: usize, t: usize, device: &Device, dtype: DType) -> Self {
+        Self {
+            q: Tensor::<4>::zeros([b, hv, t, ds], (device, dtype)),
+            k: Tensor::<4>::zeros([b, hv, t, ds], (device, dtype)),
+            v: Tensor::<4>::zeros([b, hv, t, ds], (device, dtype)),
+            g: Tensor::<3>::zeros([b, t, hv], (device, dtype)),
+            beta: Tensor::<3>::zeros([b, t, hv], (device, dtype)),
+            state: Tensor::<4>::zeros([b, hv, ds, ds], (device, dtype)),
+        }
+    }
+
+    fn inputs(&self) -> RecurrenceInputs<'_> {
+        RecurrenceInputs { q: &self.q, k: &self.k, v: &self.v, g: &self.g, beta: &self.beta }
+    }
+}
+
+/// Time [`candidates`] over `owned` at span bucket `bucket`.
+fn race(owned: &OwnedInputs, scale: f32, bucket: usize, timer: &super::launch::Timer<'_>) -> Option<(super::launch::Config, f64)> {
+    // Held until after the sync: a fusion backend may drop work whose
+    // result nobody has.
+    let held = std::cell::RefCell::new(None);
+    let device = owned.q.device();
+    // Short spans are launch-bound and over in microseconds: run each a
+    // few times a batch so the timing is not all noise.
+    let reps = if bucket <= 16 { 4 } else { 1 };
+    let run = |c| *held.borrow_mut() = Some(run_plan(&owned.inputs(), owned.state.clone(), scale, plan(c)));
+    let best = timer.fastest(candidates(bucket), reps, &run, &|| {
+        let _ = Device::sync(&device);
+    })?;
+    if crate::auto::trace_on() {
+        let [b, hv, _, ds] = owned.q.dims();
+        let won = plan(best.0).map_or_else(|| "sequential".into(), |c| format!("chunk {c}"));
+        eprintln!("[mummu] gdn recurrence b={b} heads={hv} ds={ds} t~{bucket}: {won} at {:.3} ms", best.1);
+    }
+    Some(best)
+}
 
 /// The per-token inputs of the `DeltaNet` recurrence: `q`/`k`/`v` are
 /// `[b, hv, t, ds]` (already conv'd, `SiLU`'d, L2-normed and tiled),
@@ -1169,6 +1320,45 @@ mod tests {
                     "final state diverges at t={len} (random_state={random_state}): {sd}"
                 );
             }
+        }
+    }
+
+    /// The race's candidate set: the sequential loop only where it can
+    /// plausibly win, chunk lengths that split the bucket differently
+    /// (one covering it whole, none longer), and the old hand threshold
+    /// as the unraced default. Every candidate round-trips its config,
+    /// and every plan the race can pick evaluates the same recurrence.
+    #[test]
+    fn the_chunk_race_times_the_plans_that_can_win() {
+        let plans = |bucket: usize| candidates(bucket).into_iter().map(plan).collect::<Vec<_>>();
+        assert_eq!(plans(2), [None, Some(2)]);
+        assert_eq!(plans(8), [None, Some(2), Some(4), Some(8)]);
+        assert_eq!(plans(64), [None, Some(2), Some(4), Some(8), Some(16), Some(32), Some(64)]);
+        // Past the sequential cap only chunk lengths race, capped at 128
+        // however long the span.
+        assert_eq!(plans(128), [Some(2), Some(4), Some(8), Some(16), Some(32), Some(64), Some(128)]);
+        assert_eq!(plans(4096), plans(128));
+        for bucket in [2, 8, 64, 128, 4096] {
+            for c in candidates(bucket) {
+                assert_eq!(config(plan(c)), c, "bucket {bucket}");
+            }
+        }
+        assert_eq!(default_plan(1), None);
+        assert_eq!(default_plan(SEQ_MAX), None);
+        assert_eq!(default_plan(SEQ_MAX + 1), Some(DEFAULT_CHUNK));
+
+        // Whichever plan wins, the answer is the sequential one.
+        let device = crate::backend::cpu_device();
+        let (batch, hv, ds) = (1, 3, 4);
+        let scale = 1.0 / f32_from_usize(ds).sqrt();
+        let inputs = random_recurrence_inputs(37, (-1.0, 0.0), &device);
+        let inputs = inputs_of(&inputs);
+        let s0 = Tensor::<4>::zeros([batch, hv, ds, ds], &device);
+        let (o_seq, s_seq) = gdn_recurrence_sequential(&inputs, s0.clone(), scale);
+        for c in candidates(64) {
+            let (o, s) = run_plan(&inputs, s0.clone(), scale, plan(c));
+            assert!(max_abs_diff(o_seq.clone(), o) < 1e-4, "plan {:?}", plan(c));
+            assert!(max_abs_diff(s_seq.clone(), s) < 1e-4, "plan {:?}", plan(c));
         }
     }
 
