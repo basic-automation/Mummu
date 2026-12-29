@@ -5812,8 +5812,13 @@
   classifies as a card job, because the check cannot know the device; a wrapper whose own body carries
   the standalone export line (scratch/pathmoe/handoff-scripts/whole-cpu-one.sh) is the workaround,
   and two such CPU lanes ran side by side on 28 December where the unwrapped form had serialised.
-- [ ] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
-  recognise it as a graphics-card job, so it can run beside card tests and take their memory.
+- [x] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
+  recognise it as a graphics-card job, so it can run beside card tests and take their memory. Done
+  28 December by Pi: gate-check updated in place (backup `gate-check.bak-pre5808`) - `\bonboard::place\b`
+  added to the gpu pattern; `cargo test --release -p mummu --lib onboard::place` now classifies as
+  `gpu solo`, and seven cases checked afterwards: the bare-export and quoted export exemptions, the
+  conditional-export script (v3.sh form), the standalone-export wrapper, the search run.sh and a
+  build-only command all classify exactly as before.
 - [ ] **Shared-run scripts must use the binary built for that run.** An extra check attached to a
   shared run (`--with`) picked up an old main's binary once (24 December). The script should be
   given the path of the program built for the run.
