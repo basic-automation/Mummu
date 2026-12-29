@@ -9757,10 +9757,15 @@
 
 #### The server
 
-- [ ] **OpenAI routes disappear with `MUMMU_OLLAMA_ADDR=off`.** They are only served on the Ollama
+- [x] **OpenAI routes disappear with `MUMMU_OLLAMA_ADDR=off`.** They are only served on the Ollama
   port, so switching that port off removes `/v1/...` too. Reported by the Lowdown session on 24 Dec
   2026 and still so on main. Fix: serve them on Mummu's own port as well, or give them their own
-  switch.
+  switch. *(2026-12-29, M-517: served on Mummu's own port as well — the OpenAI router is merged
+  into the native router in `mummu-serve`, so `off` removes only the ollama protocol and
+  `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`, `/v1/rerank` (and their unprefixed
+  aliases) answer on the native port whether the shim is bound or not. The shim keeps serving
+  them on its port too, so clients already pointed there keep working. Test written, not run,
+  per the buildout rule.)*
 - [ ] **Decide: what happens to set-aside copies of replaced models.** When a model file is
   replaced, the old converted pack is renamed `pack.of-<id>` and kept, up to about 44 GB. Options:
   delete after some time, list them in the model page, or delete at once. Fewer models need packs

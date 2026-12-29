@@ -8,7 +8,8 @@
 //! its caller's back would give the app a second, invisible config surface.
 //!
 //! Configuration (env): `MUMMU_ADDR` (default `0.0.0.0:8095`),
-//! `MUMMU_OLLAMA_ADDR` (default `0.0.0.0:11435`; `off` disables),
+//! `MUMMU_OLLAMA_ADDR` (default `0.0.0.0:11435`; `off` disables the
+//! ollama shim only — the OpenAI `/v1/...` routes stay on `MUMMU_ADDR`),
 //! `MUMMU_MODELS_DIR` (default `./models`).
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]

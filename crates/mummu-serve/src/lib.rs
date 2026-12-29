@@ -29,6 +29,13 @@
 //! - `POST /api/embed`   embed text (ollama's shape; see [`retrieval`])
 //! - `POST /api/rerank`  score documents against a query
 //! - `POST /api/rag`     retrieve grounding passages from request documents
+//! - `POST /v1/chat/completions`, `GET /v1/models`, `POST /v1/embeddings`,
+//!   `POST /v1/rerank`  the OpenAI-compatible surface (see `openai`)
+//!
+//! The OpenAI routes ride this listener as well as the ollama shim's, so
+//! switching the shim off (`MUMMU_OLLAMA_ADDR=off`) removes only the ollama
+//! protocol — `/v1/...` stays on Mummu's own port. They used to live on the
+//! shim alone, and `off` took them with it (roadmap M-517).
 //!
 //! Configuration is the *caller's* job — addresses are arguments here, not
 //! environment reads, so the binary and the desktop shell can default
@@ -283,7 +290,9 @@ pub fn log_device_policy(root: &std::path::Path) {
 }
 
 /// Is this `MUMMU_OLLAMA_ADDR` value one of the spellings that turn the shim
-/// off? Kept here so the binary and the app agree on what "off" means.
+/// off? Kept here so the binary and the app agree on what "off" means. Off
+/// is the ollama protocol only: the OpenAI routes are merged into the
+/// native [`router`] too, so they survive it.
 #[must_use]
 pub fn shim_disabled(addr: &str) -> bool {
     matches!(addr, "" | "off" | "disabled" | "0")
@@ -302,7 +311,8 @@ pub async fn bind(addr: &str) -> std::io::Result<TcpListener> {
 
 /// Bind both listeners and serve until ctrl-c. This is exactly what the
 /// `mummu-serve` binary does; `shim_addr` of `None` (or one of the "off"
-/// spellings) leaves the ollama surface unbound.
+/// spellings) leaves the ollama surface unbound — the OpenAI routes stay
+/// up on the native listener either way (see [`router`]).
 ///
 /// # Errors
 /// If the native API listener can't be bound, or if axum's accept loop
@@ -422,7 +432,15 @@ async fn triggered(mut rx: watch::Receiver<bool>, which: &'static str) {
     eprintln!("[mummu-serve] draining the {which} listener");
 }
 
-/// The native API + UI router.
+/// The native API + UI router, with the OpenAI-compatible routes merged in.
+///
+/// The merge is the M-517 fix: `/v1/...` used to be served only on the
+/// ollama shim's listener, so `MUMMU_OLLAMA_ADDR=off` removed the OpenAI
+/// surface along with the ollama one. Now the shim's switch governs the
+/// ollama protocol alone, and an OpenAI client points at Mummu's own port
+/// whether the shim is bound or not. The shim keeps serving the same
+/// routes on its port too — clients already configured for it (base URL
+/// ending in the shim port, with or without `/v1`) keep working.
 pub fn router() -> Router {
     let routes = Router::new()
         .route("/", get(ui))
@@ -454,7 +472,12 @@ pub fn router() -> Router {
     // and the request falls through to the 404 below like any unknown path.
     #[cfg(feature = "fault-injection")]
     let routes = routes.route("/api/fault", post(fault::endpoint).get(fault::state));
+    // No path here collides with a native one (`/v1/...`, the unprefixed
+    // aliases, `/api/requests`, `/api/stats`), so the merge is a union.
+    // Merged before the fallback and layers below, so an OpenAI request
+    // gets this listener's 404 shape, body ceiling and log ring.
     routes
+        .merge(openai::router())
         // The sync server matched on (method, path) and answered anything
         // else with the same 404 JSON — keep that, rather than axum's bare
         // 405, so a client sees one error shape.
@@ -470,7 +493,9 @@ pub fn router() -> Router {
 }
 
 /// The ollama-compatibility router, for a caller that wants to mount or
-/// serve that surface itself.
+/// serve that surface itself. It also carries the OpenAI routes, as it
+/// always has; [`router`] carries them too, so this surface being off
+/// costs an OpenAI client nothing.
 pub fn ollama_router() -> Router {
     shim::router()
 }
@@ -2301,8 +2326,9 @@ mod tests {
         );
     }
 
-    /// POST to a router served on a real socket; the status line's code.
-    async fn post_status(app: Router, path: &str, body: &str) -> u16 {
+    /// One request to a router served on a real socket; the status line's
+    /// code.
+    async fn request_status(app: Router, method: &str, path: &str, body: &str) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -2311,7 +2337,7 @@ mod tests {
         });
         let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
@@ -2323,6 +2349,41 @@ mod tests {
             .nth(1)
             .and_then(|code| code.parse().ok())
             .expect("a status line")
+    }
+
+    async fn post_status(app: Router, path: &str, body: &str) -> u16 {
+        request_status(app, "POST", path, body).await
+    }
+
+    /// M-517: the OpenAI routes live on the native router, so
+    /// `MUMMU_OLLAMA_ADDR=off` (no shim listener at all) cannot take
+    /// `/v1/...` with it — and the ollama protocol itself does not leak
+    /// onto the native port in exchange. The shim keeps its copy, for
+    /// clients already pointed at its port.
+    #[tokio::test]
+    async fn openai_routes_serve_on_the_native_port_without_the_shim() {
+        // The model list answers (empty or not) rather than 404ing.
+        assert_eq!(request_status(router(), "GET", "/v1/models", "").await, 200);
+        assert_eq!(request_status(router(), "GET", "/models", "").await, 200);
+        // A malformed completion is refused by the handler (400), which
+        // only happens if the route exists; a missing route is the 404
+        // this item was about. No model is touched either way.
+        assert_eq!(
+            post_status(router(), "/v1/chat/completions", "not json").await,
+            400
+        );
+        // Ollama-only paths stay off the native port: `off` still means
+        // the ollama protocol is gone.
+        assert_eq!(request_status(router(), "GET", "/api/tags", "").await, 404);
+        assert_eq!(
+            request_status(router(), "GET", "/api/version", "").await,
+            404
+        );
+        // And the shim still serves OpenAI on its own port.
+        assert_eq!(
+            request_status(ollama_router(), "GET", "/v1/models", "").await,
+            200
+        );
     }
 
     /// Without the feature there is no route to arm anything: the request is
