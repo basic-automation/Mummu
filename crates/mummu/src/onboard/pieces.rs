@@ -765,6 +765,10 @@ fn sent(r: &ExpertLayer, x: Tensor<2>, route: Option<Tensor<2>>, table: Option<&
     let choice = r.way().choice(&r.pool, route.as_ref()).expect("checked by `kinds`");
     let (k, route) = (choice.k(), choice.on_card(&x));
     let here = table.map(|table| {
+        // One launch where the card takes it; the chain below elsewhere.
+        if let Some(here) = crate::nn::hyper_gpu::slot_weights(&route, table, k) {
+            return here;
+        }
         // The bank's own table, which an exchange of experts rewrites.
         let e = table.dims()[1];
         let ids = route.clone().slice([0..1, k..2 * k]).reshape([k]).int();

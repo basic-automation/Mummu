@@ -13,6 +13,7 @@ pub mod expand;
 mod cell;
 mod float_row;
 pub mod hyper;
+pub(crate) mod hyper_gpu;
 pub mod ple;
 pub mod precision;
 pub mod qsa;
