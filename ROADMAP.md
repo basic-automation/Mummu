@@ -1,132 +1,134 @@
 # Mummu — Roadmap
 
-> The single source of truth for Mummu — a from-scratch **Burn** model runner shared by
-> [laurelane](https://github.com/physics515/laurelane) and [Nanna](https://github.com/physics515/Nanna).
-> The only docs are this file + [README.md](README.md): shipped capability becomes a FEATURE in the
-> README (perf claims link a benchmark artifact); everything not-done / discovered / next is a `[ ]`
-> here; git history + PRs are the record. Edit surgically; never rewrite wholesale.
+- [x] **This roadmap is a checklist and only a checklist** (owner, 2026-12-28): every entry is a `- [ ]` (open) or `- [x]` (done, decided or recorded) item written as detailed prose; headings only group items. Notes that used to stand as plain paragraphs (pin watches, North Star, provenance, scans, rules, the branch table) were turned into items without dropping any text.
 
-**Stack:** Rust 2024 · **Burn 0.22.0-pre.3** (`wgpu` 30 + `burn-flex` CPU, `fusion` + `autotune`,
-multi-device) · `burn-store` · HF `tokenizers` · runs on **any hardware** — CPU, one GPU, or several
-(multi-GPU + CPU offload). Reference dev machine: Ryzen 9 7950X3D · 128 GB · RTX 4070 Ti SUPER 16 GB.
-*(2026-09-23) Pin watch: `cargo update` brought 30 transitive deps current (793 lib tests green,
-and **numerically inert against both reference gates that can run on this host**: `parity_qwen2`'s
-Candle leg top-5 ids exact with max |Δlogit| 7.43866e-5, and `parity_qwen4exp` reproducing its
-recorded llama.cpp deltas to the digit — primes 0.8791688539675455 (the 0.879 FAIL this roadmap
-already records, unmoved), moon 4.9252595444553826e-1 PASS, greedy text byte-identical on both.
-The qwen2 *ollama* leg fails with `curl exit Some(7)` — connection refused, there is no ollama on
-this Linux host; that is the separate open item in P7, not a regression.);
-**`pliron` is held at 0.17.0 and `pliron-derive` with it**, because `pliron-llvm 0.17.0` asks for
-`pliron = "^0"` and the update floated it to 0.18.0, whose `=0.18.0` derive pin then got compiled
-against the `pliron 0.17.0` that `cubecl-core 0.11.0-pre.3` actually uses — 40+ `cannot find `ident`
-in `pliron`` errors out of `pliron_attr`. Nothing of ours to fix; it unsticks when cubecl moves.
-**`burn 0.22.0-pre.4` (2026-09-22) is NOT taken** — see the P0 migration item; it is a wide breaking
-change, not a version bump. Still no stable 0.22.*
-*(2026-08-21) Pin watch: **burn 0.21.0 is still the latest STABLE release** (crates.io, checked
-2026-08-21) — the workspace is already on the newest burn there is; a `cargo update` pass brought
-transitive deps current (7 patch/minor bumps, 243 lib tests green). 0.22 exists only as pre-releases
-(`0.22.0-pre.2`, 2026-08-10). The wgpu-30 unblock below therefore waits on **stable 0.22** — the
-parity-pinned stack does not ride pre-releases; when 0.22.0 lands, budget a full parity re-run (rope,
-quantization API churn, wgpu 30's f16-in-WGSL win noted below).*
-*(2026-07-16) Pin watch: wgpu 30 and tokenizers 0.23.1 are out; both held (burn 0.21 resolves wgpu 29,
-and the tokenizers 0.23 change relevant to us — `add_tokens` normalizing content at insertion — touches
-exactly the added-token path `tokenizer_from_gguf` rides, so the bump waits for a parity re-run) —
-https://github.com/huggingface/tokenizers/releases.* *(2026-07-16, later run) **tokenizers 0.23.1 is
-now IN** — the parity re-run that pin was waiting on happened and it is clean. Migration was two API
-shifts: `add_tokens`/`add_special_tokens` take `impl IntoIterator<Item = AddedToken>` (not a slice),
-and they plus `with_normalizer` now return `Result` — all three are handled loudly rather than
-`let _ =`'d, so a rejected added token is an error instead of a silently-missing id. The feared
-normalization-at-insertion change is a non-event for us because `tokenizer_from_gguf` already
-verifies every added token's id post-build. Evidence: both GGUF tokenizer byte-identity batteries
-still pass, and every parity number is **bit-identical to 0.22** — LFM2.5-1.2B 1.4879674843625068e-2,
-230M 3.244355439983515e-2, GGUF-vs-llama.cpp 2.6617605580289094e-1 (qwen2) / 2.5971455430462065e-1
-(lfm2), Qwen2-vs-Candle 2.29e-5 with the Ollama greedy leg exact; both tool-call emissions
-unchanged; budgets 105.5 ms / 12.2 tok/s GPU, 11.74 tok/s CPU. **wgpu 30 stays held** — it is not
-ours to pick, burn 0.21 resolves wgpu 29 transitively, so it unblocks with a burn bump, not a
-`cargo upgrade`.* *(2026-07-22) Pin watch re-checked: burn is still 0.21 (no 0.22), tokenizers still
-0.23.1 — the pinned combo is current. Worth knowing for the eventual burn bump: wgpu 30's changelog
-lifts `SHADER_F16` to **all** shader kinds (WGSL included — previously SPIR-V passthrough only) and
-adds the Vulkan f16 IO polyfill (PR #7884, already confirmed live here) — so when burn moves to
-wgpu 30, f16 stops being SPIR-V-only and the WGSL fallback path (non-Vulkan APIs) can run f16 too —
-https://github.com/gfx-rs/wgpu/blob/trunk/CHANGELOG.md.* *(2026-07-30) Pin watch: **burn
-v0.22.0-pre.1 tagged 2026-07-29** — 0.21 is still the latest stable and stays pinned, but the pre-release
-telegraphs a MAJOR migration (see the new P0 item below): the `Tensor` backend generic is removed in
-favor of a high-level `Device` struct, and backends **lose their associated element types** in favor of
-device defaults — the exact `B::FloatElem` seam Mummu's dtype pinning and `GpuF16` alias ride. Also
-upstream: a `FloatCastAdapter` in burn-store (our `CastFloatAdapter`'s role), burnpack split into
-`burn-pack`, BitNet `Calibration::AbsMean` ternary quant, quant fallbacks for slice/gather/select/expand,
-and a remote multi-device backend (iroh). tokenizers 0.23.1 remains current —
-https://github.com/Tracel-AI/burn/releases* *(2026-08-03) Pin watch: burn 0.22 is **still pre-release**
-(0.22.0-pre.1 remains the newest tag; 0.21.0 the latest stable) — the P0 migration item stays gated.
-CubeCL tagged **0.11.0-pre.1** the same day (2026-07-29): a frontend mega-refactor (references), a
-**Metal backend**, a new CPU runtime, tiled layouts, and CUDA stream priority hints — all of which
-arrive with the burn bump, not before — https://github.com/tracel-ai/cubecl/releases*
-*(2026-08-09) Pin watch: **burn 0.22 is still pre-release** (0.22.0-pre.1 remains the newest tag,
-0.21.0 the latest stable) and cubecl still 0.11.0-pre.1, so the P0 migration stays gated; tokenizers
-0.23.1 and every other direct dep are already current, and `cargo upgrade --incompatible` offers only
-the standing wgpu 29→30 pin. Two cubecl-0.11 changelog entries matter to this run's autotune work and
-are folded into the items below: **#1423 "Disable persistent tune cache option"** (a
-`CUBECL_AUTOTUNE_CACHE` env var that bypasses persistent cache read/write and keeps tuning
-in-memory-per-process) and **#1422 "Feat/autotune throughput"** (throughput-based autotuning, beside
-#1408 "Peak device throughput") — https://github.com/tracel-ai/cubecl/releases ·
-https://github.com/tracel-ai/cubecl/pull/1423*
-*(2026-08-28) Pin watch — the stack moved to **burn 0.22.0-pre.3 / cubecl 0.11.0-pre.3** this run
-(0.21.0 is still the newest STABLE burn; the tree has ridden the 0.22 pre-release line since
-2026-08-25, so this is ordinary freshness inside a line already adopted, not a new gate). Three
-consequences worth knowing. **(1) wgpu 30 is IN** — burn 0.22 resolves it transitively (30.0.1 in the
-graph), so the long-standing "not ours to pick" pin resolved itself exactly as the note above
-predicted; the `SHADER_F16`-in-WGSL win it unlocks is still unmeasured here (we run the SPIR-V path).
-**(2) `fusion` runs parity again** — the 2026-08-25 blocker (burn-fusion
-`stream/execution/ordering.rs:49`, "Ordering is bigger than operations", which made the DEFAULT
-feature set unable to complete a single forward) is fixed upstream; both feature sets now pass the
-GGUF gate byte-for-byte, numbers in the P7 item below. **(3) The migration cost was four API deltas,
-all mechanical**: `QuantScheme`'s `level`/`param` fields collapsed into the private
-`tensor`/`block` pair reached through `per_tensor(dtype)` / `per_block(block, dtype)` +
-`block_size()` / `scale_dtype()` (two-level scales are the feature this bought);
-`burn::store::TensorSnapshot` became `burn_pack::Tensor` and `ModuleAdapter::adapt` gained a
-`ModuleContext` — which cost us nothing because burn-store now ships **`FloatCastAdapter`**, the
-exact thing Mummu's `CastFloatAdapter` was, so ours was deleted rather than ported; `CubeDim` became
-a tuple struct over `Dim3` (`CubeDim::new_2d(x, y)`); and `TensorData::{to_vec,into_vec}` are
-deprecated for `try_{to,into}_vec` (~140 call sites, a pure rename). Newly available and NOT yet
-evaluated: a **graph-capture backend producing `GraphIr`** — the named lever for the dispatch-bound
-decode item above — and the deprecation of `burn-ndarray` (we are on `burn-flex`, unaffected).
-— https://github.com/tracel-ai/burn/releases/tag/v0.22.0-pre.3*
-*(2026-09-13) Pin watch: still **burn 0.22.0-pre.3 / cubecl 0.11.0-pre.3** — no pre.4 and still no
-stable 0.22 on crates.io, and `cargo upgrade --incompatible` offers nothing at all (32 packages
-already latest, 4 local). The freshness sweep was therefore a pure `cargo update`: ~45 transitive
-patch/minor bumps, of which the ones worth naming are **tokenizers 0.23.1 -> 0.23.2**, `reqwest`
-0.13.5, `rustls` 0.23.44, `wasm-bindgen` 0.2.128 and `zstd-sys` 2.1.0. tokenizers' own notes call
-0.23.2 **the last v0 release** — a 1.0 is the next major, so budget a tokenizer byte-gate + full
-parity re-run for that bump rather than taking it as a drive-by. 0.23.2 itself adds an opt-in
-"parity-aware BPE" variant and touches no normalizer / pre-tokenizer / Unigram path we ride. Five
-crates stay behind latest and are NOT ours to move — `generic-array` 0.14.7, `matchit` 0.8.4, `toml`
-0.8.2, `toml_datetime` 0.6.3, `toml_edit` 0.20.2 — each held by a transitive dependant's own
-requirement, not by a pin of ours. — https://github.com/huggingface/tokenizers/releases*
+- [x] The single source of truth for Mummu — a from-scratch **Burn** model runner shared by
+      [laurelane](https://github.com/physics515/laurelane) and [Nanna](https://github.com/physics515/Nanna).
+      The only docs are this file + [README.md](README.md): shipped capability becomes a FEATURE in the
+      README (perf claims link a benchmark artifact); everything not-done / discovered / next is a `[ ]`
+      here; git history + PRs are the record. Edit surgically; never rewrite wholesale.
+
+- [x] **Stack:** Rust 2024 · **Burn 0.22.0-pre.3** (`wgpu` 30 + `burn-flex` CPU, `fusion` + `autotune`,
+      multi-device) · `burn-store` · HF `tokenizers` · runs on **any hardware** — CPU, one GPU, or several
+      (multi-GPU + CPU offload). Reference dev machine: Ryzen 9 7950X3D · 128 GB · RTX 4070 Ti SUPER 16 GB.
+      *(2026-09-23) Pin watch: `cargo update` brought 30 transitive deps current (793 lib tests green,
+      and **numerically inert against both reference gates that can run on this host**: `parity_qwen2`'s
+      Candle leg top-5 ids exact with max |Δlogit| 7.43866e-5, and `parity_qwen4exp` reproducing its
+      recorded llama.cpp deltas to the digit — primes 0.8791688539675455 (the 0.879 FAIL this roadmap
+      already records, unmoved), moon 4.9252595444553826e-1 PASS, greedy text byte-identical on both.
+      The qwen2 *ollama* leg fails with `curl exit Some(7)` — connection refused, there is no ollama on
+      this Linux host; that is the separate open item in P7, not a regression.);
+      **`pliron` is held at 0.17.0 and `pliron-derive` with it**, because `pliron-llvm 0.17.0` asks for
+      `pliron = "^0"` and the update floated it to 0.18.0, whose `=0.18.0` derive pin then got compiled
+      against the `pliron 0.17.0` that `cubecl-core 0.11.0-pre.3` actually uses — 40+ `cannot find `ident`
+      in `pliron`` errors out of `pliron_attr`. Nothing of ours to fix; it unsticks when cubecl moves.
+      **`burn 0.22.0-pre.4` (2026-09-22) is NOT taken** — see the P0 migration item; it is a wide breaking
+      change, not a version bump. Still no stable 0.22.*
+      *(2026-08-21) Pin watch: **burn 0.21.0 is still the latest STABLE release** (crates.io, checked
+      2026-08-21) — the workspace is already on the newest burn there is; a `cargo update` pass brought
+      transitive deps current (7 patch/minor bumps, 243 lib tests green). 0.22 exists only as pre-releases
+      (`0.22.0-pre.2`, 2026-08-10). The wgpu-30 unblock below therefore waits on **stable 0.22** — the
+      parity-pinned stack does not ride pre-releases; when 0.22.0 lands, budget a full parity re-run (rope,
+      quantization API churn, wgpu 30's f16-in-WGSL win noted below).*
+      *(2026-07-16) Pin watch: wgpu 30 and tokenizers 0.23.1 are out; both held (burn 0.21 resolves wgpu 29,
+      and the tokenizers 0.23 change relevant to us — `add_tokens` normalizing content at insertion — touches
+      exactly the added-token path `tokenizer_from_gguf` rides, so the bump waits for a parity re-run) —
+      https://github.com/huggingface/tokenizers/releases.* *(2026-07-16, later run) **tokenizers 0.23.1 is
+      now IN** — the parity re-run that pin was waiting on happened and it is clean. Migration was two API
+      shifts: `add_tokens`/`add_special_tokens` take `impl IntoIterator<Item = AddedToken>` (not a slice),
+      and they plus `with_normalizer` now return `Result` — all three are handled loudly rather than
+      `let _ =`'d, so a rejected added token is an error instead of a silently-missing id. The feared
+      normalization-at-insertion change is a non-event for us because `tokenizer_from_gguf` already
+      verifies every added token's id post-build. Evidence: both GGUF tokenizer byte-identity batteries
+      still pass, and every parity number is **bit-identical to 0.22** — LFM2.5-1.2B 1.4879674843625068e-2,
+      230M 3.244355439983515e-2, GGUF-vs-llama.cpp 2.6617605580289094e-1 (qwen2) / 2.5971455430462065e-1
+      (lfm2), Qwen2-vs-Candle 2.29e-5 with the Ollama greedy leg exact; both tool-call emissions
+      unchanged; budgets 105.5 ms / 12.2 tok/s GPU, 11.74 tok/s CPU. **wgpu 30 stays held** — it is not
+      ours to pick, burn 0.21 resolves wgpu 29 transitively, so it unblocks with a burn bump, not a
+      `cargo upgrade`.* *(2026-07-22) Pin watch re-checked: burn is still 0.21 (no 0.22), tokenizers still
+      0.23.1 — the pinned combo is current. Worth knowing for the eventual burn bump: wgpu 30's changelog
+      lifts `SHADER_F16` to **all** shader kinds (WGSL included — previously SPIR-V passthrough only) and
+      adds the Vulkan f16 IO polyfill (PR #7884, already confirmed live here) — so when burn moves to
+      wgpu 30, f16 stops being SPIR-V-only and the WGSL fallback path (non-Vulkan APIs) can run f16 too —
+      https://github.com/gfx-rs/wgpu/blob/trunk/CHANGELOG.md.* *(2026-07-30) Pin watch: **burn
+      v0.22.0-pre.1 tagged 2026-07-29** — 0.21 is still the latest stable and stays pinned, but the pre-release
+      telegraphs a MAJOR migration (see the new P0 item below): the `Tensor` backend generic is removed in
+      favor of a high-level `Device` struct, and backends **lose their associated element types** in favor of
+      device defaults — the exact `B::FloatElem` seam Mummu's dtype pinning and `GpuF16` alias ride. Also
+      upstream: a `FloatCastAdapter` in burn-store (our `CastFloatAdapter`'s role), burnpack split into
+      `burn-pack`, BitNet `Calibration::AbsMean` ternary quant, quant fallbacks for slice/gather/select/expand,
+      and a remote multi-device backend (iroh). tokenizers 0.23.1 remains current —
+      https://github.com/Tracel-AI/burn/releases* *(2026-08-03) Pin watch: burn 0.22 is **still pre-release**
+      (0.22.0-pre.1 remains the newest tag; 0.21.0 the latest stable) — the P0 migration item stays gated.
+      CubeCL tagged **0.11.0-pre.1** the same day (2026-07-29): a frontend mega-refactor (references), a
+      **Metal backend**, a new CPU runtime, tiled layouts, and CUDA stream priority hints — all of which
+      arrive with the burn bump, not before — https://github.com/tracel-ai/cubecl/releases*
+      *(2026-08-09) Pin watch: **burn 0.22 is still pre-release** (0.22.0-pre.1 remains the newest tag,
+      0.21.0 the latest stable) and cubecl still 0.11.0-pre.1, so the P0 migration stays gated; tokenizers
+      0.23.1 and every other direct dep are already current, and `cargo upgrade --incompatible` offers only
+      the standing wgpu 29→30 pin. Two cubecl-0.11 changelog entries matter to this run's autotune work and
+      are folded into the items below: **#1423 "Disable persistent tune cache option"** (a
+      `CUBECL_AUTOTUNE_CACHE` env var that bypasses persistent cache read/write and keeps tuning
+      in-memory-per-process) and **#1422 "Feat/autotune throughput"** (throughput-based autotuning, beside
+      #1408 "Peak device throughput") — https://github.com/tracel-ai/cubecl/releases ·
+      https://github.com/tracel-ai/cubecl/pull/1423*
+      *(2026-08-28) Pin watch — the stack moved to **burn 0.22.0-pre.3 / cubecl 0.11.0-pre.3** this run
+      (0.21.0 is still the newest STABLE burn; the tree has ridden the 0.22 pre-release line since
+      2026-08-25, so this is ordinary freshness inside a line already adopted, not a new gate). Three
+      consequences worth knowing. **(1) wgpu 30 is IN** — burn 0.22 resolves it transitively (30.0.1 in the
+      graph), so the long-standing "not ours to pick" pin resolved itself exactly as the note above
+      predicted; the `SHADER_F16`-in-WGSL win it unlocks is still unmeasured here (we run the SPIR-V path).
+      **(2) `fusion` runs parity again** — the 2026-08-25 blocker (burn-fusion
+      `stream/execution/ordering.rs:49`, "Ordering is bigger than operations", which made the DEFAULT
+      feature set unable to complete a single forward) is fixed upstream; both feature sets now pass the
+      GGUF gate byte-for-byte, numbers in the P7 item below. **(3) The migration cost was four API deltas,
+      all mechanical**: `QuantScheme`'s `level`/`param` fields collapsed into the private
+      `tensor`/`block` pair reached through `per_tensor(dtype)` / `per_block(block, dtype)` +
+      `block_size()` / `scale_dtype()` (two-level scales are the feature this bought);
+      `burn::store::TensorSnapshot` became `burn_pack::Tensor` and `ModuleAdapter::adapt` gained a
+      `ModuleContext` — which cost us nothing because burn-store now ships **`FloatCastAdapter`**, the
+      exact thing Mummu's `CastFloatAdapter` was, so ours was deleted rather than ported; `CubeDim` became
+      a tuple struct over `Dim3` (`CubeDim::new_2d(x, y)`); and `TensorData::{to_vec,into_vec}` are
+      deprecated for `try_{to,into}_vec` (~140 call sites, a pure rename). Newly available and NOT yet
+      evaluated: a **graph-capture backend producing `GraphIr`** — the named lever for the dispatch-bound
+      decode item above — and the deprecation of `burn-ndarray` (we are on `burn-flex`, unaffected).
+      — https://github.com/tracel-ai/burn/releases/tag/v0.22.0-pre.3*
+      *(2026-09-13) Pin watch: still **burn 0.22.0-pre.3 / cubecl 0.11.0-pre.3** — no pre.4 and still no
+      stable 0.22 on crates.io, and `cargo upgrade --incompatible` offers nothing at all (32 packages
+      already latest, 4 local). The freshness sweep was therefore a pure `cargo update`: ~45 transitive
+      patch/minor bumps, of which the ones worth naming are **tokenizers 0.23.1 -> 0.23.2**, `reqwest`
+      0.13.5, `rustls` 0.23.44, `wasm-bindgen` 0.2.128 and `zstd-sys` 2.1.0. tokenizers' own notes call
+      0.23.2 **the last v0 release** — a 1.0 is the next major, so budget a tokenizer byte-gate + full
+      parity re-run for that bump rather than taking it as a drive-by. 0.23.2 itself adds an opt-in
+      "parity-aware BPE" variant and touches no normalizer / pre-tokenizer / Unigram path we ride. Five
+      crates stay behind latest and are NOT ours to move — `generic-array` 0.14.7, `matchit` 0.8.4, `toml`
+      0.8.2, `toml_datetime` 0.6.3, `toml_edit` 0.20.2 — each held by a transitive dependant's own
+      requirement, not by a pin of ours. — https://github.com/huggingface/tokenizers/releases*
 
 ## North Star
 
-One binary that **imports any open model**, **quantizes it to fit**, and runs it — LLM, embeddings, and
-(later) vision — **natively in Rust across all the hardware the user has**: CPU, one GPU, or several GPUs
-together with CPU offload, used **to the fullest**. From-scratch and parity-verified, fast enough to run a
-real agent loop offline. **Burn is the core** — the one inference *and* training engine; every model and
-backend is built from scratch on Burn (via CubeCL), never a second runtime. Two apps (laurelane, Nanna)
-build on it; Mummu is the runner, they keep the domain glue. Every run moves one phase toward that end
-state — depth over breadth.
+- [ ] One binary that **imports any open model**, **quantizes it to fit**, and runs it — LLM, embeddings, and
+      (later) vision — **natively in Rust across all the hardware the user has**: CPU, one GPU, or several GPUs
+      together with CPU offload, used **to the fullest**. From-scratch and parity-verified, fast enough to run a
+      real agent loop offline. **Burn is the core** — the one inference *and* training engine; every model and
+      backend is built from scratch on Burn (via CubeCL), never a second runtime. Two apps (laurelane, Nanna)
+      build on it; Mummu is the runner, they keep the domain glue. Every run moves one phase toward that end
+      state — depth over breadth.
 
 ## Provenance
 
-The core is **proven in laurelane** (from-scratch Qwen2 / LFM2.5 / all-MiniLM in Burn, GPU + CPU, KV
-cache, byte-identical parity vs Candle, validated on a 4070 Ti SUPER). Mummu **extracts and generalizes**
-that work into a standalone, app-agnostic crate, then advances it (f16, quant, LoRA, training, vision).
-Items marked *(ex-laurelane)* have a working reference implementation to port + generalize; the rest is
-forward work distilled from Nanna's P12.
+- [x] The core is **proven in laurelane** (from-scratch Qwen2 / LFM2.5 / all-MiniLM in Burn, GPU + CPU, KV
+      cache, byte-identical parity vs Candle, validated on a 4070 Ti SUPER). Mummu **extracts and generalizes**
+      that work into a standalone, app-agnostic crate, then advances it (f16, quant, LoRA, training, vision).
+      Items marked *(ex-laurelane)* have a working reference implementation to port + generalize; the rest is
+      forward work distilled from Nanna's P12.
 
 ## Performance & Benchmarking
 
-Performance is a **gate**, not a phase. Governing metric: **task throughput @ budget** — decode tok/s and
-TTFT while fitting the *target device set's* VRAM/RAM (one GPU, several, or CPU): the biggest useful model
-that fits, run as fast as the hardware allows, every device busy. A change ships only when parity holds and
-a benchmark holds/improves its budget; README perf claims link an artifact.
+- [x] Performance is a **gate**, not a phase. Governing metric: **task throughput @ budget** — decode tok/s and
+      TTFT while fitting the *target device set's* VRAM/RAM (one GPU, several, or CPU): the biggest useful model
+      that fits, run as fast as the hardware allows, every device busy. A change ships only when parity holds and
+      a benchmark holds/improves its budget; README perf claims link an artifact.
 - [x] `mummu-bench` (criterion) — TTFT, decode tok/s, VRAM per model × device-set (1 GPU / N GPUs / CPU / hybrid).
       *(2026-07-09) Crate + harness wired (smoke bench); real model benches land with P5.* *(2026-07-10)
       Real Qwen2.5-1.5B GPU benches live: TTFT 100.5 ms, decode 13.3 tok/s (f32, criterion). More
@@ -549,7 +551,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       given quantized weights.** *(2026-08-23)* Measured first, on the decode shape with a real pack
       weight (`examples/device-throughput.rs`, warm, 89 M params):
 
-      | device | ms | GB/s of weights |
+- [x]       | device | ms | GB/s of weights |
       |---|---|---|
       | dGPU (RTX 4070 Ti SUPER, wgpu) | 1.59 | 35.1 |
       | iGPU (Radeon, wgpu) | 14.15 | 3.9 |
@@ -558,7 +560,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       | CPU (flex, Q4 native) | 268 | 0.2 |
       | CPU (flex, F16 from pack) | 13.26 | 4.2 |
 
-      Three findings, each of which changed the code. **(1) On burn-flex a quantized matmul is 18x
+- [x]       Three findings, each of which changed the code. **(1) On burn-flex a quantized matmul is 18x
       slower than a float one.** Quantization exists to fit a device short of memory; the host has
       96 GiB and is short of speed. The CPU tier's ladder started at `Q8`, so a host given a large share
       of the clusters was pushed into its slowest mode exactly when it had the most work — now
@@ -731,14 +733,14 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       holding a fixed amount of VRAM with torch, so the pressure was controlled rather than waited for.
       Every cold load read ~17 GiB off the array (126-171 MB/s; the page cache did not serve repeats).
 
-      | flag | card | placement | resident | warm decode | outcome |
+- [x]       | flag | card | placement | resident | warm decode | outcome |
       |---|---|---|---|---|---|
       | off | free | 33/64 layers, 7.35 GiB | 113-141 s | 1.90-2.10 tok/s | ok |
       | off | 13 GiB held | planned 7.35 GiB anyway | — | — | **OOM; backend poisoned** (v0.3.2 recovers: error frame, 503, in-process reload once the card freed) |
       | on | free | 33/64 layers, 7.35 GiB | 113 s | 2.00-2.10 tok/s | ok — identical to off |
       | on | 10 GiB held | `budget 9.0 -> 3.1 GiB`, **8/64 layers, 1.78 GiB** | 58 s | 1.10 tok/s | ok — no OOM, residency certified |
 
-      So the flag costs nothing when the card is free, and turns the day's crash into a model that runs
+- [x]       So the flag costs nothing when the card is free, and turns the day's crash into a model that runs
       at about half speed. That is the trade the owner wanted, so it is set in the live compose
       (`compose-linux/ai.yaml`, with the reasoning beside it; backup `ai.yaml.bak.20260918-vram-live-budget`).
       The code default stays OFF: this box's co-tenant pattern is what was measured, and a different
@@ -768,7 +770,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       The motivating case: v0.3.2 put 27/64 layers of the 27B on the card from a fixed 9 GiB cap less a
       1.36 GiB vision reserve held for text traffic, 0.62-1.9 tok/s.
 
-      **Verified** *(2026-09-21, the serve image on the real card beside production, qwen3.5-2b)*:
+- [x]       **Verified** *(2026-09-21, the serve image on the real card beside production, qwen3.5-2b)*:
       moving four layers to another device and precision and back matches fresh loads of each
       placement with max |Δlogit| = 0 (`tests/real_qwen35_relocate.rs`, host; the card leg needs the
       CUDA toolkit, which only the image carries). Cold load with production's 9.6 GiB as ambient:
@@ -898,14 +900,14 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       measurements said to stop. `examples/cluster-overhead.rs`, one full-width FFN matmul on the 4070
       Ti SUPER, warm:
 
-      | rung | ms | vs f32 |
+- [x]       | rung | ms | vs f32 |
       |---|---|---|
       | f32 | 1.68 | 1.00 |
       | Q8 | 1.60 | 0.95 |
       | Q4 | 1.64 | 0.98 |
       | **F16** | **1.09** | **0.65** |
 
-      **Quantization buys capacity and no speed.** Decode is bandwidth-bound, so a 4-bit weight moving an
+- [x]       **Quantization buys capacity and no speed.** Decode is bandwidth-bound, so a 4-bit weight moving an
       eighth of the bytes should be ~8x faster; it is not, because burn's quantized matmul materializes
       f32 regardless. Effective bandwidth makes it plain: **221 GB/s** counting f32 bytes against
       **34.6 GB/s** counting the Q4 bytes actually stored, on a 672 GB/s card.
@@ -1065,7 +1067,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       Measured, quiet box, 3 warm runs each, counting ONLY runs whose residency certificate passed
       and whose decoded text was inspected:
 
-      | configuration | s/token |
+- [x]       | configuration | s/token |
       |---|---|
       | **42 layers on GPU, host Q4** | **2.25-2.40** |
       | 42 layers on GPU, host F16 | 2.45-2.60 |
@@ -1074,7 +1076,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       | 0 on GPU, host Q4 | 4.18-4.21 |
       | 0 on GPU, host F16 | 4.86-5.76 |
 
-      Monotone in card occupancy. Host RAM 63.5 -> 48.4 GiB. Gap to ollama on this box
+- [x]       Monotone in card occupancy. Host RAM 63.5 -> 48.4 GiB. Gap to ollama on this box
       (121.5-128 ms/tok) is now **~18x**, from ~28x when this work started and 76x as first logged.
       **Three corrections worth keeping.** (1) The "340 MB exceeds wgpu's 256 MiB max buffer size"
       diagnosis was WRONG — cubecl's Vulkan path sets that limit to u64::MAX and the error is a
@@ -1778,27 +1780,27 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       one). The bump is all-or-nothing: pre.4 pins `cubecl = "=0.11.0-pre.4"` and `cubek =
       "=0.3.0-pre.4"`, so every `=`-pinned crate in our manifest moves together or none do. What lands
       on us, worst first:
-      - **CubeCL runtime erasure** (cubecl #1590/#1603/#1604): `CubeTensor<R>` becomes `CubeTensor`,
+      - [ ] **CubeCL runtime erasure** (cubecl #1590/#1603/#1604): `CubeTensor<R>` becomes `CubeTensor`,
         the `CubeRuntime` trait is gone, `ComputeClient`->`Client`, `empty_device::<R, E>` ->
         `empty_device::<E>`, `R::client(device)` -> `device.client()`. Every file naming a CubeCL
         runtime type is touched — mechanical, but wide, and the packed Q4 GEMV lives right in it.
-      - **`#[backend_extension(Wgpu, ...)]` no longer compiles.** The selector catalog is now
+      - [ ] **`#[backend_extension(Wgpu, ...)]` no longer compiles.** The selector catalog is now
         `Cube, Flex, NdArray, LibTorch, Remote, Capture`; `Cube` covers every CubeCL runtime and
         `Wgpu`/`Cuda` are not selectors. No deprecation path. Upside: a new `Fusion` selector
         (burn #5673) generates the `Fusion<B>` impl we hand-wrote — but read its caveat first, it
         returns the metadata callback's non-tensor fields WITHOUT waiting for execution and discards
         the backend's, unchecked even in debug.
-      - **`CubeTensor` shape/rank now go through `logical_shape()`/`logical_rank()`** because of
+      - [ ] **`CubeTensor` shape/rank now go through `logical_shape()`/`logical_rank()`** because of
         storage tiling (a tiled tensor's physical dims split each matrix dim in two), and
         `From<CubeTensor> for TensorHandle` must use `from_metadata` or the tiling is lost. Anything
         of ours that rebuilds a handle from shape+strides is wrong after the bump.
-      - **No implicit backend fallback** (burn #5722): `Device::default()` panics unless a backend
+      - [ ] **No implicit backend fallback** (burn #5722): `Device::default()` panics unless a backend
         feature is named. Our feature list must become explicit.
-      - `burn_store::nested` -> `burn_store::pytorch_reader::nested` (the reader is its own
+      - [ ] `burn_store::nested` -> `burn_store::pytorch_reader::nested` (the reader is its own
         burn-free crate now, #5656), `Tensor::into_primitive` -> `try_into_primitive::<B>()`,
         `TensorData::to_vec`/`into_vec` -> `try_to_vec`/`try_into_vec`, `AutodiffModule` merged into
         `Module` (#5721), quant scheme `with_level`/`with_param` -> `per_tensor`/`per_block`.
-      - Unchanged and therefore cheap: `Device::flex()`, `into_data_async`, `CustomOpIr`'s fields,
+      - [ ] Unchanged and therefore cheap: `Device::flex()`, `into_data_async`, `CustomOpIr`'s fields,
         the memory-pool API (`memory_pool_usage` and friends), and `burn-capture` is byte-identical,
         so the graph-capture item below does not move.
       Two reasons to want it anyway, both measured upstream rather than promised: cubecl #1659 and
@@ -3114,9 +3116,9 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       3.1 GB load — found and fixed a 2-models-in-VRAM blowup in the old per-test loads).*
 
 ### P3 — Model import suite (any source / any format → a running model)
-The subsystem that turns "a model on HuggingFace or on disk" into a loaded, parity-checked Mummu model.
-**Data-driven** — adding a model is a manifest entry, not new code. All import is Burn-native (`burn-store` /
-`burn-import`).
+- [ ] The subsystem that turns "a model on HuggingFace or on disk" into a loaded, parity-checked Mummu model.
+      **Data-driven** — adding a model is a manifest entry, not new code. All import is Burn-native (`burn-store` /
+      `burn-import`).
 - [x] **Sources** — HuggingFace Hub (repo id + revision), local paths, and a bundled resources dir (checked
       first). Streaming download into a per-user cache: resumable (`.part`), integrity-checked, and
       **sharded-checkpoint aware** (read `*.index.json`, fetch + merge shards). *(2026-07-10) `mummu::hub`
@@ -3928,8 +3930,8 @@ The subsystem that turns "a model on HuggingFace or on disk" into a loaded, pari
       once proven, like the KV cache itself. *(2026-08-21, mistral.rs scan.)*
 
 ### P6 — Hardware planner: precision, placement & full utilization
-The "use all the hardware" phase — inventory the machine, then pick the precision and the device placement
-that fits the model AND uses every device to the fullest.
+- [ ] The "use all the hardware" phase — inventory the machine, then pick the precision and the device placement
+      that fits the model AND uses every device to the fullest.
 - [x] **Precision follows the device, not the probe's noise** *(2026-10-01)* — a server started
       right after a heavy test answered every no-thinking request with an endless think block. Its
       load-time probes had met contention (card Q8 90 GB/s against a usual 309, host Q8 1.2 against
@@ -3976,24 +3978,24 @@ that fits the model AND uses every device to the fullest.
       210 MHz; scaled it is ~1 %), counted only from samples with none of our device work in flight
       (`sysmon::DeviceWork`), plus `MemAvailable` and PSI. Hysteresis per resource (GPU: 60 % for 3 s
       to yield, 25 % for 15 s to take back). On top of it:
-      - the compute herd (the global rayon pool flex and gemm run on) is in Linux's **idle scheduling
+      - [x] the compute herd (the global rayon pool flex and gemm run on) is in Linux's **idle scheduling
         class** — it runs only on cycles nothing else wants, preempted at once; the Windows
         BELOW_NORMAL demotion it replaces was a no-op on Linux, and the desktop app never demoted at
         all. Measured: a 16-core throughput hog kept 593 M iter/s beside it (alone 567-585); a
         frame-paced "game" (5 ms of work per 8 ms frame on 16 threads) missed 0.1 % of frames beside
         it — its own baseline — against 0.3 % beside the old normal-priority herd, while mummu kept
         82 % of its solo embedding rate in the leftover cycles;
-      - placement rates are **scaled by each device's live free share** (`placement::contended`;
+      - [x] placement rates are **scaled by each device's live free share** (`placement::contended`;
         time-sliced on the card, square-root on the DRAM-bound host — 4/8/16 threads read
         26.3/30/37.4 GB/s) and **probes are normalized to a free device** and **taken at working
         clocks** (a quarter second of ramp: the card probed cold at 210 MHz read 14/30 GB/s, warm
         78-319). So a busy CPU sends layers to the card, a busy GPU sends them to the host: the 2B
         went 0 → 24/24 on the card while a hog held all 16 cores;
-      - a co-tenant saturating the GPU **zeroes the card's capacity**: Repair moves every layer to the
+      - [x] a co-tenant saturating the GPU **zeroes the card's capacity**: Repair moves every layer to the
         host, retrieval models leave the card, a qwen2/qwen3/lfm2 chat model (no relocation) is
         unloaded to reload on the host, and nothing new is planned onto the card. A torch matmul hog
         holding 6 GiB ran 82-84 TFLOPS throughout — its solo rate;
-      - **reclaim**: the tick is 2 s, the ambient guard is fed by time (2 s) with a one-minute window
+      - [x] **reclaim**: the tick is 2 s, the ambient guard is fed by time (2 s) with a one-minute window
         and 30 s of quiet before it shrinks (was ten minutes, fed per call), and idle improvements are
         priced over a long horizon (item above). After the GPU hog, the 2B was back to 24/24 two
         layers a tick.
@@ -4442,7 +4444,7 @@ that fits the model AND uses every device to the fullest.
       unit tests.*
 
 ### P9 — Quantization (fit any model to the hardware)
-The VRAM lever the P6 planner pulls to make the largest useful model fit the user's actual devices.
+- [ ] The VRAM lever the P6 planner pulls to make the largest useful model fit the user's actual devices.
 - [ ] **Stage 3 — the native multi-precision pack + tiered multi-device MoE** *(directive 2026-08-22:
       "run any model optimally on any hardware")*. Two parts, in order:
       **(a) `.mummu` pack format.** Import converts ONCE into mummu's own artifact: a directory with
@@ -4723,7 +4725,7 @@ The VRAM lever the P6 planner pulls to make the largest useful model fit the use
       (f16 → int8 → int4), reports the quality/size trade, and never silently ships a worse tier than asked.
 
 ### P10 — Training & adapters
-*(2026-08-21, fleshed out by the mistral.rs scan — was one line.)*
+- [ ] *(2026-08-21, fleshed out by the mistral.rs scan — was one line.)*
 - [ ] **LoRA adapter inference** *(mistral.rs parity)* — load a HF PEFT adapter
       (`adapter_config.json` + `adapter_model.safetensors`) onto a zoo model. Two application modes,
       both wanted: **merge-on-load** (W ← W + (α/r)·B·A at import — zero per-token cost; the default
@@ -4752,92 +4754,92 @@ The VRAM lever the P6 planner pulls to make the largest useful model fit the use
 
 ## Colibri parity scan *(2026-07-30)*
 
-[colibri](https://github.com/JustVugg/colibri) is a pure-C, zero-dependency inference engine whose thesis
-is running frontier **MoE** models (GLM-5.2 744B-A40B reference; Kimi K3 2.8T) on consumer hardware by
-treating VRAM/RAM/**NVMe** as one memory hierarchy — int4 dense parts resident, routed experts streamed
-from disk behind an LRU + learned hot-pinning + one-ahead prefetch. Same North-Star hardware class as
-Mummu (a 128 GB box with one consumer GPU), opposite bet: Mummu shrinks the model to fit the fast tiers
-(quantize-to-fit), colibri keeps the model huge and moves the working set. The scan spawned one item per
-gap, each gated by the usual parity + budget discipline:
+- [x] [colibri](https://github.com/JustVugg/colibri) is a pure-C, zero-dependency inference engine whose thesis
+      is running frontier **MoE** models (GLM-5.2 744B-A40B reference; Kimi K3 2.8T) on consumer hardware by
+      treating VRAM/RAM/**NVMe** as one memory hierarchy — int4 dense parts resident, routed experts streamed
+      from disk behind an LRU + learned hot-pinning + one-ahead prefetch. Same North-Star hardware class as
+      Mummu (a 128 GB box with one consumer GPU), opposite bet: Mummu shrinks the model to fit the fast tiers
+      (quantize-to-fit), colibri keeps the model huge and moves the working set. The scan spawned one item per
+      gap, each gated by the usual parity + budget discipline:
 
-- **P2 — first MoE architecture** (OLMoE-7B-A1B / Qwen3-30B-A3B): router + expert blocks + GGUF expert
-  tensors; the prerequisite for everything expert-shaped. **Closed 2026-08-03** — OLMoE-1B-7B ported and
-  parity-verified vs llama.cpp; the expert-streaming and routed-compute items below now have their
-  architecture.
-- **P5 — speculative decoding** (MTP heads / small-model drafts, the plain output up to near ties that a wider pass rounds the other way) and
-  **grammar-constrained decoding** (guaranteed-parseable tool calls — worth more to the apps than tok/s).
-- **P6 — NVMe as a third placement tier** (expert streaming; the headline feature) and **planner
-  introspection** (`plan`/`doctor` as API).
-- **P9 — KV-cache persistence** (warm conversation reopen; MLA's 57× is architecture-specific, the
-  persistence isn't).
+- [x] **P2 — first MoE architecture** (OLMoE-7B-A1B / Qwen3-30B-A3B): router + expert blocks + GGUF expert
+      tensors; the prerequisite for everything expert-shaped. **Closed 2026-08-03** — OLMoE-1B-7B ported and
+      parity-verified vs llama.cpp; the expert-streaming and routed-compute items below now have their
+      architecture.
+- [x] **P5 — speculative decoding** (MTP heads / small-model drafts, the plain output up to near ties that a wider pass rounds the other way) and
+      **grammar-constrained decoding** (guaranteed-parseable tool calls — worth more to the apps than tok/s).
+- [x] **P6 — NVMe as a third placement tier** (expert streaming; the headline feature) and **planner
+      introspection** (`plan`/`doctor` as API).
+- [x] **P9 — KV-cache persistence** (warm conversation reopen; MLA's 57× is architecture-specific, the
+      persistence isn't).
 
-**Already at or past parity:** token-exact validation (our P7 gates are the same discipline, run per
-port), quantized import (P3 GGUF dequant covers colibri's int4 tier; keep-quantized is the open P9 half
-on both sides' terms), CPU path (burn-flex ≈ their OpenMP), model-format-agnostic loading (P3 is
-data-driven by design). **Non-goals, deliberately:** the `serve`/`chat`/`web` surfaces (OpenAI-compatible
-server, TUI, dashboard, Tauri wrapper) are consumer glue per the contract below — Nanna/laurelane own the
-app surface, Mummu stays the library; and no C rewrite — parity here means *capabilities on Burn*, never
-a second runtime. Dual-SSD mirroring, `O_DIRECT`, and NUMA interleave are streaming-tier tuning knobs to
-revisit only if/when the P6 disk tier exists and measures I/O-bound.
+- [x] **Already at or past parity:** token-exact validation (our P7 gates are the same discipline, run per
+      port), quantized import (P3 GGUF dequant covers colibri's int4 tier; keep-quantized is the open P9 half
+      on both sides' terms), CPU path (burn-flex ≈ their OpenMP), model-format-agnostic loading (P3 is
+      data-driven by design). **Non-goals, deliberately:** the `serve`/`chat`/`web` surfaces (OpenAI-compatible
+      server, TUI, dashboard, Tauri wrapper) are consumer glue per the contract below — Nanna/laurelane own the
+      app surface, Mummu stays the library; and no C rewrite — parity here means *capabilities on Burn*, never
+      a second runtime. Dual-SSD mirroring, `O_DIRECT`, and NUMA interleave are streaming-tier tuning knobs to
+      revisit only if/when the P6 disk tier exists and measures I/O-bound.
 
 ## mistral.rs parity scan *(2026-08-21)*
 
-[mistral.rs](https://github.com/EricLBuehler/mistral.rs) (v0.8.2) is the closest Rust analog in ambition —
-"run any HF model, quantized, on whatever hardware" — and the opposite architecture in nearly every
-choice: Candle + per-vendor builds (CUDA/Metal/MKL feature splits, NCCL tensor parallelism) where Mummu is
-Burn/wgpu one-binary; a serving stack (OpenAI **and** Anthropic HTTP APIs, web UI, a server-side agentic
-loop with sandboxed code/shell execution, web search, skills, MCP client + server) where Mummu is a
-library; and a large knob surface (`--arch` overrides, per-layer topology TOML, `tune`/`doctor` CLIs, ISQ
-flags) where Mummu's North Star is **one pathway, no config, auto-optimized for the hardware it lands
-on**. So parity here is *capability* parity, translated: every feature worth having arrives as something
-the importer or the P6 planner decides automatically and the parity harness gates — never as a flag the
-caller must know to pass. mistral.rs's `tune` CLI *recommends* settings; Mummu's planner is the same
-judgement *applied*. The scan spawned one item per gap, each tagged `*(mistral.rs parity)*` in its phase:
+- [x] [mistral.rs](https://github.com/EricLBuehler/mistral.rs) (v0.8.2) is the closest Rust analog in ambition —
+      "run any HF model, quantized, on whatever hardware" — and the opposite architecture in nearly every
+      choice: Candle + per-vendor builds (CUDA/Metal/MKL feature splits, NCCL tensor parallelism) where Mummu is
+      Burn/wgpu one-binary; a serving stack (OpenAI **and** Anthropic HTTP APIs, web UI, a server-side agentic
+      loop with sandboxed code/shell execution, web search, skills, MCP client + server) where Mummu is a
+      library; and a large knob surface (`--arch` overrides, per-layer topology TOML, `tune`/`doctor` CLIs, ISQ
+      flags) where Mummu's North Star is **one pathway, no config, auto-optimized for the hardware it lands
+      on**. So parity here is *capability* parity, translated: every feature worth having arrives as something
+      the importer or the P6 planner decides automatically and the parity harness gates — never as a flag the
+      caller must know to pass. mistral.rs's `tune` CLI *recommends* settings; Mummu's planner is the same
+      judgement *applied*. The scan spawned one item per gap, each tagged `*(mistral.rs parity)*` in its phase:
 
-- **P2** — **RoPE scaling + sliding-window attention** (the silent-wrong-answer gap: a `rope_scaling` or
-  `sliding_window` checkpoint currently loads clean and degrades quietly past the parity probes' reach);
-  **Llama-family port** (the loader that multiplies checkpoint coverage most per unit of new surface);
-  **Qwen3-Embedding** (a modern 32k embedder that IS the already-ported qwen3 arch + last-token pooling).
-- **P3** — **architecture auto-detection** (dispatch off the checkpoint's own `config.json` /
-  `general.architecture` so any supported-arch checkpoint runs by path alone — the "no config" door
-  mistral.rs opens with auto-detect and Mummu currently gates behind the 12-entry catalog). GPTQ/AWQ
-  import was already open; the compressed-tensors reader plan stands.
-- **P5** — **sampling breadth** (min-p / penalties / logit bias — the request surface consumers will
-  forward); **batched forward** (the honest subset of continuous batching: prerequisite for the
-  spec-decode verify step and bulk embedding, and unusually valuable on a dispatch-bound profile);
-  **in-memory prompt-prefix KV reuse** (their prefix cache — the warm sibling of P9's persistence item);
-  plus a production-corroboration note on the grammar item (mistral.rs ships structured output on
-  llguidance, the substrate already picked here).
-- **P6 / P9** — nothing new to spawn, which is itself a finding: ISQ ≙ **auto-quantize-to-fit** (P9,
-  open), auto device mapping ≙ the **placement plan** (P6, open), FP8 KV cache and keep-quantized
-  weights were already the P9 backbone, PagedAttention-class block KV management only earns its
-  complexity at batch > 1 and so waits on the P5 batching item, and their MTP-only speculative decoding
-  independently confirms the P5 route-(a) conclusion (native heads, never a second model on consumer
-  VRAM).
-- **P10** — fleshed out from one line into **LoRA inference** (merge-on-load + unmerged), **adapter
-  hot-swap**, and the fine-tune loop that produces what those consume.
+- [x] **P2** — **RoPE scaling + sliding-window attention** (the silent-wrong-answer gap: a `rope_scaling` or
+      `sliding_window` checkpoint currently loads clean and degrades quietly past the parity probes' reach);
+      **Llama-family port** (the loader that multiplies checkpoint coverage most per unit of new surface);
+      **Qwen3-Embedding** (a modern 32k embedder that IS the already-ported qwen3 arch + last-token pooling).
+- [x] **P3** — **architecture auto-detection** (dispatch off the checkpoint's own `config.json` /
+      `general.architecture` so any supported-arch checkpoint runs by path alone — the "no config" door
+      mistral.rs opens with auto-detect and Mummu currently gates behind the 12-entry catalog). GPTQ/AWQ
+      import was already open; the compressed-tensors reader plan stands.
+- [x] **P5** — **sampling breadth** (min-p / penalties / logit bias — the request surface consumers will
+      forward); **batched forward** (the honest subset of continuous batching: prerequisite for the
+      spec-decode verify step and bulk embedding, and unusually valuable on a dispatch-bound profile);
+      **in-memory prompt-prefix KV reuse** (their prefix cache — the warm sibling of P9's persistence item);
+      plus a production-corroboration note on the grammar item (mistral.rs ships structured output on
+      llguidance, the substrate already picked here).
+- [x] **P6 / P9** — nothing new to spawn, which is itself a finding: ISQ ≙ **auto-quantize-to-fit** (P9,
+      open), auto device mapping ≙ the **placement plan** (P6, open), FP8 KV cache and keep-quantized
+      weights were already the P9 backbone, PagedAttention-class block KV management only earns its
+      complexity at batch > 1 and so waits on the P5 batching item, and their MTP-only speculative decoding
+      independently confirms the P5 route-(a) conclusion (native heads, never a second model on consumer
+      VRAM).
+- [x] **P10** — fleshed out from one line into **LoRA inference** (merge-on-load + unmerged), **adapter
+      hot-swap**, and the fine-tune loop that produces what those consume.
 
-**Already at or past parity:** chat-template handling (their auto-detect ≙ `tok_config` detection, and
-the byte-gate vs `transformers.apply_chat_template` is a stronger claim than any engine makes);
-tool-call render + parse (Hermes AND LFM Pythonic, auto-detected from the checkpoint); GGUF import
-breadth (F32/F16/BF16, legacy quants, Q2_K–Q6_K superblocks); tokenizer import (`tokenizer.json`, GGUF
-metadata, both SentencePiece proto types); streaming + cooperative cancellation at the library seam;
-resumable sha256-verified hub fetch; warm-up API; true-VRAM device inventory. **Non-goals,
-deliberately** (the consumer contract below already draws this line): the entire serving surface
-(OpenAI/Anthropic HTTP, web UI, interactive CLI, Prometheus metrics) and the entire server-side agentic
-layer (code/shell sandboxes, approval flows, web search, skills, MCP) — that is Nanna's half of the
-split, powered by Mummu primitives (grammar-guaranteed tool calls, prefix reuse, adapters); UQFF-style
-bespoke artifacts (GGUF + safetensors are the ecosystem; a third format is surface without capability);
-X-LoRA / AnyMoE (no consumer demand — revisit if one appears); image generation and speech (FLUX / Dia /
-Voxtral — a different product); multi-node distribution (the North-Star machine is one box); and every
-config knob whose job the planner can do (`--arch`, topology TOML, per-request quant hints — each exists
-as an item above precisely so the answer can be automatic instead).
+- [x] **Already at or past parity:** chat-template handling (their auto-detect ≙ `tok_config` detection, and
+      the byte-gate vs `transformers.apply_chat_template` is a stronger claim than any engine makes);
+      tool-call render + parse (Hermes AND LFM Pythonic, auto-detected from the checkpoint); GGUF import
+      breadth (F32/F16/BF16, legacy quants, Q2_K–Q6_K superblocks); tokenizer import (`tokenizer.json`, GGUF
+      metadata, both SentencePiece proto types); streaming + cooperative cancellation at the library seam;
+      resumable sha256-verified hub fetch; warm-up API; true-VRAM device inventory. **Non-goals,
+      deliberately** (the consumer contract below already draws this line): the entire serving surface
+      (OpenAI/Anthropic HTTP, web UI, interactive CLI, Prometheus metrics) and the entire server-side agentic
+      layer (code/shell sandboxes, approval flows, web search, skills, MCP) — that is Nanna's half of the
+      split, powered by Mummu primitives (grammar-guaranteed tool calls, prefix reuse, adapters); UQFF-style
+      bespoke artifacts (GGUF + safetensors are the ecosystem; a third format is surface without capability);
+      X-LoRA / AnyMoE (no consumer demand — revisit if one appears); image generation and speech (FLUX / Dia /
+      Voxtral — a different product); multi-node distribution (the North-Star machine is one box); and every
+      config knob whose job the planner can do (`--arch`, topology TOML, per-request quant hints — each exists
+      as an item above precisely so the answer can be automatic instead).
 
 ## One architecture + optimisation pass *(2026-12-14, PR #112, branch `claude/kokoro-tts`)*
 
-Rules: every optimisation is generic, lives in Mummu and is chosen by `auto` (timing race + quality judge);
-no model-specific code, no new env vars or user flags; quality must be as good or better (not bit-identical);
-never skip checks. Measurements on the 7950X3D were mostly taken under load (avg 8–50) — treat as noisy.
+- [x] Rules: every optimisation is generic, lives in Mummu and is chosen by `auto` (timing race + quality judge);
+      no model-specific code, no new env vars or user flags; quality must be as good or better (not bit-identical);
+      never skip checks. Measurements on the 7950X3D were mostly taken under load (avg 8–50) — treat as noisy.
 
 ### Done
 - [x] Kokoro-82M ported; parity exact (WER/CER 0 %, NLL 0.110); phone RTF 0.6–0.8 on the 10a (was 3.27 untuned).
@@ -4874,19 +4876,83 @@ never skip checks. Measurements on the 7950X3D were mostly taken under load (avg
 - [ ] Update the PR #112 description; Tang PR (`docs/perf.md`, ROADMAP Phase 17, Tang calls `mummu::init`).
 
 ### Where the work is (all pushed to origin)
-| Branch | Contents | State |
-|---|---|---|
-| `claude/kokoro-tts` (PR #112) | Kokoro port, one shared architecture, placement in the pool, native k-quant + AVX2 + NEON kernels, spec decoding, qwen35moe, this checklist | merged to main (`08c5b9e`), 645 lib tests pass |
-| `claude/perf-kernels` | AVX-512 k-quant kernel `f33cf48` | lib suite passes; other gates not run |
-| `claude/perf-threads` | flaky-test race fix `54729df` + WIP thread-pool work `71f7508` | WIP untested |
-| `claude/perf-gpu` | WIP: CUDA build fix, gpu-bench, ROCm feature `7101f7f` | WIP untested |
-| `claude/neuron-predictor` | two-stage neuron predictor experiments | parked |
-| `claude/neuron-layout` | neuron weight layout + `ffn-neuron-skip` knob (remove before any merge) | parked |
-| `claude/burn-distill-duration` | DeltaNet duration student, BiLstm replacement fix, distillation in burn | parked |
-| `claude/opt-distill` | generic distillation module, learned router, DeltaNet v1/v2 | parked |
-| `claude/kquant-neon` | NEON kernel (already merged into the PR) | merged |
+- [x] `claude/kokoro-tts` (PR #112): Kokoro port, one shared architecture, placement in the pool, native k-quant + AVX2 + NEON kernels, spec decoding, qwen35moe, this checklist — state: merged to main (`08c5b9e`), 645 lib tests pass
+- [ ] `claude/perf-kernels`: AVX-512 k-quant kernel `f33cf48` — state: lib suite passes; other gates not run
+- [ ] `claude/perf-threads`: flaky-test race fix `54729df` + WIP thread-pool work `71f7508` — state: WIP untested
+- [ ] `claude/perf-gpu`: WIP: CUDA build fix, gpu-bench, ROCm feature `7101f7f` — state: WIP untested
+- [ ] `claude/neuron-predictor`: two-stage neuron predictor experiments — state: parked
+- [ ] `claude/neuron-layout`: neuron weight layout + `ffn-neuron-skip` knob (remove before any merge) — state: parked
+- [ ] `claude/burn-distill-duration`: DeltaNet duration student, BiLstm replacement fix, distillation in burn — state: parked
+- [ ] `claude/opt-distill`: generic distillation module, learned router, DeltaNet v1/v2 — state: parked
+- [x] `claude/kquant-neon`: NEON kernel (already merged into the PR) — state: merged
 
-Scratch results (not in git): `~/Projects/mummu-scratch-keep/` (quiet-rerun-20261214, distill/, neuron/, neuron-layout/).
+- [x] Scratch results (not in git): `~/Projects/mummu-scratch-keep/` (quiet-rerun-20261214, distill/, neuron/, neuron-layout/).
+
+## Path Splines, neuron and expert selection *(2026-12-26 → 2026-12-28, branch `claude/spline-select`, draft PR #271)*
+
+### Standing rules from the owner for this work
+- [x] **Judge by questions, never perplexity.** Every selection is scored with ARC (easy and challenge, 300 questions each) and MMLU (the first set plus the "stop" and "fresh" sets), asked of the unpruned converted model and of each selection, before and after training. Where the unpruned model is stuck on one letter (converted Gemma 3 270M answers "B" on 276 of 300 easy ARC), agreement with the unpruned model's answers and next-token agreement on held-out text are used instead of raw scores.
+- [x] **Splines only; weakest-first removal is never ported or offered.** Removing whatever looks weakest was ruled out at the start of the brief and stays out of every version, Python or Rust.
+- [x] **The owner's removal rule:** a removal is kept only if the new splines stay within x% of the ORIGINAL splines. No per-layer totals or caps ("per-layer limit is a useless limit"), no comparison with the neuron itself, no strength weighting. The number of neurons removed is an outcome only: "I don't care about how many neurons are removed... The number to look at is how well the new spline fits against the original." Results are therefore reported at fixed x, never tuned to a target size. My own variants may run beside it, clearly labelled as mine, never in its place.
+- [x] **MoE only.** Mummu drops dense models; all spline work runs on the converted mixture-of-experts models.
+- [x] **The always-on neurons live in one expert.** "The new .mummu files should move all of the always on neurons to one expert." Path Splines never removes from that shared expert. Converted models with every expert switched on (Gemma 3 1B: 16 of 16 on every token) are the input to the expert tuner, not a defect: "we are building a tuner to turn off experts" — and neurons.
+- [x] **Run on the Mac by default.** Anything that does not need the NVIDIA card goes to the Mac queue (`gate/mac-run`), which now has no time limit. Testing stayed on the Mac until all models were converted, and the owner later asked for the 1B test to run there too.
+- [x] **Commit as you go; the owner decides on pushes.** The brief said not to push or open a PR; the owner later asked to push (`claude/spline-select`) and to open the draft PR (#271).
+
+### Path Splines — the method (docs/path-splines.md, tools/path-splines/)
+- [x] **Define the method in the owner's words and name it.** "There should be one spline per path through the code"; "Neurons would be a point on a spline"; "When you simplify a spline you remove a point and adjust the other points angles to mimic the removed point"; "encode as much as you can in the angles of how the spline enters and leaves the neurons. Add as many angular dimensions as you need." Named **Path Splines** at the owner's request ("Let's give the new method a name").
+- [x] **First prototype (`paths.py`).** Paths from every neuron: follow the next-layer neuron it feeds most and the previous-layer neuron feeding it most, first layer to last; duplicates merged (133,864 splines on Gemma 3 1B). A point's height on a token = the neuron's firing × the size of its output vector. Curves are Catmull-Rom per token. Taking a point out gives the two neighbouring points four new angles (entering and leaving apart at each), each a mix of 11 features of the remaining heights (heights, squares, products), fitted by least squares with a little ridge on 1,024 fitting tokens. Kept only if, on 1,024 held-out tokens, every spline through the neuron stays within x of its original over the four layers around it (squared difference / squared size). Greedy from the smallest worst miss; within a pass, a point whose angle changed is not changed again; the always-on expert stays.
+- [x] **Planted check (`paths.py test`).** A straight line loses its middle point at almost no cost (miss 2e-8); a middle point that is pure noise is refused on held-out tokens (miss 0.246), so the extra angle dimensions do not just fit noise.
+- [x] **Fix: hub neurons.** Joining by link size made one neuron with big input rows the next step of 157,187 of 178,733 paths. Joining by weight direction only: the busiest neuron sits on 18,741 paths, a typical one on 2.
+- [x] **Fix: end points leaked their own height.** The first and last layers' windows were padded with the point itself, so ends looked free (41% and 47% of those layers went at x = 5%). Ends now stay (commit 9877e7a0).
+- [x] **Scores on Gemma 3 1B, plain removal, no training** (unpruned: easy ARC 197, challenge ARC 139, MMLU 102): x = 5% removes 2.61% → 196 / 119 / 101; x = 10% removes 6.90% → 196 / 137 / 98; x = 20% removes 12.36% → 186 / 136 / 92. For comparison the old per-layer limit at 8.97% gave 180 / 127 / 98 and random removal of 8.97% gave 65 / 59 / 73. At x = 10% the model is almost unchanged with no training.
+- [x] **Link test (`pathdiag.py`, 3,000 random points).** Median miss when a point is taken out, with neighbours joined by weights 16.2% (8.8% of points under 5%), random neighbours 18.5% (8.0%), neurons that fire most like the point 7.3% (38.5%). Joining by weights is barely better than random; joining by how neurons fire together halves the miss and quadruples what can go at x = 5%. The weak point was the path tracing, not the angles.
+- [x] **Count whole experts emptied.** No selection empties a single expert of the 1B's 416: Path Splines x = 10% takes at most 38.6% of any one expert, the old per-neuron rule at x = 10% at most 68.8% (131 experts over half gone), per-layer at most 82.3%.
+- [x] **Forking splines (a spline that branches to many neurons) — proposed and scrapped by the owner:** "The problem we will have is not finding enough experts. We have been down that path before." Do not build it.
+- [x] **Document and push.** `docs/path-splines.md` (method, status, limits, the old method's results as reference, next steps) and `tools/path-splines/` (the prototype as it ran: Path Splines, the converted-MoE loader and question scorer, training after removal, Mac job scripts, answers and logs, the earlier per-neuron scripts, the stuck-job check with the Mac's address removed — set `MAC_SSH`). Draft PR #271, not for merging until Path Splines has scores. The 219 MB compiled `expert-pick-card` binary was left out (rebuildable).
+- [ ] **Rebuild the paths from firing data.** Join each point to the neurons in the layers around it that fire most like it (the link test's 7.3% median miss against 16.2%), keeping the owner's rule, the in/out angles and the held-out check unchanged. Rerun x = 5%, 10% and 20% on Gemma 3 1B and score them next to the weight-joined runs. Asked of the owner on 2026-12-28; no answer yet.
+- [ ] **Whole experts as candidates, for the expert tuner.** Try removing all of an expert's points at once, kept only if every spline through any of them stays within x% of its original. Report experts switched off per x, plus scores. This is the owner's stated main risk ("not finding enough experts"). Asked on 2026-12-28 together with the item above.
+- [ ] **Refit across gaps.** Today a point next to an already removed point cannot go (no curve is refitted over a two-point gap), which caps removal. Refit the curve across longer gaps with the angles at the remaining points, so neighbouring points can be removed too.
+- [ ] **Write the angles into the model.** The fitted angles are only measured; selections are scored as plain removal. Turn the 44 angle numbers per removal into weights the model runs with — most likely a small set of extra weights per removal, since rewriting the neighbours' own weights failed before (see the 270M angle item) — and check scores with and without them.
+- [ ] **End points.** The first and last layers are excluded because an end has only one side. Decide how an end point can be removed (shorten the spline and refit the end angle) and test it.
+- [ ] **Hubs.** A few neurons sit on thousands of paths (18,741 for the busiest), so removals around them are often blocked. Measure whether data-joined paths remove the hubs; if not, decide how a hub's paths are weighed under the "every spline within x%" rule.
+- [ ] **Norms between layers.** Path links ignore the norms between layers. Include them in the links (or in the heights) and see whether the miss drops.
+- [ ] **Train the Path Splines selections and score them after training.** Same procedure as the old runs (300 steps of 2 × 512 tokens, KL + per-layer state loss against the unpruned converted model, Adam 3e-5, answers asked in the same process, weights not kept) for path5, path10 and path20, so they can be compared with the trained old selections below.
+- [ ] **Check the x = 5% challenge-ARC dip.** path5 scored 119 on challenge ARC while path10 (which removes more) scored 137. Find out whether it is noise or a real effect (repeat with other token samples or seeds).
+- [ ] **Fit-dimension comparison.** On saved patterns only (no model change): how much of a point the curve recovers with heights alone, with more neighbours (32 or 64), with products of neighbours (second order), and with the neuron's own inputs; report the median on held-out tokens. Adopt an option only if it clearly wins, and only where everything it uses still exists after the neuron is removed.
+- [ ] **Run Path Splines on the other converted models** once the method settles: all eight converted models are on the PC (Gemma 3 270M and 1B, LFM2.5 350M and 1.2B, Qwen2.5 1.5B, Qwen3.5 2B and the others in the conversion notes). Copy each converted GGUF and reference JSON to the Mac, run `check` against the converter's numbers first, then patterns, Path Splines, scores.
+- [ ] **Port Path Splines to Rust** (`onboard/`) only after the owner has seen its scores; until then the Rust code keeps the old per-layer rule.
+- [ ] **Share the method with the training session.** The training session should get the angle-encoding idea from `docs/path-splines.md`; this session did not write a separate explanation for it.
+
+### Converted MoE models — tests run this session (old per-neuron curves, reference only)
+- [x] **Gemma 3 270M (36,864 neurons), PyTorch on the Mac.** The model copy matches the converter (128/128 top tokens). Each expert is chosen on 16–60% of tokens. Neurons removed by the owner's rule on per-neuron curves: x = 1% 11.15%, 2% 12.33%, 5% 19.17%, 10% 28.50%, 20% 41.38%, 30% 54.73%, 40% 65.13%, 50% 73.19%. With the always-on part kept: 1% 10.82%, 2% 11.88%, 5% 17.40%, 10% 25.68%, 20% 39.53%, 30% 50.36%, 50% 65.58%. The per-layer limit removed 45.34% at 99% held, 53.89% at 98%, 59.15% at 95%, 60.68% at 90% (it means something else on this model than on Qwen, where 95% removed 20.07%).
+- [x] **270M, after 300 training steps** (text agreement before → after; same answer as unpruned on easy ARC / MMLU): per-layer at 19.89% 84.2% → 92.2%, 97% / 94%; rule x = 5% 39.3% → 78.1%, 18% / 32%; x = 10% 27.4% → 73.3%, 29% / 34%; x = 20% 2.7% → 65.6%, 43% / 26%; always-on kept x = 10% 78.4% → 85.9%, 88% / 85%; always-on kept x = 20% 73.2% → 82.6%, 88% / 82%; random at 19.89% 25.4% → 79.5%, 83% / 75%. Conclusion: the rule as written ended worse than random after training; with the always-on part kept it beat random.
+- [x] **Stand-ins (moving a removed neuron's output to other layers) break the model** because Gemma's post-feed-forward norm differs per layer: next-token agreement fell from 84% to 27% for the per-layer selection and from 35% to 5% for the rule at x = 20%. The rescaling fix did not help. Selections are scored with plain removal.
+- [x] **Angles on per-neuron curves (`angle.py`).** First-order angle columns raised the median curve from 42% to 57% of its neuron (better for 95% of curves), but writing them into the neighbours' weights did nothing for the model (output lost 2.30% → 2.31% with a quarter turn, 2.68% with a full turn), because a neuron has one set of input weights shared by everything it does.
+- [x] **Gemma 3 1B (179,712 neurons; 26 layers, width 1152, 16 experts of 368 + a 1,024-wide always-on expert), PyTorch on the Mac.** Model copy matches the converter (128/128). Unpruned scores: easy ARC 197, challenge ARC 139, MMLU 102. Patterns now collected in bfloat16 (float32 filled the Mac's memory and then its disk). Bug fixed: the always-on width was fixed at 256 (right for 270M only); it is now read from each model file (1,024 on the 1B).
+- [x] **1B results, old method** (before → after training; easy ARC / challenge ARC / MMLU): per-layer 99% held, 8.97% removed: 180 / 127 / 98 → 188 / 132 / 94 (text agreement after 81.4%); rule x = 5% with always-on kept, 25.37% removed: 104 / 101 / 78 (not trained); x = 10%, 39.31%: 77 / 80 / 76 → 142 / 86 / 84 (agreement 68.3%); x = 20%, 56.26%: 71 / 73 / 57 (training stopped at step 200 when the owner switched to Path Splines); random 8.97%: 65 / 59 / 73 → 176 / 126 / 87 (agreement 78.5%). The median per-neuron curve captured only 21.5% of its neuron — the original curves were rough copies, which is part of why the method was replaced.
+- [ ] **Train the old rule at x = 5% and finish x = 20%** — only if the owner wants the old method's numbers completed; dropped for now in favour of Path Splines.
+
+### Earlier work on this branch (dense Qwen2.5-1.5B, before MoE only)
+- [x] **Rust port of span.py's selection** (`crates/mummu/src/onboard/spline.rs`, `watch.rs`): splines only, committed on `claude/spline-select`. Its own search on the processor removed 23.22% at the per-layer 95% hold (span.py: 20.07%), worst layer strength lost 5.00%, median stand-in fit 21.6% (span.py 21.2%), 7,641 s on a loaded machine.
+- [x] **Scored on the Mac:** unchanged 82.8 ARC / 54.1 MMLU; span.py per-layer with stand-ins (20.07%) 75.5 / 44.5; Rust per-layer without stand-ins (23.22%) 71.7 / 40.3.
+- [x] **Library tests on the Mac** for the branch: mummu 841 tests listed, no failures; mummu-bench 18, no failures; about 6.5 minutes including the build (without the GPU features).
+- [ ] **Rust ↔ span.py parity on identical input.** Never ran: span.py's reference job waited two hours for the NVIDIA card, was cut off, then the stop order ended the requeued runs. It would settle whether the 23.22% vs 20.07% gap is input/arithmetic or a fault. Superseded by Path Splines unless the owner wants the old port kept.
+- [ ] **Rust parity of the owner's rule (versions A/B/C on per-neuron curves) and my strength-weighted version B** — queued on the card, never ran (stop order); superseded by Path Splines.
+- [ ] **GPU-feature tests for the branch.** The Mac ran the library tests without the GPU features; run the full suite with the GPU features on the PC before PR #271 leaves draft, after merging the latest main.
+- [ ] **Packing mismatch.** The Mac's packed file of the 20.07% model was not byte-identical to the PC's. Probably rounding between processors, not checked. Pack every model on one machine before comparing scores across machines.
+- [ ] **Brief step 3 — a really smaller feed-forward.** Removed neurons must actually shrink the stored weights and the work, not just be masked.
+- [ ] **Brief step 4 — auto-tuning.** Opt-in and cached, with a quality check that can refuse the result (and the open question of lowering automatically when it is refused).
+- [ ] **Brief step 5 — back-propagation.** Measured above as a report; the owner decides whether it becomes part of the product. If adjusted weights ship, Mummu needs a small extra file beside the original model, and switching levels must swap those weights too.
+- [ ] **Open questions to the owner from this branch:** the memory and smaller-file extras; the quality check and automatic lowering; back-propagation in the product.
+
+### Mac queue and tooling changed this session
+- [x] **Removed the Mac queue's 30-minute job limit** in `gate/mac-run` (backup `mac-run.bak-30min`); notes updated. Jobs already loaded at the time kept the old limit.
+- [x] **Half-hourly stuck-job check** (scheduled 2026-12-26, expires after 30 days): `mac-check/look.sh` is read-only; `mac-check/stop.sh` ends one job only, keeps its log and writes the reason in it. Rules: hung = no processor time, no log growth and no file changes over two looks 25+ minutes apart; endless loop = busy with no progress for about an hour after reading the job's command and taking a stack sample. It has never had to stop a job.
+- [x] **Installed on the Mac, inside `~/mummu-test/tools/py` only:** numpy (with pyyaml, tqdm, requests) and PyTorch 2.8.0. Removing that folder removes them.
+- [x] **Cleaned the Mac** at the owner's request: deleted the build folders `first350`, `gemma-search`, `kernel`, `known-tunes`, `kokoro-vs`, `smallvec2`, `spline-select` and later `mac`, plus this session's own large files; about 29 GB free afterwards. The queue pauses below 20 GB free and a paused job starts again from the beginning — keep large outputs small (fp16, answers only).
+- [x] **Claude Code's longest command time raised to eight hours** (`env.BASH_MAX_TIMEOUT_MS` = 28800000 in the user settings); a watcher ending at that limit does not stop the Mac job, which can be followed again with `mac-run --wait <job>`.
+- [ ] **Keep the shared queue notes current** (`gate/notice.txt`): the Mac is the default for non-GPU work and has no time limit.
 
 ## Any model to MoE: conversion, loader, releases and Tang's models *(Tang Phase 9 session, 2026-12-24 → 2026-12-28)*
 
@@ -5099,29 +5165,29 @@ Every item here comes from the Tang Phase 9 ("The Lowdown") session. That sessio
 
 ## Consumer integration contract
 
-Each app depends on Mummu (path/git dep) and keeps its own glue:
-- **Nanna** — wire Mummu as `Provider::Local` (top-priority tier in the complexity router); stream tokens
-  to channels + Tauri events; use Mummu embeddings for the memory `embed_fn` (`embed::Embedder` over
-  harrier-oss-v1-0.6b, with `rerank::Reranker` for recall) and dreaming `summarize_fn`.
-- **laurelane** — replace `src/llm_burn.rs` / `src/lfm2_burn.rs` / `src/categorize_burn.rs` with Mummu;
-  keep statement structuring, the reconciliation-gated extraction oracle, and the learning categorizer app-side.
+- [ ] Each app depends on Mummu (path/git dep) and keeps its own glue:
+- [ ] **Nanna** — wire Mummu as `Provider::Local` (top-priority tier in the complexity router); stream tokens
+      to channels + Tauri events; use Mummu embeddings for the memory `embed_fn` (`embed::Embedder` over
+      harrier-oss-v1-0.6b, with `rerank::Reranker` for recall) and dreaming `summarize_fn`.
+- [ ] **laurelane** — replace `src/llm_burn.rs` / `src/lfm2_burn.rs` / `src/categorize_burn.rs` with Mummu;
+      keep statement structuring, the reconciliation-gated extraction oracle, and the learning categorizer app-side.
 
 ## References
 
-- Burn — https://burn.dev · https://github.com/tracel-ai/burn ; `burn-store` safetensors; CubeCL kernels.
-- wgpu f16 `SHADER_F16` polyfill — https://github.com/gfx-rs/wgpu/pull/7884
-- laurelane's proven Burn slices (Qwen2 / LFM2.5 / MiniLM, byte-identical parity vs Candle) — the extraction source.
-- Function-calling small models (2026): Qwen 3.5-9B / Qwen3-A3B MoE + expert CPU-offload; local tool-call reliability.
-- Burn multi-device (thread-safe; CUDA / ROCm / Metal / Vulkan / WebGPU + SIMD CPU — primitives, not automatic
-  tensor-parallel), Burn 0.20 — https://www.phoronix.com/news/Burn-0.20-Released
-- Quantization formats 2026 (GGUF K-quants Q2_K–Q8_0, GPTQ, AWQ, int4/int8; GGUF CPU+GPU hybrid) —
-  https://www.digitalapplied.com/blog/gguf-vs-awq-vs-gptq-vs-mlx-llm-quantization-formats-2026
-- Burn 0.21 (May 2026): 8× lower framework overhead, differentiable collectives, burn-dispatch, faster
-  GEMV/top-k, per-tensor + per-block int8/int4/int2 quant on some backends — https://burn.dev/blog/release-0.21.0/
-- wgpu f16 IO polyfill on Vulkan (SHADER_F16 without storageInputOutput16), wgpu PR #7884 — confirmed
-  live on the dev box: Vulkan advertises SHADER_F16 on the 4070 Ti SUPER, DX12 does not (2026-07-09 probe).
-- colibri — pure-C MoE weight-streaming engine (VRAM/RAM/NVMe hierarchy, MTP speculation, GBNF grammars,
-  persistent compressed KV); the 2026-07-30 parity scan's source — https://github.com/JustVugg/colibri
-- mistral.rs v0.8.2 — Candle-based Rust serving stack (~50 archs, ISQ/GGUF/GPTQ/AWQ/FP8, PagedAttention,
-  MTP speculation, llguidance structured output, LoRA hot-swap, OpenAI+Anthropic APIs, agentic loop); the
-  2026-08-21 parity scan's source — https://github.com/EricLBuehler/mistral.rs · https://ericlbuehler.github.io/mistral.rs/
+- [x] Burn — https://burn.dev · https://github.com/tracel-ai/burn ; `burn-store` safetensors; CubeCL kernels.
+- [x] wgpu f16 `SHADER_F16` polyfill — https://github.com/gfx-rs/wgpu/pull/7884
+- [x] laurelane's proven Burn slices (Qwen2 / LFM2.5 / MiniLM, byte-identical parity vs Candle) — the extraction source.
+- [x] Function-calling small models (2026): Qwen 3.5-9B / Qwen3-A3B MoE + expert CPU-offload; local tool-call reliability.
+- [x] Burn multi-device (thread-safe; CUDA / ROCm / Metal / Vulkan / WebGPU + SIMD CPU — primitives, not automatic
+      tensor-parallel), Burn 0.20 — https://www.phoronix.com/news/Burn-0.20-Released
+- [x] Quantization formats 2026 (GGUF K-quants Q2_K–Q8_0, GPTQ, AWQ, int4/int8; GGUF CPU+GPU hybrid) —
+      https://www.digitalapplied.com/blog/gguf-vs-awq-vs-gptq-vs-mlx-llm-quantization-formats-2026
+- [x] Burn 0.21 (May 2026): 8× lower framework overhead, differentiable collectives, burn-dispatch, faster
+      GEMV/top-k, per-tensor + per-block int8/int4/int2 quant on some backends — https://burn.dev/blog/release-0.21.0/
+- [x] wgpu f16 IO polyfill on Vulkan (SHADER_F16 without storageInputOutput16), wgpu PR #7884 — confirmed
+      live on the dev box: Vulkan advertises SHADER_F16 on the 4070 Ti SUPER, DX12 does not (2026-07-09 probe).
+- [x] colibri — pure-C MoE weight-streaming engine (VRAM/RAM/NVMe hierarchy, MTP speculation, GBNF grammars,
+      persistent compressed KV); the 2026-07-30 parity scan's source — https://github.com/JustVugg/colibri
+- [x] mistral.rs v0.8.2 — Candle-based Rust serving stack (~50 archs, ISQ/GGUF/GPTQ/AWQ/FP8, PagedAttention,
+      MTP speculation, llguidance structured output, LoRA hot-swap, OpenAI+Anthropic APIs, agentic loop); the
+      2026-08-21 parity scan's source — https://github.com/EricLBuehler/mistral.rs · https://ericlbuehler.github.io/mistral.rs/
