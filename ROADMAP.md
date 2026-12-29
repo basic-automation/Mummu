@@ -10577,10 +10577,17 @@
 - [ ] **Qwen3.5-2B's pack took 150 to 200 s to its first answer with every cache empty (23
   December).** Suspected: compiling the delta-net's kernels and the backend's matmul tuning in the
   first prompt. Repeat with the converted file on the processor alone.
-- [ ] **A model's first answer after a start.** LFM2.5-1.2B on the processor took 1.8 to 2.5 s to
+- [x] **A model's first answer after a start.** LFM2.5-1.2B on the processor took 1.8 to 2.5 s to
   its first word when starting from a saved tune and 0.72 s with nothing known (single runs, busy
   machine). Likely the races at the first prompt: the graphics share, which is never saved, and
-  prompt lengths not met before. Next: answer first, race those when idle.
+  prompt lengths not met before. Next: answer first, race those when idle. (2026-12-29: the share
+  and prompt-length shapes already answer first in the server — their races wait for idle time and
+  the pick is saved per machine and shape. What still raced at the load was every other choice a
+  saved tune had no pick for: thread counts, a knob the tuned copy was not offered, decode team,
+  f16 cache, speculation acceptance and lazy head; drafted steps alone already waited. Those now
+  all answer at their default and race in the idle races, as drafted steps did. Where the weights
+  run is still decided at the load, as the idle races do not move them. The first answer itself is
+  to be timed again on a real model at release testing.)
 - [ ] **A pack or new model is slower until its tune lands.** The start is exact or Q8 weights, and
   Q4 only once judged. Predicted on a busy machine for Qwen3.5-2B: 307 ms a token at Q8 against 111
   at Q4, about 2.8 times. Time the first load and the load after the tune, with a converted file.

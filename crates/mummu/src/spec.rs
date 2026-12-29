@@ -1676,6 +1676,9 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
     {
         return Ok(v.split_whitespace().next() == Some("1"));
     }
+    if crate::auto::defer_at_load() {
+        return Ok(false);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
@@ -1777,7 +1780,9 @@ impl Acceptance {
                     self.ledger.debit(ACCEPTANCE, 0.0);
                     return Ok(None);
                 };
-                (s, if s == 0 { 0.0 } else { loss_of(s)? })
+                // Measuring it is a run of the model: not at a load somebody
+                // waits for.
+                (s, if s == 0 { 0.0 } else if crate::auto::defer_at_load() { return Ok(None) } else { loss_of(s)? })
             }
         };
         if self.ledger.still_fits(ACCEPTANCE, loss) {
@@ -1889,6 +1894,9 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
     };
     if let Some(s) = accept.saved(|s| Ok(run(s)?.1))? {
         return Ok(s);
+    }
+    if crate::auto::defer_at_load() {
+        return Ok(0);
     }
     let _ = run(0)?; // warm
     let load = std::cell::RefCell::new(crate::auto::Load::watch());
