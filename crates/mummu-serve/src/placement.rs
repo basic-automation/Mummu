@@ -532,6 +532,35 @@ const SETTLE_SLICE: Duration = Duration::from_secs(5);
 /// on it; the other races do not wait for it.
 const QUIET: Duration = Duration::from_secs(20);
 
+/// How long a race may wait for [`QUIET`] before it runs in any gap where
+/// nobody wants the model now. A chat that never leaves 20 s idle would
+/// otherwise keep first prompts on the slower default route for the whole
+/// session; the races give way between their pieces, so an aged race costs
+/// a following message at most one piece, not the race.
+const RACE_AGE: Duration = Duration::from_secs(300);
+
+/// When each quiet-gated race was first seen waiting.
+static LONG_WAITING: Mutex<Option<Instant>> = Mutex::new(None);
+static KNOBS_WAITING: Mutex<Option<Instant>> = Mutex::new(None);
+static BATCH_WAITING: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// May a quiet-gated race start? Quiet for [`QUIET`], or waiting since
+/// `since` for [`RACE_AGE`] with nobody wanting the model now. `since`
+/// clears when nothing is pending, so the age is of this wait, not an
+/// earlier one.
+fn quiet_or_aged(since: &Mutex<Option<Instant>>, pending: bool) -> bool {
+    aged(&mut since.lock().unwrap_or_else(std::sync::PoisonError::into_inner), pending, super::Wanted::nobody_for(QUIET), super::Wanted::any(), Instant::now())
+}
+
+fn aged(since: &mut Option<Instant>, pending: bool, quiet: bool, wanted: bool, now: Instant) -> bool {
+    if !pending {
+        *since = None;
+        return false;
+    }
+    let first = *since.get_or_insert(now);
+    quiet || (!wanted && now.duration_since(first) >= RACE_AGE)
+}
+
 /// When the launch races running now give way whatever else happens.
 static SLICE_END: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -575,7 +604,8 @@ fn race(m: &mut Loaded) {
         let room = free_for_new(m.backend);
         let _work = crate::sysmon::DeviceWork::enter();
         *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + SETTLE_SLICE);
-        let s = mummu::home::HOME.run(|| launch::settle(room, super::Wanted::nobody_for(QUIET), give_way));
+        let quiet = quiet_or_aged(&LONG_WAITING, launch::waiting_long());
+        let s = mummu::home::HOME.run(|| launch::settle(room, quiet, give_way));
         if s.raced > 0 {
             eprintln!("[mummu-serve] {} kernel launch shapes raced{}", s.raced, if s.done { ", none left" } else { "" });
         }
@@ -594,7 +624,8 @@ fn race(m: &mut Loaded) {
     // ([`place::Patience`]); the races below go piece by piece.
     let looks = place::guessed(&m.lm.graph);
     let turn = |k: &mummu::auto::KnobTuning| place::Patience::SERVED.turn(looks, k.again(), Instant::now());
-    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && turn(k).is_some() && k.ready()) {
+    let knobs_quiet = quiet_or_aged(&KNOBS_WAITING, m.racing.knobs.is_some());
+    if let Some(knobs) = m.racing.knobs.take_if(|k| knobs_quiet && turn(k).is_some() && k.ready()) {
         let slice = turn(&knobs).flatten();
         *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = slice.map(|d| Instant::now() + d);
         let _work = crate::sysmon::DeviceWork::enter();
@@ -619,9 +650,11 @@ fn race(m: &mut Loaded) {
     }
     // One walk of a wide piece can take a second, more on the host: only
     // on a model left alone since its last answer (a request loads it and
-    // wants it until then). A chat that never leaves such a gap still gets
-    // the race below.
-    if let Some(batch) = m.racing.batch.as_mut().filter(|b| super::Wanted::nobody_for(QUIET) && b.ready()) {
+    // wants it until then), or one whose race has waited [`RACE_AGE`] for
+    // such a gap — a busy chat's long prompts do not stay on the default
+    // piece size for the whole session.
+    let batch_quiet = quiet_or_aged(&BATCH_WAITING, m.racing.batch.is_some());
+    if let Some(batch) = m.racing.batch.as_mut().filter(|b| batch_quiet && b.ready()) {
         let _work = (m.backend != BackendChoice::Cpu).then(crate::sysmon::DeviceWork::enter);
         match mummu::home::HOME.run(|| batch.advance(&m.lm.graph, &super::Wanted::any)) {
             // Another look first: the kernels it met may have races waiting.
@@ -890,6 +923,22 @@ mod tests {
             s += 2;
         }
         (timed, raced, slices)
+    }
+
+    /// A quiet-gated race starts after 20 s idle, or after waiting
+    /// [`RACE_AGE`] in a chat that never leaves such a gap — but never
+    /// while somebody wants the model, and the age restarts with each wait.
+    #[test]
+    fn a_race_that_never_gets_quiet_still_runs() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(!aged(&mut since, true, false, false, t0), "just noted, not quiet");
+        assert!(!aged(&mut since, true, false, false, t0 + RACE_AGE - Duration::from_secs(1)));
+        assert!(aged(&mut since, true, false, false, t0 + RACE_AGE), "aged out in a gap");
+        assert!(!aged(&mut since, true, false, true, t0 + RACE_AGE), "but not over a request");
+        assert!(aged(&mut since, true, true, false, t0), "quiet needs no age");
+        assert!(!aged(&mut since, false, true, false, t0 + RACE_AGE) && since.is_none(), "done clears the wait");
+        assert!(!aged(&mut since, true, false, false, t0 + RACE_AGE), "a new wait ages from itself");
     }
 
     #[test]
