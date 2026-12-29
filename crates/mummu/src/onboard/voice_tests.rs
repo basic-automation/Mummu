@@ -725,6 +725,72 @@ fn a_stack_quantised_in_part_runs_float_whole() {
     assert!(got.iter().all(|v| v.is_finite()) && got != reference, "all quantised: the int8 path runs");
 }
 
+/// Two ungated residual stacks, int8 kept for one and dropped for the
+/// other: the host path is chosen for every running stack together
+/// (`Stacks::forward` asks `all`), so a later stack without int8 sends
+/// the first through float too instead of panicking in `fwd_tm` on the
+/// later stack's missing int8 convs — and the other way round. Quantise
+/// keeps the float weights until settle, so the mixed runs answer
+/// bit for bit as the all-float run; with every stack quantised the
+/// int8 path really engages and the answer moves.
+#[test]
+fn a_stack_without_int8_sends_every_stack_through_float() {
+    use super::styled::{Layer, Levels, ResStack, Stacks};
+    use crate::nn::conv::{Conv, ConvSpec, Pad};
+    use burn::tensor::{Tensor, TensorData};
+    let d = crate::backend::cpu_device();
+    let (c, t, s) = (8usize, 48usize, 4usize);
+    let val = |n: usize, k: u64, scale: f32| -> Vec<f32> { router(1, n, k).iter().map(|v| v * scale).collect() };
+    let t3 = |v: Vec<f32>, sh: [usize; 3]| Tensor::<3>::from_data(TensorData::new(v, sh), &d);
+    let t1 = |v: Vec<f32>| Tensor::<1>::from_data(TensorData::new(v.clone(), [v.len()]), &d);
+    let conv = |k: u64, dil: usize| Conv::new(t3(val(c * c * 3, k, 40.0), [c, c, 3]), Some(t1(val(c, k + 1, 10.0))), ConvSpec::new(3).with_dilation(dil).with_pad(Pad::Explicit(dil, dil)));
+    let fc = |k: u64| super::layers::linear(crate::nn::linear_from(Tensor::<2>::from_data(TensorData::new(val(s * 2 * c, k, 30.0), [s, 2 * c]), &d), Some(t1(val(2 * c, k + 1, 10.0)))), 1);
+    let build = || {
+        let stack = |base: u64| {
+            let layers = [1usize, 3]
+                .iter()
+                .enumerate()
+                .map(|(j, &dil)| {
+                    let k = base + 10 * j as u64;
+                    Layer {
+                        convs: [super::layers::conv(conv(k, dil), 1), super::layers::conv(conv(k + 2, 1), 1)],
+                        norms: [fc(k + 4), fc(k + 6)],
+                        slopes: [t3(vec![1.0; c], [1, c, 1]), t3(vec![0.7; c], [1, c, 1])],
+                        gate: None,
+                    }
+                })
+                .collect();
+            ResStack::new(layers, 0)
+        };
+        Stacks::new(vec![stack(100), stack(200)], std::sync::Arc::new(Levels::default()), None)
+    };
+    let x = t3(val(c * t, 7, 100.0), [1, c, t]);
+    let style = t3(val(s, 8, 100.0), [1, 1, s]);
+    let energy = t3(vec![1.0; t], [1, 1, t]);
+    let run = |st: &Stacks| values3(st.forward(x.clone(), style.clone(), energy.clone()));
+    let quantise = |st: &mut Stacks, which: usize| {
+        for q in st.stacks[which].sites() {
+            crate::auto::QuantSite::quantise(q, None).unwrap();
+        }
+    };
+    let reference = run(&build());
+    // Int8 kept for the first stack, dropped for the later one: the case
+    // the roadmap item names. No panic, and float throughout.
+    let mut first_only = build();
+    quantise(&mut first_only, 0);
+    assert_eq!(run(&first_only), reference, "a later stack without int8 sends every stack through float");
+    // The other way round, on a fresh build.
+    let mut later_only = build();
+    quantise(&mut later_only, 1);
+    assert_eq!(run(&later_only), reference, "a first stack without int8 sends every stack through float");
+    // Every stack quantised: the int8 host path engages, so the exact
+    // equality above is the float path being taken, not int8 being a no-op.
+    quantise(&mut first_only, 1);
+    let both = run(&first_only);
+    assert!(both.iter().all(|v| v.is_finite()), "both stacks on int8: finite");
+    assert_ne!(both, reference, "both stacks on int8: the int8 path engages");
+}
+
 /// Every part of Kokoro with units of its own has a router, whatever its
 /// width; only the output heads and a one-channel F0_conv / N_conv are
 /// kept whole. The message names the part.

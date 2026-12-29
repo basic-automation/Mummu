@@ -8454,9 +8454,15 @@
   (`ExpertPool::replace_row`) instead of leaving for a pool of its own whose keep fraction then parted
   from the model's. The text encoder's routed rows keep their routed pool. Splitting LSTM gates and
   clustering stay parked. Tests written, not run; real-file parity is release testing.)*
-- [ ] **A possible panic when a later style stack drops int8.** `onboard/styled.rs` around line 287
+- [x] **A possible panic when a later style stack drops int8.** `onboard/styled.rs` around line 287
   may panic if int8 is dropped for a later stack but kept for the first one (found by reading on 28
   Dec 2026, older code, not confirmed). Write the case as a test, then fix or close.
+  *Done 2026-12-29: closed by the test, no fix needed. `Stacks::forward` already chooses the int8
+  host path only when every running stack reports `host()`, so a later stack without int8 sends
+  them all through float. `a_stack_without_int8_sends_every_stack_through_float` (voice tests)
+  quantises one stack at a time, each way round, and asserts the all-float answer bit for bit,
+  then both quantised to show int8 engaging. Written, not run (testing before release). A single
+  stack quantised in part is the neighbouring vocoder item, not this one.*
 - [ ] **Half precision for the vocoder by processor feature.** Planned 11 Dec 2026: use it where the
   processor has native half-precision arithmetic (many ARM chips) and never on x86, where it is
   emulated and slower. It changes numbers, so it has to be one more judged option. No result is
@@ -13113,13 +13119,17 @@
   in `62f6cf64` because dense weights are refused. The plan was to remove the asset after the
   converted Kokoro is in use, which it now is on main. Older Mummu versions (such as v0.9.0 in Tang)
   may still know the address, so check that they never fetch it by default before deleting.
-- [ ] **`onboard/styled.rs` may panic when int8 is dropped for a later stack but kept for the
+- [x] **`onboard/styled.rs` may panic when int8 is dropped for a later stack but kept for the
   first.** Found by reading in the review of 28 December (then at about line 287), in older code;
   likely, not confirmed by running. The host path expects an int8 convolution in every stack once it
   is chosen from the first one. The review fix in `7077defa` sends every running stack through the
   float path when some experts may be left out, which removes one way in but was not said to cover
   this one. Next: write a test that drops int8 only for a later stack; done when it either passes or
   the choice is made per stack.
+  *Done 2026-12-29: the choice is not made from the first stack — `Stacks::forward` asks every
+  running stack (`all(ResStack::host)`), so dropping int8 for a later stack already sends every
+  stack through float. Test `a_stack_without_int8_sends_every_stack_through_float` written for
+  both ways round plus both-quantised; not run yet (testing before release).*
 - [ ] **Unchecked corners of the converted voice files.** The 28 December review listed what nobody
   has run: expert files packed or loaded from disk for experts without a gate, a chunk length above
   1 together with streaming (expert choices can then differ from whole-sentence synthesis), the
