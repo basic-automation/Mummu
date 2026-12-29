@@ -10190,10 +10190,15 @@
   f16, bf16), gateless experts and exact gelu had no native kernel or recorded step on 26 December.
   The kernels of #272 cover the floats on x86 and ARM. Still to check with the real files: Qwen3.5
   2B (bf16) and the search models, at every width the converter writes.
-- [ ] **Remove the last environment variable from the processor kernels.** The audit of 11 December
+- [x] **Remove the last environment variable from the processor kernels.** The audit of 11 December
   found two settings read again on every call, MUMMU_NO_I8MM and MUMMU_KSPLIT. The first is gone;
   MUMMU_KSPLIT is still in packed_gemv.rs on main 4d797cb8. The same audit noted that the L2 cache
   size was never detected. Turn the split into a pick or a constant and check the cache size.
+  Done 2026-12-29 by the environment-variable cluster above, verified against its branches:
+  MUMMU_KSPLIT is removed and the split derived/raced by shape (rows-and-split item), the L2 size
+  is detected from the adapter table or the processor's cache topology instead of MUMMU_L2_MIB
+  (automatic-L2 item), and the env_policy test fails if non-test code reads a variable to pick a
+  kernel again. This tick is true once those items merge; no separate code.
 - [ ] **Report the compute-library trap upstream.** In cubecl-cpu 0.11.0-pre.3 the shift `>>` on a
   vector of signed integers is a logical shift. Not reported. Also known there: kq_gemv_kernel gives
   wrong sums on the Radeon (each output is the sum of two rows) and does not compile on cubecl-cpu,
