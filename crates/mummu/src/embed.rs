@@ -346,7 +346,7 @@ impl Embedder {
     pub fn load_from_gguf(path: &Path, device: &Device) -> Result<Self, ImportError> {
         let in_file = |reason: String| ImportError::Parse { file: path.to_path_buf(), reason };
         let f = GgufFile::open_sharded(path).map_err(|e| in_file(e.to_string()))?;
-        let trunk = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
+        let trunk = crate::onboard::trunk_of(&f, &crate::auto::file_id(path), device).map_err(in_file)?;
         let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).map_err(in_file)?;
         let sentence = SentenceConfig::from_gguf(&f).map_err(in_file)?;
         let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
@@ -610,6 +610,39 @@ impl Embedder {
     #[must_use]
     pub fn apply_picks(&mut self, id: &str, device: &Device) -> bool {
         crate::auto::apply_retrieval_picks(&mut self.encoder, id, "embed", device)
+    }
+
+    /// The graph it runs, placed as a chat model's is
+    /// ([`crate::onboard::place`]): split across host and accelerator by
+    /// the one plan, and movable between requests with [`Self::follow`].
+    #[must_use]
+    pub fn graph(&self) -> &crate::onboard::Graph {
+        &self.encoder
+    }
+
+    /// [`Self::graph`], to move it.
+    pub fn graph_mut(&mut self) -> &mut crate::onboard::Graph {
+        &mut self.encoder
+    }
+
+    /// Bytes of its weights the plan has on the accelerator; `None` when
+    /// it was not placed (loaded whole, or on the host).
+    #[must_use]
+    pub fn held_on_card(&self) -> Option<u64> {
+        crate::onboard::place::held(&self.encoder)
+    }
+
+    /// Follow the machine between requests, as a chat model does: at most
+    /// `most` bytes of weights on the accelerator (`0` gives the card away
+    /// whole — another program, or the chat model, needs it; the weights
+    /// go home and stay resident there), the devices `host_slow` /
+    /// `card_slow` times slower for other programs' work. Whether weights
+    /// moved. Never call while a forward runs.
+    pub fn follow(&mut self, most: u64, host_slow: f64, card_slow: f64) -> bool {
+        let g = &mut self.encoder;
+        crate::onboard::place::limit(g, most);
+        crate::onboard::place::pressed(g, host_slow, card_slow);
+        crate::onboard::place::due(g) && crate::onboard::place::after_request(g)
     }
 
     async fn embed_rows(&self, rows: &[Vec<u32>], device: &Device) -> Result<Vec<Vec<f32>>, String> {

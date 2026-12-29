@@ -739,6 +739,10 @@ fn tick() {
     // A co-tenant using the card's compute gets all of it: retrieval models
     // leave it now, and the chat model's weights below.
     let yielded = gpu_yielded();
+    // Retrieval models follow the same machine: home while the card is
+    // yielded or the chat model's, back onto spare room when it is not.
+    let [host, card] = SETTLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slowdowns();
+    crate::retrieval::follow(yielded, host, card);
     if yielded {
         crate::retrieval::evict_from_accelerator();
         // The decode thread's batch stops admitting (its live sequences

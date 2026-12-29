@@ -4094,7 +4094,7 @@
       weight from recent demand, sharing one card capacity — which needs the pool-slack item below
       fixed first.
 - [ ] **Scheduler stage 4: qwen3 joins** — packs from safetensors (`pack::import_gguf` generalized
-  *(2026-12-28, still open: Qwen3 language models went through the one loader, native weights and the one placement (#163, #167). Retrieval models still go whole onto one device and are not tuned or moved.)*
+  *(2026-12-29, still open: retrieval models now split and move like chat models — trunk, checkpoint-directory and encoder-decoder loads go through the one placed load (host home, `place::place` decides the card's share), serve placement takes a split where the room covers working bytes and RAM holds the whole model at home, a chat load or a GPU yield sends card weights home instead of unloading, and the placement watch lets them take spare room back. What remains is the Q8/Q4 retrieval quality gate against the HF fixture, shrinking to host Q4 when idle verified on a card, and stage 3's one-problem wiring on top of this.)*
       over a tensor source), a layered qwen3 loader with live relocation, quantized linears in the
       shared `nn` blocks (`qlinear` moved out of qwen35). Then the retrieval models and small chat
       models split across devices like the 27B and shrink to host Q4 when idle; Q8/Q4 retrieval

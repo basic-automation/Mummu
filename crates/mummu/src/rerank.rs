@@ -243,7 +243,7 @@ impl Reranker {
         // First: a dense file is refused as one, whatever else it lacks.
         crate::onboard::features::Features::of(&f).map_err(in_file)?;
         let r = Ranking::of(&f).map_err(in_file)?;
-        let lm = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
+        let lm = crate::onboard::trunk_of(&f, &crate::auto::file_id(path), device).map_err(in_file)?;
         let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).map_err(in_file)?;
         let read = |name: &str| f.read_tensor_f32(name).map_err(|e| in_file(e.to_string()));
         let bias = if f.tensor(HEAD_BIAS).is_some() { read(HEAD_BIAS)? } else { vec![0.0; r.labels] };
@@ -470,6 +470,39 @@ impl Reranker {
     #[must_use]
     pub fn apply_picks(&mut self, id: &str, device: &Device) -> bool {
         crate::auto::apply_retrieval_picks(&mut self.lm, id, "rerank", device)
+    }
+
+    /// The graph it runs, placed as a chat model's is
+    /// ([`crate::onboard::place`]): split across host and accelerator by
+    /// the one plan, and movable between requests with [`Self::follow`].
+    #[must_use]
+    pub fn graph(&self) -> &crate::onboard::Graph {
+        &self.lm
+    }
+
+    /// [`Self::graph`], to move it.
+    pub fn graph_mut(&mut self) -> &mut crate::onboard::Graph {
+        &mut self.lm
+    }
+
+    /// Bytes of its weights the plan has on the accelerator; `None` when
+    /// it was not placed (loaded whole, or on the host).
+    #[must_use]
+    pub fn held_on_card(&self) -> Option<u64> {
+        crate::onboard::place::held(&self.lm)
+    }
+
+    /// Follow the machine between requests, as a chat model does: at most
+    /// `most` bytes of weights on the accelerator (`0` gives the card away
+    /// whole — another program, or the chat model, needs it; the weights
+    /// go home and stay resident there), the devices `host_slow` /
+    /// `card_slow` times slower for other programs' work. Whether weights
+    /// moved. Never call while a forward runs.
+    pub fn follow(&mut self, most: u64, host_slow: f64, card_slow: f64) -> bool {
+        let g = &mut self.lm;
+        crate::onboard::place::limit(g, most);
+        crate::onboard::place::pressed(g, host_slow, card_slow);
+        crate::onboard::place::due(g) && crate::onboard::place::after_request(g)
     }
 
     /// Score every document against `query`, most relevant first (ties keep
