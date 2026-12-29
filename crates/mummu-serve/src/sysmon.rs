@@ -11,11 +11,13 @@
 //!   ([`mummu::vram::Utilization::effective`] — the raw busy share reads
 //!   15 % for an idle compositor at 210 MHz). It is the whole card, ours
 //!   included, and there is no portable per-process split (inside a
-//!   container NVML's process ids are not ours). So a GPU sample counts
-//!   toward the co-tenant estimate only when this process had **no device
-//!   work in flight** during it ([`DeviceWork`]); while we run, the last
-//!   clean estimate stands. A game is a sustained load, so the gaps between
-//!   our requests see it.
+//!   container NVML's process ids are not ours). So the whole-card sample
+//!   counts toward the co-tenant estimate only when this process had **no
+//!   device work in flight** during it ([`DeviceWork`]). While we run, the
+//!   per-process samples attribute what they can (`others_floor`): exact
+//!   when our pid is in the list, a lower bound when it is not — enough to
+//!   see a game that starts mid-generation and start yielding, never enough
+//!   to declare the card quiet. Only clean samples do that.
 //! - **Memory**: `MemAvailable`, and pressure-stall (`/proc/pressure`) where
 //!   the kernel has it.
 //!
@@ -292,6 +294,54 @@ impl Contention {
     }
 }
 
+/// Others' share of the card's compute (0..1), from per-process samples —
+/// exact when `own_pid` is among them, a floor when it is not.
+///
+/// The pids are the host's: outside a container ours is there and the split
+/// is arithmetic. Inside one it is not, and no sample can be picked out as
+/// ours — but the largest single share is at most ours plus the biggest
+/// co-tenant, so `sum − largest` never overstates what everyone else is
+/// doing. That floor is what sees a game starting mid-generation: it can
+/// start a yield, and (being a floor) it is never fed as evidence of quiet.
+/// Its blind spot is the mirror image: with our pid hidden, the floor is
+/// capped near our own share, so a co-tenant far busier than a
+/// memory-bound decode reads as roughly the decode's share.
+///
+/// The driver may return several samples per pid (its history since the
+/// cursor); only each pid's newest counts. `None` when there is nothing to
+/// attribute — no samples is no information, not an idle card.
+fn others_floor(samples: &[mummu::vram::ProcessUtilization], own_pid: u32) -> Option<f64> {
+    let mut newest: Vec<&mummu::vram::ProcessUtilization> = Vec::new();
+    for sample in samples {
+        match newest.iter_mut().find(|s| s.pid == sample.pid) {
+            Some(slot) if sample.timestamp_us >= slot.timestamp_us => *slot = sample,
+            Some(_) => {}
+            None => newest.push(sample),
+        }
+    }
+    if newest.is_empty() {
+        return None;
+    }
+    let share = |sm: u32| f64::from(sm.min(100)) / 100.0;
+    let total: f64 = newest.iter().map(|s| share(s.sm)).sum();
+    let ours = newest.iter().find(|s| s.pid == own_pid).map(|s| share(s.sm));
+    let others = match ours {
+        Some(ours) => total - ours,
+        None => total - newest.iter().map(|s| share(s.sm)).fold(0.0, f64::max),
+    };
+    Some(others.clamp(0.0, 1.0))
+}
+
+/// Feed a floor reading ([`others_floor`]) to the GPU machine: toward
+/// yielding it counts whole, toward quiet it does not count at all.
+fn feed_floor(gpu: &mut Contention, floor: f64) -> Option<Yield> {
+    match gpu.state() {
+        Yield::Free => gpu.feed(floor),
+        Yield::Yield if floor > GPU_HYSTERESIS.leave => gpu.feed(floor),
+        Yield::Yield => None,
+    }
+}
+
 /// The scheduler's view of the machine, as of the last sample.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Pressure {
@@ -305,6 +355,11 @@ pub struct Pressure {
     pub gpu_others: Option<u32>,
     /// Seconds since `gpu_others` was measured.
     pub gpu_others_age_s: Option<u64>,
+    /// Others' effective GPU share, percent, as a floor measured *while our
+    /// own work was in flight* (per-process attribution, `others_floor`):
+    /// the true share is at least this. `None` when no such reading has
+    /// been taken — a clean period, or a driver that will not split it.
+    pub gpu_others_floor: Option<u32>,
     pub mem_available: Option<u64>,
     /// Pressure-stall `some avg10`, percent.
     pub psi_cpu: Option<f64>,
@@ -327,6 +382,7 @@ impl Default for Pressure {
             gpu_busy: None,
             gpu_others: None,
             gpu_others_age_s: None,
+            gpu_others_floor: None,
             mem_available: None,
             psi_cpu: None,
             psi_memory: None,
@@ -354,6 +410,8 @@ fn ewma(old: f64, new: f64) -> f64 {
 struct State {
     last_cpu: Option<CpuTicks>,
     gpu_others: Option<(u32, Instant)>,
+    /// Cursor into NVML's per-process samples (driver microseconds).
+    gpu_seen_us: u64,
     gpu: Contention,
     cpu: Contention,
     now: Pressure,
@@ -388,10 +446,32 @@ fn step(state: &mut State) {
     state.last_cpu = cpu_now;
 
     let clean = !ours_touched_the_period();
-    let util = mummu::vram::utilization().map(|u| percent(u.effective()));
+    let reading = mummu::vram::utilization();
+    let util = reading.map(|u| percent(u.effective()));
     if clean && let Some(u) = util {
         state.gpu_others = Some((u, Instant::now()));
     }
+    // While our work is on the card the whole-card reading is ours and a
+    // co-tenant's together, so the clean estimate above would stand for a
+    // whole generation. The per-process split still attributes a floor
+    // ([`others_floor`]), scaled by the clock as `effective` scales the
+    // whole card, so the two readings share thresholds. The cursor only
+    // advances here: samples taken in a clean period are the next busy
+    // period's history, and each pid's newest is what counts.
+    let floor = if clean {
+        None
+    } else {
+        mummu::vram::process_utilization_since(state.gpu_seen_us).and_then(|samples| {
+            if let Some(newest) = samples.iter().map(|s| s.timestamp_us).max() {
+                state.gpu_seen_us = newest;
+            }
+            let clock = match reading.and_then(|u| u.sm_clock) {
+                Some((now, max)) if max > 0 => (f64::from(now) / f64::from(max)).min(1.0),
+                _ => 1.0,
+            };
+            others_floor(&samples, std::process::id()).map(|f| f * clock)
+        })
+    };
 
     if let Some(c) = share
         && let Some(change) = state.cpu.feed(c.others / f64_from_usize(c.cores))
@@ -406,10 +486,23 @@ fn step(state: &mut State) {
             }
         );
     }
-    if let Some((others, _)) = state.gpu_others
-        && clean
-        && let Some(change) = state.gpu.feed(f64::from(others) / 100.0)
-    {
+    // Clean samples feed the machine whole. A floor feeds it only toward
+    // yielding: in `Free` it counts as the busy sample it proves, and in
+    // `Yield` it may reset the quiet run but never advance it — a floor
+    // under the leave threshold proves nothing about quiet.
+    let gpu_change = if clean {
+        state
+            .gpu_others
+            .and_then(|(others, _)| state.gpu.feed(f64::from(others) / 100.0))
+    } else {
+        floor.and_then(|f| feed_floor(&mut state.gpu, f))
+    };
+    if let Some(change) = gpu_change {
+        let others = if clean {
+            state.gpu_others.map_or(0, |(g, _)| g)
+        } else {
+            percent(floor.unwrap_or(0.0))
+        };
         eprintln!(
             "[mummu-serve] pressure: other processes keep the GPU {others}% busy — {}",
             match change {
@@ -425,18 +518,27 @@ fn step(state: &mut State) {
             (1.0 - c.others / f64_from_usize(c.cores)).clamp(0.0, 1.0),
         )
     });
-    let gpu_free = match (state.gpu.state(), state.gpu_others) {
-        (Yield::Yield, _) => 0.0,
-        (Yield::Free, Some((others, _))) => {
-            ewma(state.now.gpu_free, 1.0 - f64::from(others) / 100.0)
-        }
-        (Yield::Free, None) => state.now.gpu_free,
+    // The free share follows the newest evidence either way: the clean
+    // estimate in a clean period, the floor (an upper bound on free) while
+    // we run — so placement stops pricing the card as empty mid-generation
+    // just because the clean estimate is old.
+    let gpu_free = match state.gpu.state() {
+        Yield::Yield => 0.0,
+        Yield::Free if clean => match state.gpu_others {
+            Some((others, _)) => ewma(state.now.gpu_free, 1.0 - f64::from(others) / 100.0),
+            None => state.now.gpu_free,
+        },
+        Yield::Free => match floor {
+            Some(f) => ewma(state.now.gpu_free, 1.0 - f),
+            None => state.now.gpu_free,
+        },
     };
     state.now = Pressure {
         cpu: share,
         gpu_busy: util,
         gpu_others: state.gpu_others.map(|(g, _)| g),
         gpu_others_age_s: state.gpu_others.map(|(_, at)| at.elapsed().as_secs()),
+        gpu_others_floor: floor.map(percent),
         mem_available: crate::status::mem_available_bytes(),
         psi_cpu: read_psi("cpu"),
         psi_memory: read_psi("memory"),
@@ -460,6 +562,7 @@ pub fn spawn() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(State {
         last_cpu: read_cpu(),
         gpu_others: None,
+        gpu_seen_us: 0,
         gpu: Contention::new(GPU_HYSTERESIS),
         cpu: Contention::new(CPU_HYSTERESIS),
         now: Pressure::default(),
@@ -605,6 +708,71 @@ mod tests {
         }
         assert_eq!(c.feed(0.1), Some(Yield::Free));
         assert_eq!(c.state(), Yield::Free);
+    }
+
+    fn sample(pid: u32, timestamp_us: u64, sm: u32) -> mummu::vram::ProcessUtilization {
+        mummu::vram::ProcessUtilization { pid, timestamp_us, sm, memory: 0 }
+    }
+
+    #[test]
+    fn others_floor_is_exact_when_our_pid_is_listed() {
+        // Us at 80, a game at 90, the compositor at 2: others are 92,
+        // capped at the whole card.
+        let samples = [sample(7, 10, 80), sample(9, 10, 90), sample(3, 10, 2)];
+        let floor = others_floor(&samples, 7).unwrap();
+        assert!((floor - 0.92).abs() < 1e-9, "{floor}");
+        // Only us: nobody else is on the card.
+        assert_eq!(others_floor(&[sample(7, 10, 80)], 7), Some(0.0));
+    }
+
+    #[test]
+    fn others_floor_bounds_without_our_pid() {
+        // A container: our pid (7) is not the host's. The largest share
+        // might be us or the game, so the floor is the rest — never an
+        // overstatement, and a saturating game still clears the yield bar
+        // beside a busy generation.
+        let samples = [sample(101, 10, 80), sample(202, 10, 90), sample(303, 10, 2)];
+        let floor = others_floor(&samples, 7).unwrap();
+        assert!((floor - 0.82).abs() < 1e-9, "{floor}");
+        assert!(floor >= GPU_HYSTERESIS.enter);
+        // Alone on the card, whoever that one process is: floor zero.
+        assert_eq!(others_floor(&[sample(101, 10, 80)], 7), Some(0.0));
+        // No samples is no information, not an idle card.
+        assert_eq!(others_floor(&[], 7), None);
+    }
+
+    #[test]
+    fn others_floor_takes_each_pids_newest_sample() {
+        // The driver's history since the cursor: the game's older 95 must
+        // not outvote its newest 10, in either order.
+        let samples = [sample(7, 10, 50), sample(9, 10, 95), sample(9, 20, 10)];
+        assert_eq!(others_floor(&samples, 7), Some(0.10));
+        let samples = [sample(9, 20, 10), sample(9, 10, 95), sample(7, 10, 50)];
+        assert_eq!(others_floor(&samples, 7), Some(0.10));
+    }
+
+    #[test]
+    fn a_floor_starts_a_yield_but_never_ends_one() {
+        // Mid-generation: three busy floors yield the card, exactly as
+        // three clean busy samples would.
+        let mut gpu = Contention::new(GPU_HYSTERESIS);
+        assert_eq!(feed_floor(&mut gpu, 0.82), None);
+        assert_eq!(feed_floor(&mut gpu, 0.82), None);
+        assert_eq!(feed_floor(&mut gpu, 0.82), Some(Yield::Yield));
+        // Floors under the leave threshold prove nothing: a whole quiet
+        // run of them leaves the yield standing, where clean samples
+        // would have ended it.
+        for _ in 0..GPU_HYSTERESIS.leave_after {
+            assert_eq!(feed_floor(&mut gpu, 0.1), None);
+        }
+        assert_eq!(gpu.state(), Yield::Yield);
+        // A middling floor still resets a clean quiet run in progress.
+        for _ in 0..GPU_HYSTERESIS.leave_after - 1 {
+            assert_eq!(gpu.feed(0.1), None);
+        }
+        assert_eq!(feed_floor(&mut gpu, 0.4), None);
+        assert_eq!(gpu.feed(0.1), None, "the run restarted");
+        assert_eq!(gpu.state(), Yield::Yield);
     }
 
     #[test]

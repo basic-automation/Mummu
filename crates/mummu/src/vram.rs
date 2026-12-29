@@ -136,6 +136,35 @@ pub fn utilization() -> Option<Utilization> {
     nvml::utilization()
 }
 
+/// One process's share of the card over NVML's last sample period: the
+/// per-process split [`utilization`] cannot give.
+///
+/// `sm`/`memory` are percents, as in [`Utilization`]. `timestamp_us` is the
+/// driver's sample time (microseconds, its own epoch) — the cursor
+/// [`process_utilization_since`] takes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessUtilization {
+    pub pid: u32,
+    pub timestamp_us: u64,
+    pub sm: u32,
+    pub memory: u32,
+}
+
+/// Per-process utilization samples newer than `last_seen_us` (0 for whatever
+/// the driver still holds), or `None` when nothing will say.
+///
+/// This is what attributes the card while our own work is on it: the
+/// whole-card reading cannot tell a game that started mid-generation from
+/// the generation. The pids are the host's — inside a container our own pid
+/// is not among them — so callers must not assume they can pick themselves
+/// out of the list (see `sysmon` in mummu-serve for the lower bound that
+/// needs no such assumption). An empty vec is a real answer: no process
+/// sampled since the cursor.
+#[must_use]
+pub fn process_utilization_since(last_seen_us: u64) -> Option<Vec<ProcessUtilization>> {
+    nvml::process_utilization_since(last_seen_us)
+}
+
 /// The primary GPU's peak memory bandwidth, bytes per second, or `None` when
 /// nothing will say.
 ///
@@ -184,6 +213,30 @@ mod nvml {
     /// `nvmlDeviceGetMemoryBusWidth`: device, out bits.
     type GetBusWidth = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
+    /// `nvmlProcessUtilizationSample_t`, verbatim layout (the encoder and
+    /// decoder shares are carried for the layout, not read).
+    #[repr(C)]
+    #[allow(dead_code)]
+    #[derive(Default, Clone, Copy)]
+    struct NvmlProcessSample {
+        pid: u32,
+        timestamp: u64,
+        sm: u32,
+        memory: u32,
+        encoder: u32,
+        decoder: u32,
+    }
+
+    /// `nvmlDeviceGetProcessUtilization`: device, samples out, count in/out,
+    /// only samples newer than the last-seen timestamp (microseconds).
+    type GetProcessUtilization =
+        unsafe extern "C" fn(*mut c_void, *mut NvmlProcessSample, *mut u32, u64) -> i32;
+    /// `NVML_ERROR_NOT_FOUND`: no samples since the cursor — an empty answer,
+    /// not a failure.
+    const NVML_NOT_FOUND: i32 = 6;
+    /// `NVML_ERROR_INSUFFICIENT_SIZE`: the count now says how many to retry with.
+    const NVML_INSUFFICIENT_SIZE: i32 = 7;
+
     #[link(name = "kernel32", kind = "raw-dylib")]
     unsafe extern "system" {
         fn LoadLibraryA(name: *const c_char) -> *mut c_void;
@@ -199,6 +252,7 @@ mod nvml {
         get_clock: Option<GetClock>,
         get_max_clock: Option<GetClock>,
         get_bus_width: Option<GetBusWidth>,
+        get_process_utilization: Option<GetProcessUtilization>,
     }
 
     // SAFETY: the fields are function pointers into a DLL that is never
@@ -255,6 +309,8 @@ mod nvml {
                     .map(|p| core::mem::transmute::<*mut c_void, GetClock>(p));
                 let get_bus_width = symbol(c"nvmlDeviceGetMemoryBusWidth")
                     .map(|p| core::mem::transmute::<*mut c_void, GetBusWidth>(p));
+                let get_process_utilization = symbol(c"nvmlDeviceGetProcessUtilization")
+                    .map(|p| core::mem::transmute::<*mut c_void, GetProcessUtilization>(p));
                 // NVML_SUCCESS is 0. Init is idempotent and refcounted; we
                 // never shut down, matching the never-unloaded module above.
                 if init() != 0 {
@@ -267,6 +323,7 @@ mod nvml {
                     get_clock,
                     get_max_clock,
                     get_bus_width,
+                    get_process_utilization,
                 })
             }
         })()
@@ -319,6 +376,52 @@ mod nvml {
                 memory: u.memory.min(100),
                 sm_clock: clock(api.get_clock).zip(clock(api.get_max_clock)),
             })
+        }
+    }
+
+    pub fn process_utilization_since(
+        last_seen_us: u64,
+    ) -> Option<Vec<super::ProcessUtilization>> {
+        let api = api()?;
+        let get = api.get_process_utilization?;
+        // SAFETY: as `memory`: NVML initialised, the sample buffer is a Vec
+        // sized to the count handed over, and only the first `count` entries
+        // are read back, after NVML_SUCCESS.
+        unsafe {
+            let mut device: *mut c_void = core::ptr::null_mut();
+            if (api.handle_by_index)(0, &raw mut device) != 0 || device.is_null() {
+                return None;
+            }
+            // A desktop has a handful of GPU processes; the driver says how
+            // many when this is short, and one retry at its number (capped,
+            // so a wedged driver cannot make us allocate without bound) is
+            // the whole protocol.
+            let mut capacity = 64u32;
+            loop {
+                let mut samples = vec![NvmlProcessSample::default(); capacity as usize];
+                let mut count = capacity;
+                match get(device, samples.as_mut_ptr(), &raw mut count, last_seen_us) {
+                    0 => {
+                        samples.truncate((count.min(capacity)) as usize);
+                        return Some(
+                            samples
+                                .iter()
+                                .map(|s| super::ProcessUtilization {
+                                    pid: s.pid,
+                                    timestamp_us: s.timestamp,
+                                    sm: s.sm.min(100),
+                                    memory: s.memory.min(100),
+                                })
+                                .collect(),
+                        );
+                    }
+                    NVML_NOT_FOUND => return Some(Vec::new()),
+                    NVML_INSUFFICIENT_SIZE if count > capacity && count <= 8192 => {
+                        capacity = count;
+                    }
+                    _ => return None,
+                }
+            }
         }
     }
 
@@ -388,6 +491,30 @@ mod nvml {
     /// `nvmlDeviceGetMemoryBusWidth`: device, out bits.
     type GetBusWidth = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
+    /// `nvmlProcessUtilizationSample_t`, verbatim layout (the encoder and
+    /// decoder shares are carried for the layout, not read).
+    #[repr(C)]
+    #[allow(dead_code)]
+    #[derive(Default, Clone, Copy)]
+    struct NvmlProcessSample {
+        pid: u32,
+        timestamp: u64,
+        sm: u32,
+        memory: u32,
+        encoder: u32,
+        decoder: u32,
+    }
+
+    /// `nvmlDeviceGetProcessUtilization`: device, samples out, count in/out,
+    /// only samples newer than the last-seen timestamp (microseconds).
+    type GetProcessUtilization =
+        unsafe extern "C" fn(*mut c_void, *mut NvmlProcessSample, *mut u32, u64) -> i32;
+    /// `NVML_ERROR_NOT_FOUND`: no samples since the cursor — an empty answer,
+    /// not a failure.
+    const NVML_NOT_FOUND: i32 = 6;
+    /// `NVML_ERROR_INSUFFICIENT_SIZE`: the count now says how many to retry with.
+    const NVML_INSUFFICIENT_SIZE: i32 = 7;
+
     // `dlopen`/`dlsym` declared by hand.
     //
     // mummu has no `libc` dependency and this is not worth adding one for: two
@@ -414,6 +541,7 @@ mod nvml {
         get_clock: Option<GetClock>,
         get_max_clock: Option<GetClock>,
         get_bus_width: Option<GetBusWidth>,
+        get_process_utilization: Option<GetProcessUtilization>,
     }
 
     // SAFETY: the fields are function pointers into a library that is never
@@ -477,6 +605,8 @@ mod nvml {
                 .map(|p| core::mem::transmute::<*mut c_void, GetClock>(p));
             let get_bus_width = symbol(c"nvmlDeviceGetMemoryBusWidth")
                 .map(|p| core::mem::transmute::<*mut c_void, GetBusWidth>(p));
+            let get_process_utilization = symbol(c"nvmlDeviceGetProcessUtilization")
+                .map(|p| core::mem::transmute::<*mut c_void, GetProcessUtilization>(p));
             // NVML_SUCCESS is 0. Init is idempotent and refcounted; we never
             // shut down, matching the never-unloaded module above. A container
             // that has the library but no device reaches here and fails, which
@@ -491,6 +621,7 @@ mod nvml {
                 get_clock,
                 get_max_clock,
                 get_bus_width,
+                get_process_utilization,
             })
         }
     }
@@ -545,6 +676,52 @@ mod nvml {
         }
     }
 
+    pub fn process_utilization_since(
+        last_seen_us: u64,
+    ) -> Option<Vec<super::ProcessUtilization>> {
+        let api = api()?;
+        let get = api.get_process_utilization?;
+        // SAFETY: as `memory`: NVML initialised, the sample buffer is a Vec
+        // sized to the count handed over, and only the first `count` entries
+        // are read back, after NVML_SUCCESS.
+        unsafe {
+            let mut device: *mut c_void = core::ptr::null_mut();
+            if (api.handle_by_index)(0, &raw mut device) != 0 || device.is_null() {
+                return None;
+            }
+            // A desktop has a handful of GPU processes; the driver says how
+            // many when this is short, and one retry at its number (capped,
+            // so a wedged driver cannot make us allocate without bound) is
+            // the whole protocol.
+            let mut capacity = 64u32;
+            loop {
+                let mut samples = vec![NvmlProcessSample::default(); capacity as usize];
+                let mut count = capacity;
+                match get(device, samples.as_mut_ptr(), &raw mut count, last_seen_us) {
+                    0 => {
+                        samples.truncate((count.min(capacity)) as usize);
+                        return Some(
+                            samples
+                                .iter()
+                                .map(|s| super::ProcessUtilization {
+                                    pid: s.pid,
+                                    timestamp_us: s.timestamp,
+                                    sm: s.sm.min(100),
+                                    memory: s.memory.min(100),
+                                })
+                                .collect(),
+                        );
+                    }
+                    NVML_NOT_FOUND => return Some(Vec::new()),
+                    NVML_INSUFFICIENT_SIZE if count > capacity && count <= 8192 => {
+                        capacity = count;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
     pub fn memory_bandwidth() -> Option<f64> {
         let api = api()?;
         let (bus, clock) = (api.get_bus_width?, api.get_max_clock?);
@@ -579,6 +756,12 @@ mod nvml {
         None
     }
 
+    pub fn process_utilization_since(
+        _last_seen_us: u64,
+    ) -> Option<Vec<super::ProcessUtilization>> {
+        None
+    }
+
     pub fn memory_bandwidth() -> Option<f64> {
         None
     }
@@ -598,6 +781,26 @@ mod tests {
         if let Some(u) = utilization() {
             assert!(u.gpu <= 100 && u.memory <= 100, "{u:?}");
             assert!((0.0..=1.0).contains(&u.effective()), "{u:?}");
+        }
+    }
+
+    /// Per-process samples, when the driver gives them, are percentages with
+    /// real pids; absence is `None` and an empty list is a real answer, as
+    /// with every reading here. A wrong sample layout would surface as
+    /// percentages over 100 or a zero pid.
+    #[test]
+    fn reported_process_utilization_is_percentages() {
+        if let Some(samples) = process_utilization_since(0) {
+            for s in &samples {
+                assert!(s.pid > 0 && s.sm <= 100 && s.memory <= 100, "{s:?}");
+            }
+            // The cursor is exclusive: nothing newer than the newest sample
+            // is owed, and asking again must not repeat it.
+            if let Some(newest) = samples.iter().map(|s| s.timestamp_us).max()
+                && let Some(again) = process_utilization_since(newest)
+            {
+                assert!(again.iter().all(|s| s.timestamp_us > newest), "{again:?}");
+            }
         }
     }
 

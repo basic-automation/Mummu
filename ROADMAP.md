@@ -4105,8 +4105,8 @@
       (`warm_host_twins(lm, 0)` after `flex::registry::clear()`), on the idle-class herd. Re-pack only
       the moved layers; and when both devices are saturated and the model is idle, unloading is the
       cheaper "almost nothing" than moving.
-- [ ] **A game that starts mid-generation is not seen until the generation ends.** GPU samples count
-  *(2026-12-28, still open: Unchanged: the watch for other programs acts only when nobody holds the model (`mummu-serve/src/placement.rs`).)*
+- [x] **A game that starts mid-generation is not seen until the generation ends.** GPU samples count
+  *(2026-12-28, done: `sysmon` now attributes a floor from NVML per-process utilization while our work is in flight (`vram::process_utilization_since`, `sysmon::others_floor`) — exact when our pid is listed, `sum − largest` when a container hides it — and feeds it to the GPU hysteresis toward yielding only, so the yield (and placement's decoder release / card give-away) starts mid-generation instead of at its end. A floor never counts as quiet; only clean samples end a yield. Blind spot kept: with our pid hidden the floor is capped near our own share, so a co-tenant far busier than a memory-bound decode reads as roughly the decode's share. Tests written, not run — testing before release.)*
       only when none of our device work is in flight, so a long decode holds the last clean estimate.
       Per-process NVML utilization would attribute it, but inside a container NVML's pids are the
       host's. Also GPU decode crawls when the host is saturated (2B on the card: 9.6 → 2.8 tok/s
