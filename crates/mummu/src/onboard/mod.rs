@@ -37,6 +37,7 @@ mod pieces;
 pub mod place;
 pub mod pool;
 pub mod rehome;
+pub mod skip_switch;
 pub mod skip;
 pub mod skip_cut;
 pub mod skip_down;
