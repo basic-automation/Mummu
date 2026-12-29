@@ -7790,6 +7790,8 @@
   result the way known tunes are offered.
 - [x] **A possible crash in the vocoder when 8-bit weights are dropped for a later stack but kept
   for the first** (`styled.rs` around line 287). Seen by reading older code, not confirmed. Write a
+  test that drops them that way.
+- [x] **Kokoro's duration step as a general building block.** Asked for by the user in December: the
   test that drops them that way. Done 2026-12-29: confirmed by reading — a later *stack* was safe
   (`Stacks::forward` takes the int8 path only when every stack is quantised), but inside one stack
   `ResStack::host()` checked only the first conv while `fwd_tm` expects every conv's 8-bit weights,
@@ -7800,7 +7802,15 @@
 - [ ] **Kokoro's duration step as a general building block.** Asked for by the user in December: the
   predictor's per-token count, rounding and speed should be ordinary steps, with one general "repeat
   each row by its count" block that shares the gather code of the expert pool, so that Kokoro is
-  only configuration, weights and a list of blocks. Not recorded as finished.
+  only configuration, weights and a list of blocks. Done 2026-12-29: the count (linear, sigmoid,
+  sum) and the speed (a `Div` by the speed side input) were already ordinary blocks, and `Expand`
+  already repeated rows by counts in the prosody graph; what was not ordinary was the rounding,
+  hidden inside `Expand` and duplicated on the host in `Kokoro::prepare`. Rounding is now its own
+  block, `Counts { min }` (half-to-even, clamped), ending the durations graph; `Expand` takes counts
+  as they stand, and the host only reads them back. The gather-index upload is one function
+  (`nn::expand::index_upload`) used by both expand and the expert pool's token dispatch. Tests
+  written, not run (no build/test until release testing): the counts→expand chain in the onboard
+  tests and the shared upload in `nn::expand`.
 - [x] **Kokoro converted and published** (`kokoro-82m-moe.tar`, 326 MB, release `voice-moe-v1`,
   2026-12-28). It went through the same run as text models: trace, curves with back-propagation,
   learned groups, router, every expert on. The first file, grouped on 53 sentences, matched the

@@ -299,7 +299,7 @@ impl Graph {
                         && r.pool.routes_on_device(r.layer, device)
                 }
                 Block::Route(r) => r.router.gate.plain().is_some() && r.router.linear.weight.val().device() == *device && crate::nn::kquant::supported(device),
-                Block::PosSlice(_) | Block::Expand { .. } => false,
+                Block::PosSlice(_) | Block::Counts { .. } | Block::Expand => false,
                 _ => true,
             }
     }

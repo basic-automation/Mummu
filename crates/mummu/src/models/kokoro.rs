@@ -315,10 +315,12 @@ impl Kokoro {
         let [voice, manner] = [voice, manner].map(|s| self.up([1, 1, s.len()], s.to_vec()));
         let t0 = std::time::Instant::now();
         let out = self.net.durations.run_all(&ids, &[manner.clone(), self.up([1, 1, 1], vec![speed])], &self.device);
-        let [tokens, lengths]: [Tensor<3>; 2] = out.try_into().map_err(|_| KokoroError::Readback("durations".into()))?;
-        let durations = crate::nn::expand::counts_from(&readback(lengths.clone())?, 1);
+        let [tokens, counts]: [Tensor<3>; 2] = out.try_into().map_err(|_| KokoroError::Readback("durations".into()))?;
+        // The graph already rounded lengths to counts (its `Counts` step);
+        // the host only reads them back for the report.
+        let durations = crate::nn::expand::counts(&readback(counts.clone())?);
         let t1 = std::time::Instant::now();
-        let out = self.net.prosody.run_all(&ids, &[tokens, lengths, manner, voice.clone()], &self.device);
+        let out = self.net.prosody.run_all(&ids, &[tokens, counts, manner, voice.clone()], &self.device);
         let [x, f0, energy]: [Tensor<3>; 3] = out.try_into().map_err(|_| KokoroError::Readback("prosody".into()))?;
         let (f0, energy) = (readback(f0)?, readback(energy)?);
         Ok(Prepared { x, f0, energy, durations, voice, t_dur: (t1 - t0).as_secs_f64(), t_pros: t1.elapsed().as_secs_f64() })

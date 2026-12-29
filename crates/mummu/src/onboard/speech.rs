@@ -51,10 +51,12 @@ pub struct Facts {
 
 /// The graphs, and the weights of the excitation's mix.
 pub struct Speaker {
-    /// `ids`; side: style `[1, 1, s]`, one over the speed `[1, 1, 1]` →
-    /// token features `[1, t, d]`, lengths in frames `[1, t, 1]`.
+    /// `ids`; side: style `[1, 1, s]`, the speed `[1, 1, 1]` → token
+    /// features `[1, t, d]`, counts in frames `[1, t, 1]` (the predictor's
+    /// per-token lengths, divided by the speed and rounded by ordinary
+    /// steps: `Div`, then [`Block::Counts`]).
     pub durations: Graph,
-    /// `ids`; side: token features, lengths, the prosody's style, the
+    /// `ids`; side: token features, counts, the prosody's style, the
     /// decoder's style → features `[1, c, 2f]`, pitch and energy `[1, 1, 2f]`.
     pub prosody: Graph,
     /// Side: features, the decoder's style, excitation samples `[1, 1, l]`,
@@ -353,13 +355,14 @@ impl Speaker {
         let y = w.act(Activation::Sigmoid, y);
         let y = w.node(Block::Sum, &[y]);
         let y = w.node(Block::Div, &[y, pace]);
+        let y = w.node(Block::Counts { min: 1 }, &[y]);
         w.end(vec![x, y])
     }
 
     fn prosody(r: &mut Reader<'_>) -> Result<Graph, String> {
         let mut w = Wire::new();
-        let [tokens, lengths, style, voice] = [0, 1, 2, 3].map(|k| w.node(Block::Side(k), &[]));
-        let frames = w.node(Block::Expand { min: 1 }, &[tokens, lengths]);
+        let [tokens, counts, style, voice] = [0, 1, 2, 3].map(|k| w.node(Block::Side(k), &[]));
+        let frames = w.node(Block::Expand, &[tokens, counts]);
         let shared = w.node(r.lstm("predictor.shared", false)?, &[frames]);
         let shared = w.node(Block::Transpose, &[shared]);
         let curve = |w: &mut Wire, r: &mut Reader<'_>, name: &str| -> Result<Slot, String> {
@@ -395,7 +398,7 @@ impl Speaker {
             }
         }
         let x = w.node(r.lstm("text_encoder.lstm", false)?, &[x]);
-        let x = w.node(Block::Expand { min: 1 }, &[x, lengths]);
+        let x = w.node(Block::Expand, &[x, counts]);
         let words = w.node(Block::Transpose, &[x]);
 
         let half = |r: &mut Reader<'_>, of: &str| Ok::<_, String>(Block::Conv { layer: r.conv(of, 2, 1, 1)?, site: None });
