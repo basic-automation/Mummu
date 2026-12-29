@@ -11496,12 +11496,18 @@
   whole-prompt calls gain. This waited for `claude/kept-chats`, which is on main since #253. Whether
   #235's fixed 1,024 caused OLMoE's 5.5% loss at 4,096 tokens (22,624 to 21,379 tokens/s, 25 Dec
   2026) is likely but was never confirmed by a timing.
-- [ ] **Decide by timing whether LFM2.5 and OLMoE keep setting choices made on a disturbed sample.**
+- [x] **Decide by timing whether LFM2.5 and OLMoE keep setting choices made on a disturbed sample.**
   OLMoE took the integer setting on a 1.2% margin (0.72% loss) and LFM2.5 on a sample in which
   setting 2 read 28.9 ms and then 103.4 ms beside setting 3's 62.7. Integer prompts have since been
   taken out of auto, and saved picks of setting 3 now mean setting 2. What remains is the general
   fault: auto accepts a setting from one disturbed sample. When the held setting's own time moves by
   more than the gain, the race should be repeated, and a margin above the race's own spread should
+  be required. Done 29 Dec 2026 (M-661): the specific picks no longer exist to decide about, and the
+  general fault is the same one as "A setting taken from one disturbed sample" above, fixed there
+  (M-452): a challenger ahead never decides on one pair, pairs repeat while the held setting reads
+  slower than its last measurement by more than the gain, and a gain inside the race's own spread is
+  not taken. No timing decision remains; whether the repeated pairs cost anything measurable on
+  LFM2.5/OLMoE is release testing.
   be required. The general fault is fixed 29 Dec 2026 (M-452, see the item above); what remains
   here is only the timing decision on the saved picks themselves, on the dev machine.
 - [ ] **Read a kept prefix on the card only where that is faster.** On 25 Dec 2026 at 02:54, on a
