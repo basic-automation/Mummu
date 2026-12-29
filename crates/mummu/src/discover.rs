@@ -458,9 +458,9 @@ mod tests {
     #[test]
     fn what_cannot_be_loaded_says_why() {
         let root = Root::new("why");
-        root.put("one", "m.gguf", &file(Toy::plain(), "smollm3", |g| g));
+        root.put("one", "m.gguf", &file(Toy::plain(), "gemma3n", |g| g));
         assert!(root.find("one").is_none());
-        let why = crate::onboard::arch::facts("smollm3").unsupported.expect("no block for it yet");
+        let why = crate::onboard::arch::facts("gemma3n").unsupported.expect("no block for it yet");
         assert!(root.why("one").contains(why), "{}", root.why("one"));
         for dense in [Toy::plain().dense(), Toy::plain().plain_dense()] {
             root.put("dense", "m.gguf", &file(dense, "zorblax", |g| g));

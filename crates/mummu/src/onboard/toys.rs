@@ -42,7 +42,7 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
 }
 
 const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
-    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, beside: false, scaled: false, ngram: None }
+    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, after: false, beside: false, scaled: false, ngram: None }
 }
 
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false };
@@ -261,6 +261,27 @@ impl Toy {
         t.x.local = Some(Rotary { theta: 1e4, dim: 16, stored: false, gain: root(16), ..t.x.rope.clone() });
         t.x.layer_rows = Some(LayerRows { width: 8, act: Activation::GeluTanh });
         t
+    }
+
+    /// Every fourth layer without rotary positions, as SmolLM3's are;
+    /// the header does not say so.
+    pub fn no_rope() -> Self {
+        let attn = attention(Some(QkNorm::Head));
+        let layers = (0..8).map(|l| layer(Mixer::Attention(Attention { rope: (l + 1) % 4 != 0, ..attn }), EXPERTS)).collect();
+        let mut t = Self::new("smollm3", layers);
+        t.x.output = Output::Tied;
+        t
+    }
+
+    /// Three windowed layers that turn, then one over the whole text
+    /// that does not, norms on the parts' outputs alone: EXAONE 4's
+    /// hybrid size.
+    pub fn hybrid_no_rope() -> Self {
+        let attn = attention(Some(QkNorm::Head));
+        let near = Attention { window: Some(WINDOW), ..attn };
+        let far = Attention { rope: false, ..attn };
+        let layers = [near, near, near, far].map(|a| Layer { after: true, attn_norm: "attn_post_norm.weight", ffn_norm: "ffn_post_norm.weight", ..layer(Mixer::Attention(a), EXPERTS) }).to_vec();
+        Self::new("exaone4", layers)
     }
 
     /// Attention beside the feed-forward part over one shared norm:
@@ -488,7 +509,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 21] = [
+        let all: [(&str, fn() -> Self); 23] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -509,6 +530,8 @@ impl Toy {
             ("gelu_pairs", Self::gelu_pairs),
             ("converted", Self::converted),
             ("gelu_borrowing", Self::gelu_borrowing),
+            ("no_rope", Self::no_rope),
+            ("hybrid_no_rope", Self::hybrid_no_rope),
             ("beside", Self::beside),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()

@@ -37,8 +37,10 @@ impl Norm {
 /// residual, or a mixer each over residual streams.
 #[derive(Clone)]
 enum Around {
-    /// The second pair is on the parts' outputs, before they join.
-    Norms([Norm; 2], Option<[Norm; 2]>),
+    /// The first pair norms the residual on the way in (`None`: the
+    /// parts read it as it is); the second is on the parts' outputs,
+    /// before they join.
+    Norms(Option<[Norm; 2]>, Option<[Norm; 2]>),
     Streams([HyperConnection; 2]),
 }
 
@@ -263,14 +265,18 @@ impl Reader<'_> {
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
-            let before = if layer.beside {
+            let norms = if layer.beside {
                 let one = self.residual_norm(&b(layer.attn_norm))?;
                 [one.clone(), one]
             } else {
                 [self.residual_norm(&b(layer.attn_norm))?, self.residual_norm(&b(layer.ffn_norm))?]
             };
             let [mixed, fed] = SECOND_NORMS;
-            Around::Norms(before, if layer.twice { Some([self.residual_norm(&b(mixed))?, self.residual_norm(&b(fed))?]) } else { None })
+            if layer.after {
+                Around::Norms(None, Some(norms))
+            } else {
+                Around::Norms(Some(norms), if layer.twice { Some([self.residual_norm(&b(mixed))?, self.residual_norm(&b(fed))?]) } else { None })
+            }
         };
         let mix = match &layer.mixer {
             Mixer::Attention(a) => self.attention(l, a)?,
@@ -408,8 +414,9 @@ impl<'a> Write<'a> {
         match around {
             // Normed on the way out; the part's output slot is not the
             // residual, so it reads that.
-            Around::Norms(..) if self.x.post => {}
-            Around::Norms(n, _) => self.quiet(n[side].clone().block(), &[s.res], s.inp),
+            Around::Norms(None, _) => {}
+            Around::Norms(Some(..), _) if self.x.post => {}
+            Around::Norms(Some(n), _) => self.quiet(n[side].clone().block(), &[s.res], s.inp),
             Around::Streams(hc) => {
                 self.quiet(Block::HcMix(hc[side].clone()), &[s.res], s.mix);
                 let e = self.x.hidden;
@@ -419,8 +426,8 @@ impl<'a> Write<'a> {
     }
 
     /// The slot a part reads.
-    fn read(&self) -> Slot {
-        if self.x.post { self.s.res } else { self.s.inp }
+    fn read(&self, around: &Around) -> Slot {
+        if self.x.post || matches!(around, Around::Norms(None, _)) { self.s.res } else { self.s.inp }
     }
 
     /// A part's output back into the residual.
@@ -435,7 +442,7 @@ impl<'a> Write<'a> {
                 Tag::new(format!("{}-{li}", if side == 1 { "l_last" } else { "hc_combine" })).groups(streams)
             }),
         }
-        if let (Around::Norms(n, _), true) = (around, self.x.post) {
+        if let (Around::Norms(Some(n), _), true) = (around, self.x.post) {
             self.quiet(n[side].clone().block(), &[s.res], s.res);
         }
     }
@@ -485,7 +492,7 @@ impl<'a> Write<'a> {
         // own slot while the part reads the same normed residual; both
         // join the residual after it.
         let beside = layer.beside;
-        self.push(block, &[self.read()], if beside { SIDE } else { s.out }, || Tag::new(format!("{name}-{li}")));
+        self.push(block, &[self.read(&p.around)], if beside { SIDE } else { s.out }, || Tag::new(format!("{name}-{li}")));
         if !beside {
             self.leave(&p.around, 0, li);
         }
@@ -498,7 +505,7 @@ impl<'a> Write<'a> {
         if !beside {
             self.enter(&p.around, 1, li);
         }
-        let (mut from, last) = (self.read(), ffn.len() - 1);
+        let (mut from, last) = (self.read(&p.around), ffn.len() - 1);
         for (i, block) in ffn.into_iter().enumerate() {
             let follows = match &block {
                 // It stays there for the rest of the block, whose layers all

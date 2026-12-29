@@ -182,6 +182,9 @@ pub struct Layer {
     pub ffn_norm: &'static str,
     /// Each part is normed again before it joins the residual.
     pub twice: bool,
+    /// Its norms stand on the parts' outputs alone, before they join;
+    /// nothing norms the residual on the way in.
+    pub after: bool,
     /// Attention beside the feed-forward part: both read the one normed
     /// residual (`attn_norm`, which is also `ffn_norm`) and both join it,
     /// instead of the feed-forward part reading what attention left.
@@ -1677,11 +1680,14 @@ impl Look<'_> {
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };
         // A layer with both has a norm after its mixer too.
-        let after = !has("attn_norm.weight") && has("attn_output_norm.weight");
-        let (attn_norm, ffn_norm) = match (after, has("ffn_norm.weight")) {
-            (true, _) => ("attn_output_norm.weight", "layer_output_norm.weight"),
-            (false, true) => ("attn_norm.weight", "ffn_norm.weight"),
-            (false, false) => ("attn_norm.weight", "post_attention_norm.weight"),
+        let post = !has("attn_norm.weight") && has("attn_output_norm.weight");
+        // Norms on the parts' outputs alone, named for where they stand.
+        let after = !has("attn_norm.weight") && has("attn_post_norm.weight") && has("ffn_post_norm.weight");
+        let (attn_norm, ffn_norm) = match (post, after, has("ffn_norm.weight")) {
+            (true, _, _) => ("attn_output_norm.weight", "layer_output_norm.weight"),
+            (_, true, _) => ("attn_post_norm.weight", "ffn_post_norm.weight"),
+            (_, _, true) => ("attn_norm.weight", "ffn_norm.weight"),
+            _ => ("attn_norm.weight", "post_attention_norm.weight"),
         };
         // One norm and no second: attention and the feed-forward part
         // both read it and both join the residual.
@@ -1690,12 +1696,12 @@ impl Look<'_> {
             return Err(format!("blk.{l} runs its mixer beside its feed-forward part, which only attention does here"));
         }
         let (attn_norm, ffn_norm) = if beside { ("attn_norm.weight", "attn_norm.weight") } else { (attn_norm, ffn_norm) };
-        let twice = !after && has("ffn_norm.weight") && SECOND_NORMS.iter().all(|n| has(n));
+        let twice = !post && !after && has("ffn_norm.weight") && SECOND_NORMS.iter().all(|n| has(n));
         if twice && !self.facts.normed_twice {
             return Err(format!("{} norms its parts before and after they run, and no file of it has been compared: what else it does is not known here", self.m.arch));
         }
         let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
-        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, beside, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, after, beside, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     /// The units of block `l`'s experts with a gate when they lie end to end.

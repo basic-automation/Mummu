@@ -334,9 +334,9 @@ async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
     // The first is a name of the catalogue's.
     let names = ["olmoe-1b-7b-0125-instruct-q4km", "smol"];
     for name in names {
-        f.put(name, &model("smollm3", None));
+        f.put(name, &model("gemma3n", None));
     }
-    let why = "layers without rotary positions";
+    let why = "several residuals side by side";
     let (_, listed) = native("/api/models", None).await;
     let listed: Value = serde_json::from_str(&listed).expect("json");
     for (i, name) in names.into_iter().enumerate() {
