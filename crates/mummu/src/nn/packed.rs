@@ -745,10 +745,15 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
         });
     };
     let read: usize = parts.iter().zip(&at).map(|((r, _), at)| r.gate.iter().chain([&r.up]).map(|w| w.bytes() / w.out() * at.len()).sum::<usize>()).sum();
+    let prof = crate::prof::scope("packed.up");
     crate::flex::grain::raced(share(units, read), threads, first);
+    drop(prof);
+    let prof = crate::prof::scope("packed.round");
     let downs: Vec<Mat> = ranges.iter().map(|(r, c)| r.down.cols(c)).collect();
     let mids: Vec<RowInput<'_>> = ranges.iter().scan(0, |a, (_, c)| { *a += c.len(); Some(RowInput::new(&mid[*a - c.len()..*a])) }).collect();
     mids.iter().zip(&downs).for_each(|(m, d)| m.ready(d));
+    drop(prof);
+    let _s = crate::prof::scope("packed.down");
     let mut y = vec![0f32; out];
     let yp = y.as_mut_ptr() as usize;
     let second = |each: usize| {
