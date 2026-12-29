@@ -4,7 +4,8 @@
 //! scope's own time is its kernels'. The waits undo the backend's fusion across scopes: the synced
 //! total is larger than the real one, its shares are what to read.
 //!
-//! `prefill-profile <gguf> [cpu] [int] [alone] [tuned] <tokens>...`; `int`: the host may
+//! `prefill-profile <gguf> [cpu] [int] [alone] [tuned] [step] <tokens>...`; `step`: a decode step
+//! instead of prompts; `int`: the host may
 //! round activations, `alone`: without the integrated GPU's help, whatever auto picked.
 
 use std::time::Instant;
@@ -40,6 +41,34 @@ fn main() {
         let _ = y.into_data();
         (t.elapsed().as_secs_f64() * 1e3, queued)
     };
+    if a.iter().any(|s| s == "step") {
+        // After a prompt of 64: tokens one at a time, each fed the likeliest.
+        let steps = |n: usize| {
+            let mut c = m.new_cache();
+            let ids: Vec<u32> = (0..64u32).map(|i| 100 + (i * 37) % 5000).collect();
+            let _ = m.forward(&ids, 0, &mut c, &device).into_data();
+            let mut ms = Vec::with_capacity(n);
+            mummu::prof::reset();
+            for p in 0..n {
+                let t = Instant::now();
+                let _ = m.forward(&[200 + p as u32], 64 + p, &mut c, &device).into_data();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            ms
+        };
+        // The races of the kernels' cuts end first.
+        steps(256);
+        for _ in 0..3 {
+            let ms = steps(128);
+            println!("a token: {:.3} ms (min {:.3}, 9 in 10 below {:.3}), {:.0} tok/s", ms[64], ms[0], ms[115], 1e3 / ms[64]);
+        }
+        mummu::prof::set_enabled(true);
+        let ms = steps(128);
+        mummu::prof::set_enabled(false);
+        println!("a token with its parts timed: {:.3} ms (self time of 128, us)\n{}", ms[64], mummu::prof::folded());
+        return;
+    }
     let sizes: Vec<usize> = a[2..].iter().filter_map(|s| s.parse().ok()).collect();
     for &n in &sizes {
         prefill(n);
