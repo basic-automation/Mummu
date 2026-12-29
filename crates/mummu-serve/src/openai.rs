@@ -1,6 +1,9 @@
 //! OpenAI-compatible surface: `/v1/chat/completions` and `/v1/models`,
-//! served on the same listener as the Ollama shim and driving the same
-//! engine.
+//! driving the same engine as every other surface. Served on BOTH
+//! listeners — merged into the native router (`crate::router`) and into
+//! the Ollama shim's — so switching the shim off
+//! (`MUMMU_OLLAMA_ADDR=off`) removes only the ollama protocol, never
+//! `/v1/...` (roadmap M-517; it used to live on the shim alone).
 //!
 //! **Why this exists.** A client that calls itself an "Ollama" integration
 //! is not necessarily speaking the Ollama protocol. Traced live on
@@ -68,9 +71,9 @@ pub fn router() -> Router {
         // llama.cpp, Open WebUI's external reranker) posts.
         .route("/v1/rerank", post(crate::retrieval::rerank_endpoint))
         .route("/rerank", post(crate::retrieval::rerank_endpoint))
-        // Per-request visibility (see `crate::trace`). Served here as well as
-        // on the native API because this is the listener the public
-        // hostname reaches.
+        // Per-request visibility (see `crate::trace`). Rides this router
+        // onto both listeners, so it answers on whichever port a client
+        // already reaches.
         .route("/api/requests", get(requests))
         .route("/api/stats", get(stats))
 }

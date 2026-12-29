@@ -18,11 +18,20 @@ be converted to a mixture first. There is no dense path in mummu, and none may b
 | POST   | `/api/pull`   | `{"model": name}` — download, SSE progress frames |
 | POST   | `/api/chat`   | messages + options — SSE `delta`/`done` frames    |
 | POST   | `/api/unload` | drop the resident model (frees VRAM/RAM)          |
+| POST   | `/v1/chat/completions` | OpenAI-compatible chat (streaming or buffered, `tools`, `response_format`) |
+| GET    | `/v1/models`  | OpenAI-compatible model list                      |
+| POST   | `/v1/embeddings` | OpenAI-compatible embeddings                   |
+| POST   | `/v1/rerank`  | rerank documents against a query                  |
+
+The OpenAI routes are served on this port **and** on the shim port below,
+so switching the shim off removes only the ollama protocol — `/v1/...`
+stays reachable on Mummu's own port either way.
 
 ## Ollama-compatible shim
 
 A second listener (default `0.0.0.0:11435`, env `MUMMU_OLLAMA_ADDR`, `off`
-disables) speaks the Ollama HTTP protocol over the same engine, so Ollama
+disables the ollama protocol only — the OpenAI `/v1/...` routes stay on the
+main port) speaks the Ollama HTTP protocol over the same engine, so Ollama
 clients — open-webui, LangChain's Ollama integration, plain curl scripts —
 can use mummu without knowing it isn't ollama. Both surfaces share the
 resident model. Port 11435 (not 11434) so a real ollama on the same network
@@ -62,7 +71,8 @@ Every option is optional; `temperature: 0` is exact greedy. Roles are
 
 | Env                | Default        | What                                        |
 | ------------------ | -------------- | ------------------------------------------- |
-| `MUMMU_ADDR`       | `0.0.0.0:8095` | listen address                              |
+| `MUMMU_ADDR`       | `0.0.0.0:8095` | listen address (native API, UI, OpenAI `/v1/...`) |
+| `MUMMU_OLLAMA_ADDR` | `0.0.0.0:11435` | ollama shim listen address; `off` disables the shim only |
 | `MUMMU_MODELS_DIR` | `./models`     | model cache root (registry layout)          |
 | `MUMMU_BACKEND`    | unset (auto)   | `cuda` \| `wgpu` \| `cpu`; auto = wgpu probe |
 | `MUMMU_FORCE_CPU`  | unset          | `1` forces the CPU backend (wins over all)  |

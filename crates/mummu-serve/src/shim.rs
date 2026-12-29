@@ -49,6 +49,9 @@ use crate::{
 
 /// The shim's routes. Binding and serving them (and draining them on
 /// shutdown) belongs to `crate::serve_on`, which owns both listeners.
+/// The OpenAI routes merged in at the end are also merged into the
+/// native router, so this listener being off (`MUMMU_OLLAMA_ADDR=off`)
+/// removes only the ollama protocol (roadmap M-517).
 pub fn router() -> Router {
     Router::new()
         // `get` also answers HEAD (axum strips the body), which is what the
