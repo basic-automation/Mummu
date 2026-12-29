@@ -11314,9 +11314,13 @@
   a step, at 450 to 480 GB/s of a nominal 672 GB/s card, while llama.cpp's whole step took 2.32 and
   1.51 ms. Measurements of 25 Dec put the current expert kernels close to a plain read (590 GB/s
   cold), so little is likely left there; it stays a low-priority raced variant.
-- [ ] **Correct the description of #236.** It says auto times each change against the old form. That
+- [x] **Correct the description of #236.** It says auto times each change against the old form. That
   is wrong for two of them: the bounds checks are simply gone, and the one-workgroup router no
   longer exists as an option.
+  Done 2026-12-29: checked live — #236's body already reads "auto times the framed products
+  against separate launches and picks how many workgroups read a router; the bounds checks and
+  the one-workgroup router are gone without a race", so the correction had already been made;
+  nothing to amend.
 - [ ] **Let the recorded step check drafted words.** Checking 2 to 5 drafted tokens on the card
   should cost close to one step (against 1.2 to 1.8 steps on the processor), which was the reason to
   expect speculative decoding to pay there, above all for the 35B files (plan of 14 Dec 2026). So
