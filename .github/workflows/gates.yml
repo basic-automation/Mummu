@@ -1,0 +1,61 @@
+# Parity + budget gates (roadmap M-051). One harness, two legs:
+#
+#   hosted  every push/PR on a GitHub runner: the gates that need no weights
+#           and no card (committed-fixture parity, load gate, budget-harness
+#           guards). A correctness regression in those fails CI here.
+#   full    workflow_dispatch only, on a self-hosted runner labelled
+#           `mummu-gates`: hosted plus the real-weights parity leg and the
+#           OLMoE budget leg, so a budget regression fails there too. It is
+#           dispatch-only because the legs need ~30 GB free COMMIT, the
+#           OLMoE gguf and a llama-server on the box — no hosted runner
+#           holds that, and a scheduled job with no runner registered would
+#           only queue and fail noisily. Register the runner and set the
+#           repository variables MUMMU_OLMOE_GGUF_PATH / MUMMU_LLAMA_SERVER
+#           to the fixture paths on it; tools/gates.sh refuses by name if
+#           they are missing rather than skipping green.
+#
+# Both legs run tools/gates.sh, the same entry point a human runs locally.
+name: gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also run the real-weights parity + budget legs (self-hosted)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  hosted:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gates-hosted-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: gates-hosted
+      - name: Harness logic (stubbed cargo)
+        run: bash tools/gates-test.sh
+      - name: Hosted gates
+        run: bash tools/gates.sh hosted
+
+  full:
+    if: github.event_name == 'workflow_dispatch' && inputs.full
+    runs-on: [self-hosted, mummu-gates]
+    timeout-minutes: 180
+    env:
+      MUMMU_OLMOE_GGUF_PATH: ${{ vars.MUMMU_OLMOE_GGUF_PATH }}
+      MUMMU_LLAMA_SERVER: ${{ vars.MUMMU_LLAMA_SERVER }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Full gates (parity + budget, serialized)
+        run: bash tools/gates.sh full
