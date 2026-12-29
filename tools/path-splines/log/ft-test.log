@@ -1,0 +1,5 @@
+[mac-run] job 1227-120726-spline-moe-2067969; it runs on if this is stopped (--stop, --wait)
+layer-g20: 29531 neurons stay; before training: held-out KL 3.3465, same top token 27.0%; 14s
+layer-g20 step 1/3: KL 4.0809, layers' state 0.1635, 29.6s a step
+layer-g20: after 3 steps: held-out KL 3.1613, same top token 28.2%; 55s
+[mac-run 12:08:28] exit 0 after 61 s

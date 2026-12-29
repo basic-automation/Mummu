@@ -22,6 +22,7 @@ mummu-num = { workspace = true }
 burn = { workspace = true }
 
 [dev-dependencies]
+half = { workspace = true }
 tokenizers = { workspace = true }
 # The budget gates read logits back through `decode::argmax_id`, which is a
 # future under burn 0.22 - the gates are `#[tokio::test]`, the same idiom as

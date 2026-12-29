@@ -1817,6 +1817,11 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
     let r = p.way();
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
+    // A tool studying the layer may do the whole FFN in the model's place
+    // ([`super::watch::replacing`]); where it has no output, the model's runs.
+    if let Some(y) = super::watch::instead(p.layer, &xt) {
+        return y.reshape([b, t, e]);
+    }
     if WITHOUT_EXPERTS.get() {
         if let Some(r) = r.router() {
             drop(crate::nn::linear2(&r.linear, xt.clone()));
@@ -1833,6 +1838,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
                 (None, None) => unreachable!("a layer that follows has a choice"),
             }
     };
+    super::watch::see(p, &xt, || routing_of(&xt));
     match p.pool.run_step_whole(p.layer, &xt, &|| routing_of(&xt)) {
         Some((y, true)) => return p.pool.with_bias(p.layer, y).reshape([b, t, e]),
         Some((y, false)) => return with_always(p, xt, y, step).reshape([b, t, e]),

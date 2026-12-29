@@ -677,6 +677,14 @@ impl Graph {
         &self.host
     }
 
+    /// Its feed-forward layers in run order: each one's row in its pool and
+    /// how many experts that row routes among. For tools that study the
+    /// layers ([`super::watch`]); the nodes themselves stay the loaders'.
+    #[must_use]
+    pub fn expert_layers(&self) -> Vec<(usize, usize)> {
+        self.nodes.iter().filter_map(|n| n.block.routed().map(|p| (p.layer, p.way().n_experts))).collect()
+    }
+
     /// Some of its nodes run on another device than `device`.
     #[must_use]
     pub fn leaves(&self, device: &burn::tensor::Device) -> bool {

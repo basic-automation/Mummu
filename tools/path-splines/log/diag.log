@@ -1,0 +1,11 @@
+[mac-run] job 1227-120949-spline-moe-2080544; it runs on if this is stopped (--stop, --wait)
+all neurons through the thinned path: KL 0.0000, same top token 100.0%
+layer-g20 plain: KL 0.1303, same top token 84.3%
+layer-g20 heights: KL 3.3593, same top token 26.7%
+c-g20 plain: KL 2.9930, same top token 35.0%
+c-g20 heights: KL 15.0807, same top token 5.0%
+random-g20 plain: KL 3.5720, same top token 25.1%
+layer-g20 only in layer 0: KL 0.0045, same top token 97.3%
+layer-g20 only in layer 9: KL 0.0004, same top token 99.1%
+layer-g20 only in layer 17: KL 0.0059, same top token 97.0%
+[mac-run 12:10:54] exit 0 after 65 s
