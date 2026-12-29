@@ -8237,6 +8237,18 @@
   and `auto::accelerator` still reads it, but the note of 22 Dec 2026 found that only tests call
   that function. Delete both, or keep them for the first option that uses the card again. Removing
   public items is a breaking change of a published crate and needs a version bump.
+  - 2026-12-29 (M-429): checked against current main and every in-flight buildout item. Deleted:
+    `mummu/src/adapt.rs` (402 lines; only a server comment named it, reworded) and
+    `mummu_schedule::divide` with its `Device`/`Plan` types and tests (no caller outside its own
+    tests; placement is priced by `choices` and the joint solver). Kept, with reasons: `p2.rs` —
+    no longer dead, `watermark` reads its quantile and the server's guard feeds it; `mummu_mix::joint`
+    — scheduler stage 3 (M-040) was built on it and stage 4 builds next, deleting it would undo
+    that; `take_card`/`card_is_taken` — the flag is set by the disk loader and read by
+    `auto::accelerator`, and it guards the 2026-12-22 recording-invalidation crash, so it stays for
+    the first production option that uses the card again. Still open: the packed Q4 kernels — the
+    packed cluster is being rewritten by in-flight items, so which Q4 paths only tests use is not
+    provable until that lands. The deletions remove public items of published crates (`mummu`,
+    `mummu-schedule`) and ride the next version bump.
 - [ ] **One tuner entry point instead of two.** `auto::tune` (a sample plus int8 calibration, used
   for speech) and `auto::tune_graph` (a prompt plus placement, used for text) share one thread race
   and one knob search since #175, but remain two ways in. Next step: one entry with an optional

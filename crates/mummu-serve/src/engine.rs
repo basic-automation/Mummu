@@ -1449,7 +1449,7 @@ pub fn placement_json() -> serde_json::Value {
 ///
 /// # Why this exists as a separate loop
 ///
-/// [`mummu::adapt::Controller`] already adapts the device/host split, but it
+/// The placement adaptation already moves the device/host split, but it
 /// is fed **only when a generation completes** — it is a throughput
 /// optimizer, and its judgement is a comparison of `tokens_per_sec` against
 /// the best seen. That is the right shape for tuning and the WRONG shape for
