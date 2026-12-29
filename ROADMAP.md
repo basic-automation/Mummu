@@ -6262,7 +6262,12 @@
   would reach the log. A control with a deliberate bad read was queued on 25 December; without its
   line in the log the zero says nothing.
 - [ ] **The test of the threading deadlock (#153) was never confirmed to hang on the old code.** It
-  uses 64 concurrent callers. Low priority; run it once on the commit before.
+  uses 64 concurrent callers. Low priority; run it once on the commit before. (2026-12-29: the test
+  was strengthened so that run means something — 16 rounds of 64 callers on a dedicated 4-thread
+  pool, larger shape, 120 s watchdog turning a hang into a named failure; before, one round on the
+  global pool could slip past the steal that deadlocks. The run itself is still owed: check out
+  d988adf7 (the commit before the #153 fix ff477d34), adapt the test's call to that commit's
+  `gemm(w, &acts, &mut y)` signature, and confirm it hangs/fails there while passing on main.)
 - [ ] **A quiet check of the 20 ms patience in the thread-team fix (#214).** A worker leaves a team
   that had nothing new for 20 ms, instead of freezing. Paired runs of OLMoE and qwen2.5 writing with
   and without it, in fresh processes, were queued and have no recorded result.

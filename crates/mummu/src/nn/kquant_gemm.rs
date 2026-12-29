@@ -1105,14 +1105,37 @@ mod tests {
     fn concurrent_narrow_gemms_do_not_deadlock() {
         // Narrow output, many rows: the shared-panel path. Many concurrent
         // callers on the rayon pool (a MoE layer's experts) re-enter it on
-        // workers that are waiting inside another call.
+        // workers that are waiting inside another call. Before #153 the
+        // shared panels sat behind a plain `Mutex` held across the parallel
+        // loops: a worker waiting in its join could steal another caller,
+        // which then blocked on the lock that same worker held — a
+        // self-deadlock no other worker could break. Whether that steal
+        // happens is scheduling luck, so this runs many rounds on a small
+        // dedicated pool (few workers, far more callers than workers, each
+        // call long enough to wait in its join) to make the old shape hang
+        // rather than slip through, and under a watchdog so a hang is a
+        // named failure instead of a stuck suite. Confirming the hang on
+        // the pre-#153 code (d988adf7, adapting the call to that commit's
+        // `gemm(w, &acts, &mut y)` signature) is still owed; see ROADMAP.
         use rayon::prelude::*;
-        let (out, inp, m) = (16, 512, 512);
+        let (out, inp, m) = (16, 1024, 1024);
         let w = KQuantWeight::new(Kind::Q4K, out, inp, super::super::tests::blocks(Kind::Q4K, out, inp)).expect("blocks");
         let mut s = 9u64;
         let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
         let Some(one) = gemm(&w, &x, m, None) else { return };
-        let all: Vec<Vec<f32>> = (0..64).into_par_iter().map(|_| gemm(&w, &x, m, None).expect("ran above")).collect();
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("pool");
+            let all: Vec<Vec<f32>> = pool.install(|| {
+                (0..16)
+                    .flat_map(|_| (0..64).into_par_iter().map(|_| gemm(&w, &x, m, None).expect("ran above")).collect::<Vec<_>>())
+                    .collect()
+            });
+            let _ = done.send(all);
+        });
+        // On a deadlock the spawned pool is leaked; the panic ends the test
+        // and process exit reaps the stuck workers.
+        let all = wait.recv_timeout(std::time::Duration::from_secs(120)).expect("concurrent narrow gemms deadlocked (the #153 shape)");
         assert!(all.iter().all(|y| *y == one));
     }
 
