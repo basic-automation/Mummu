@@ -8172,7 +8172,7 @@
   experts. The user has to say whether the tower must be converted too. Kept outside the graph on
   purpose: preprocessing, interpolated positions, 2-D rotations from the image's own grid, and the
   2x2 merge, which is a reshape.
-- [ ] **Remove the last environment variables that choose an optimisation.** The rule is that no
+- [x] **Remove the last environment variables that choose an optimisation.** The rule is that no
   variable may change which kernel, chunk size or placement runs. Nine were removed on 18 Dec 2026
   (#139) and more with the placement work, but a search of main at 4d797cb8 still finds
   `MUMMU_PACKED_GEMV`, `MUMMU_KROWS`, `MUMMU_KSPLIT`, `MUMMU_L2_MIB`, `MUMMU_GDN_CHUNK`,
@@ -8182,6 +8182,18 @@
   debugging aids. Next step: for each one decide whether auto measures it, it is derived from the
   hardware, or it goes; then add the planned check in CI that fails when non-test code reads a
   variable to pick a kernel or variant.
+  Done 2026-12-29: every named variable is gone, and `MUMMU_BACKEND` with them. The decisions:
+  kill switches for paths that are simply on (`PACKED_GEMV`, and `FUSED_GDN`/`INSITU`, which were
+  comment-only) deleted; chunk and width numbers (`PREFILL_CHUNK` 1024, `DECODE_SLOTS` 8,
+  `HEAD_TOPK` 1024, GDN chunk 64 / sequential 4, `KROWS`/`KSPLIT` 4) are the constants they
+  defaulted to, with deriving or racing them left to the sub-items below; `HEAD_BOUND`'s override
+  gone (serve's programmatic opt-in stays); `QUANT` gone (the fit planner starts at full
+  precision and escalates to fit, as it already did past the variable's floor); `FORCE_CPU`/
+  `BACKEND` gone (the adapter probe and race decide). `crates/mummu/tests/env_policy.rs` is the
+  check: every `MUMMU_*` name in any crate's `src/` must be on its allowlist (deployment config,
+  debugging aids, test fixtures), so a new optimisation variable fails the suite. The converter's
+  own offline knobs (non-`MUMMU_` names in `convert/`) are outside this rule. Not built or run
+  here; release testing owns that.
   - [ ] **Automatic L2 cache size for the packed kernels.** The detected value is thrown away on
     purpose: `nn/packed_gemv.rs` still holds `.checked_mul(0).and(None::<u64>)`, so the prior for
     splitting a multiply runs blind unless `MUMMU_L2_MIB` is set. Plan of 11 Dec 2026: use the

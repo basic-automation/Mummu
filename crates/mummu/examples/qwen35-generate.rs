@@ -7,8 +7,8 @@
 //! ```
 //!
 //! Runs on the default device policy (GPU when an adapter is present;
-//! `MUMMU_FORCE_CPU=1` forces flex). Prints load time, resident policy, the
-//! streamed text, and tokens/s.
+//! `--cpu` anywhere in the arguments forces flex). Prints load time,
+//! resident policy, the streamed text, and tokens/s.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
@@ -19,18 +19,19 @@ use mummu::models::CausalLm;
 use mummu::quant::QuantPolicy;
 use mummu_num::f32_from_usize;
 
-/// The default GPU policy, overridable by `MUMMU_FORCE_CPU=1` — a 27B's
-/// float side alone (5 GB embedding) plus quantized linears outgrows a
-/// 16 GB card, so the big tiers need the CPU explicitly.
-fn use_gpu() -> bool {
-    let forced_cpu =
-        std::env::var("MUMMU_FORCE_CPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    !forced_cpu && mummu::backend::use_gpu()
+/// The default GPU policy, overridable by `--cpu` — a 27B's float side
+/// alone (5 GB embedding) plus quantized linears outgrows a 16 GB card, so
+/// the big tiers need the CPU explicitly.
+fn use_gpu(cpu: bool) -> bool {
+    !cpu && mummu::backend::use_gpu(cpu)
 }
 
 #[tokio::main]
 async fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let cpu = argv.iter().any(|a| a == "--cpu");
+    argv.retain(|a| a != "--cpu");
+    let mut args = argv.into_iter();
     let path = std::path::PathBuf::from(
         args.next()
             .expect("usage: qwen35-generate <gguf> <off|q8|q4> [max_tokens] [prompt…]"),
@@ -66,7 +67,7 @@ async fn main() {
 
     eprintln!(
         "[qwen35-generate] {policy:?} | {} | prompt {} tokens",
-        if use_gpu() {
+        if use_gpu(cpu) {
             "GPU (wgpu)"
         } else {
             "CPU (flex)"
@@ -76,7 +77,7 @@ async fn main() {
 
     // The device is a runtime value under burn 0.22, so the two arms differ by
     // which device they pass rather than by a backend type parameter.
-    let device = if use_gpu() {
+    let device = if use_gpu(cpu) {
         mummu::backend::gpu_device()
     } else {
         mummu::backend::cpu_device()

@@ -734,14 +734,10 @@ pub(crate) fn split_qkv(conv_out: Tensor<3>, cfg: &GatedDeltaNetConfig) -> (Tens
 /// of tokens. Decode (`t == 1`) is always sequential. The flex host takes
 /// neither: it runs `flex::gdn` over any span of one sequence.
 ///
-/// `MUMMU_GDN_CHUNK` (`0`/`off` disables chunking, an integer sets the
-/// chunk length) and `MUMMU_GDN_SEQ_MAX` (the longest sequential span)
-/// remain as debug overrides only.
+/// The constants are the measured plan; racing them per machine is the
+/// roadmap's chunk-sizes item.
 pub(crate) fn chunk_plan(t: usize) -> Option<usize> {
-    let (chunk, seq_max) = *debug_overrides();
-    let chunk = chunk.unwrap_or(Some(DEFAULT_CHUNK))?;
-    let seq_max = seq_max.unwrap_or(SEQ_MAX);
-    (t > seq_max.max(1)).then_some(chunk)
+    (t > SEQ_MAX.max(1)).then_some(DEFAULT_CHUNK)
 }
 
 /// Chunk length of the chunkwise-parallel prefill.
@@ -749,32 +745,6 @@ const DEFAULT_CHUNK: usize = 64;
 /// Longest span evaluated sequentially (launch arithmetic: even a partial
 /// chunk launches fewer kernels above it).
 const SEQ_MAX: usize = 4;
-
-/// The env debug overrides of [`chunk_plan`], read once per process:
-/// `(chunk, seq_max)`, where `chunk` is `None` when unset and `Some(None)`
-/// when chunking is switched off.
-fn debug_overrides() -> &'static (Option<Option<usize>>, Option<usize>) {
-    static O: std::sync::OnceLock<(Option<Option<usize>>, Option<usize>)> =
-        std::sync::OnceLock::new();
-    O.get_or_init(|| {
-        let chunk = std::env::var("MUMMU_GDN_CHUNK").ok().map(|v| {
-            let v = v.trim();
-            if v.eq_ignore_ascii_case("off") {
-                None
-            } else {
-                match v.parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(c) => Some(c),
-                    Err(_) => Some(DEFAULT_CHUNK),
-                }
-            }
-        });
-        let seq_max = std::env::var("MUMMU_GDN_SEQ_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        (chunk, seq_max)
-    })
-}
 
 /// The per-token inputs of the `DeltaNet` recurrence: `q`/`k`/`v` are
 /// `[b, hv, t, ds]` (already conv'd, `SiLU`'d, L2-normed and tiled),

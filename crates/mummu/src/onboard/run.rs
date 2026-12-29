@@ -1844,7 +1844,7 @@ impl Graph {
                 Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
                 _ => None,
             })?;
-            (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
+            (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()))
                 .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
         })
         .clone()
@@ -1966,7 +1966,7 @@ impl Graph {
             for s in sizes {
                 let ids = crate::spec::vocab_rank(&tag, vocab, s);
                 let w = pick(&ids);
-                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled() {
+                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) {
                     crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w)
                 } else {
                     w

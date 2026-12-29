@@ -9,8 +9,7 @@
 //!
 //! Configuration (env): `MUMMU_ADDR` (default `0.0.0.0:8095`),
 //! `MUMMU_OLLAMA_ADDR` (default `0.0.0.0:11435`; `off` disables),
-//! `MUMMU_MODELS_DIR` (default `./models`), `MUMMU_BACKEND`,
-//! `MUMMU_FORCE_CPU`.
+//! `MUMMU_MODELS_DIR` (default `./models`).
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 // Whether a loaded model may go to another thread is asked through all of its

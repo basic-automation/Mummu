@@ -40,9 +40,7 @@
 //! `models/qwen35.rs` holds the two to 1e-5 with the recurrence state
 //! carried across steps.
 //!
-//! `MUMMU_FUSED_GDN=0/off/false` restores the tensor path (the repo's
-//! standard downgrade contract); [`force_disable`] is the programmatic
-//! kill switch tests use.
+//! [`force_disable`] is the programmatic kill switch tests use.
 
 use super::elementwise::{self, simd};
 use mummu_num::f32_from_usize;

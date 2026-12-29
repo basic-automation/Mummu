@@ -56,16 +56,9 @@ pub(super) const SESSION_SPAN: Duration = Duration::from_secs(30);
 /// How long a cached batcher outlives its last session.
 pub(super) const KEEP_IDLE: Duration = Duration::from_secs(120);
 
-/// Sequences one batch decodes at once (`MUMMU_DECODE_SLOTS`, default 8).
+/// Sequences one batch decodes at once.
 fn max_slots() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("MUMMU_DECODE_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(8)
-    })
+    8
 }
 
 /// One generation for the thread.

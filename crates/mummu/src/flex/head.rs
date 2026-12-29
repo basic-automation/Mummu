@@ -36,12 +36,11 @@
 //! top-k prefilter selects only real values (a sentinel can enter the
 //! candidate list only when the sampler asks for more candidates than
 //! [`head_k`], where its softmax weight underflows to zero — the
-//! documented boundary: exact for greedy and for `top_k <= MUMMU_HEAD_TOPK`
+//! documented boundary: exact for greedy and for `top_k <= head_k()`
 //! sampling; larger sampler `top_k` truncates to the computed candidates).
 //! Anything that reads the FULL softmax (the parity harness's logprob
 //! legs) must keep the dense head: this path defaults OFF in the library
-//! and is switched on by serve ([`set_enabled`]), `MUMMU_HEAD_BOUND`
-//! overriding in both directions.
+//! and is switched on by serve ([`set_enabled`]).
 //!
 //! ## The hot set (P4.5)
 //!
@@ -96,40 +95,26 @@ pub const SENTINEL: f32 = -1.0e30;
 ///
 /// Default OFF in the library (the parity harness reads full-vocab
 /// logprobs, which sentinels would perturb); serve calls [`set_enabled`] at
-/// startup. `MUMMU_HEAD_BOUND=1/0` forces either way.
+/// startup. Whether auto should judge it per model is the roadmap's
+/// bounded-output-layer item.
 #[must_use]
 pub fn enabled() -> bool {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    let env = *ENV.get_or_init(|| match std::env::var("MUMMU_HEAD_BOUND") {
-        Err(_) => None,
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
-            Some(false)
-        }
-        Ok(_) => Some(true),
-    });
-    env.unwrap_or_else(|| SWITCH.load(std::sync::atomic::Ordering::Relaxed))
+    SWITCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Programmatic enablement (serve's startup call). The env wins over this.
+/// Programmatic enablement (serve's startup call).
 pub fn set_enabled(v: bool) {
     SWITCH.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// How many exact top logits the bounded head returns
-/// (`MUMMU_HEAD_TOPK`, default 1024 — `decode::sample_id`'s own candidate
-/// cap, so default sampling consults nothing the head did not compute).
+/// How many exact top logits the bounded head returns (1024 —
+/// `decode::sample_id`'s own candidate cap, so default sampling consults
+/// nothing the head did not compute).
 #[must_use]
 pub fn head_k() -> usize {
-    static K: OnceLock<usize> = OnceLock::new();
-    *K.get_or_init(|| {
-        std::env::var("MUMMU_HEAD_TOPK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&k| k >= 1)
-            .unwrap_or(1024)
-    })
+    1024
 }
 
 /// The per-request k override, 0 = none. Why it exists: the first live run

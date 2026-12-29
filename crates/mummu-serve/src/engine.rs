@@ -138,7 +138,7 @@ impl Drop for Wanted {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
     /// `burn::backend::Cuda` — only when built with the `cuda` feature AND
-    /// explicitly requested (`MUMMU_BACKEND=cuda`).
+    /// the adapter race picked it on this card.
     #[cfg(feature = "cuda")]
     Cuda,
     /// wgpu (Vulkan/DX12/Metal) — the parity-validated GPU stack.
@@ -161,44 +161,17 @@ pub enum BackendChoice {
     Cpu,
 }
 
-/// Backend policy: `MUMMU_BACKEND` = `cuda` | `wgpu`/`gpu` | `cpu` picks
-/// explicitly (a `cuda` request without the compiled feature falls back to
-/// auto with a warning); unset = auto (mummu's wgpu adapter probe, else
-/// CPU — unchanged host behavior). `MUMMU_FORCE_CPU=1` still wins.
+/// Backend policy: auto only — mummu's wgpu adapter probe, else CPU, and
+/// where CUDA is compiled the runtime its race picked on this card. No
+/// variable pins a backend: placement is measured, not configured.
 pub fn backend_choice() -> BackendChoice {
     #[cfg(test)]
     if let Some(backend) = crate::test_seams::backend() {
         return backend;
     }
-    let forced_cpu =
-        std::env::var("MUMMU_FORCE_CPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if forced_cpu {
-        return BackendChoice::Cpu;
-    }
-    match std::env::var("MUMMU_BACKEND").as_deref() {
-        #[cfg(feature = "cuda")]
-        Ok(s) if s.eq_ignore_ascii_case("cuda") => return BackendChoice::Cuda,
-        #[cfg(not(feature = "cuda"))]
-        Ok(s) if s.eq_ignore_ascii_case("cuda") => {
-            eprintln!(
-                "[mummu-serve] MUMMU_BACKEND=cuda but this binary was built \
-                 without the `cuda` feature — falling back to auto"
-            );
-        }
-        Ok(s) if s.eq_ignore_ascii_case("wgpu") || s.eq_ignore_ascii_case("gpu") => {
-            return BackendChoice::Wgpu;
-        }
-        Ok(s) if s.eq_ignore_ascii_case("cpu") => return BackendChoice::Cpu,
-        Ok(other) if !other.is_empty() => {
-            eprintln!("[mummu-serve] unknown MUMMU_BACKEND {other:?}, using auto");
-        }
-        _ => {}
-    }
     if !mummu::backend::use_gpu() {
         return BackendChoice::Cpu;
     }
-    // Auto: the runtime mummu's race picked (CUDA where compiled and
-    // faster on this card, else wgpu).
     #[cfg(feature = "cuda")]
     if mummu::backend::gpu_race().name == "cuda" {
         return BackendChoice::Cuda;
@@ -206,7 +179,7 @@ pub fn backend_choice() -> BackendChoice {
     BackendChoice::Wgpu
 }
 
-/// Human label for where generation runs, honoring the env overrides.
+/// Human label for where generation runs.
 #[must_use]
 pub fn device_label() -> &'static str {
     match backend_choice() {
@@ -599,7 +572,7 @@ fn load_any(
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
     // full-softmax consumers that need the dense head are the parity
-    // harness's, and it never sets this. `MUMMU_HEAD_BOUND=0` vetoes.
+    // harness's, and it never sets this.
     mummu::flex::head::set_enabled(true);
     let dir = spec.dir(models_root);
     let mut eot = None;
@@ -1603,8 +1576,8 @@ pub async fn hold_slot() -> mummu::cache::SlotLock<'static, Loaded> {
     SLOT.lock().await
 }
 
-/// Pick where and how `spec` runs: start from the global backend choice and
-/// the `MUMMU_QUANT` policy, escalate quantization until the model fits,
+/// Pick where and how `spec` runs: start from the global backend choice
+/// at full precision, escalate quantization until the model fits,
 /// then fall back to the CPU with the same escalation. Q4-on-wgpu is never
 /// planned (broken upstream kernel). Non-GGUF specs (and models whose
 /// loader ignores quantization) plan as the global backend at `Off` — the
@@ -1643,7 +1616,7 @@ fn plan_fit(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
 fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     use mummu::quant::QuantPolicy;
     let preferred = backend_choice();
-    let base_policy = QuantPolicy::from_env()?;
+    let base_policy = QuantPolicy::Off;
     let plan = |backend, policy| FitPlan {
         backend,
         policy,

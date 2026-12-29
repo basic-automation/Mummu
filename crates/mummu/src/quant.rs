@@ -138,9 +138,7 @@ mod tests {
     use burn::tensor::Distribution;
 
     #[test]
-    fn policy_env_parsing() {
-        // from_env reads the process env — test the string logic via the
-        // parse arms directly instead of mutating global state.
+    fn policy_schemes_and_eligibility() {
         assert_eq!(QuantPolicy::Off.scheme(), None);
         assert!(QuantPolicy::Q8.scheme().is_some());
         assert!(QuantPolicy::Q8.eligible(&[512, 512]));

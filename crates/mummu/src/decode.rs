@@ -503,8 +503,7 @@ pub fn best_allowed(logits: &[f32], allowed: impl Fn(u32) -> bool) -> Option<u32
     idx.into_iter().find(|&i| allowed(i))
 }
 
-/// Prompt tokens fed per prefill call (`MUMMU_PREFILL_CHUNK`; `0`/`off`
-/// disables chunking).
+/// Prompt tokens fed per prefill call.
 ///
 /// The default 1024 keeps the peak `SwiGLU` activation
 /// (`3 · chunk · intermediate · 4 B`) near 200 MiB on the 27B — the number
@@ -515,12 +514,7 @@ pub fn best_allowed(logits: &[f32], allowed: impl Fn(u32) -> bool) -> Option<u32
 /// its memory asks for it.
 #[must_use]
 pub fn prefill_chunk_len() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| match std::env::var("MUMMU_PREFILL_CHUNK") {
-        Ok(v) if v == "0" || v.eq_ignore_ascii_case("off") => usize::MAX,
-        Ok(v) => v.parse::<usize>().ok().filter(|&c| c >= 1).unwrap_or(1024),
-        Err(_) => 1024,
-    })
+    1024
 }
 
 /// A caller's standing request to stop a generation it no longer wants.

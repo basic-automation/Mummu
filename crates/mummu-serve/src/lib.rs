@@ -33,9 +33,8 @@
 //! Configuration is the *caller's* job — addresses are arguments here, not
 //! environment reads, so the binary and the desktop shell can default
 //! differently (`0.0.0.0` in a container, loopback on a desktop) without one
-//! silently overriding the other. `MUMMU_MODELS_DIR` and the engine's own
-//! `MUMMU_BACKEND` / `MUMMU_FORCE_CPU` / fit-planner variables stay where
-//! they were, read at the point of use.
+//! silently overriding the other. `MUMMU_MODELS_DIR` stays where it was,
+//! read at the point of use.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 // Whether a loaded model may go to another thread is asked through all of its

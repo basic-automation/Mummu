@@ -86,8 +86,7 @@ fn widest_piece() -> usize {
 
 /// Every piece wider than a plan is made for, the widest first.
 fn wider_pieces() -> impl Iterator<Item = usize> {
-    let set = std::env::var_os("MUMMU_PREFILL_CHUNK").is_some();
-    crate::flex::switches::DEVICE_BATCH_STEPS.into_iter().rev().filter(move |p| !set && (widest_piece() + 1..=IDLE_CTX).contains(p))
+    crate::flex::switches::DEVICE_BATCH_STEPS.into_iter().rev().filter(move |p| (widest_piece() + 1..=IDLE_CTX).contains(p))
 }
 
 /// Share of the card nothing plans on: other programs' growth and the

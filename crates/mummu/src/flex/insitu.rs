@@ -24,8 +24,7 @@
 //! roofline while the live ratio stays under ~0.4.
 //!
 //! Overhead: one `Instant::now` pair and one mutex insert per projection
-//! call (~microseconds against multi-ms calls). `MUMMU_INSITU=0` turns
-//! recording off entirely.
+//! call (~microseconds against multi-ms calls).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
