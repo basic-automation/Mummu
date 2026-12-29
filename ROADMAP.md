@@ -11508,6 +11508,13 @@
   card path without the neighbouring norm and sum inside. This concerns Kokoro, Whisper, MiniLM and
   bf16 text models such as Qwen3.5 2B. Done means that a token of such a model shows the same launch
   count per layer as a Q4_K one, and the card tests cover the mix.
+  - 2026-12-29: the framed kernels now read f16, bf16 and f32 experts in their own bits (blocks of
+    32 values, the float buffer seen as words, no second copy) and gateless experts with their bias
+    and exact GELU inside the same two launches, norm and residual included; a beside expert may be
+    gateless too. Widths not a multiple of 32 still take the older path. The card test
+    `gpu_framed_packed_rows_answer_as_their_values` now covers every type mix gated and gateless and
+    counts two launches a layer; written, not run (testing before release), so the item stays open
+    until it passes on a card and a real f16/gateless model shows the launch count.
 - [ ] **Speed of every stored type and width on the card.** A table exists for the Mac's processor
   and rough numbers for x86 and the card. Measure f32, f16, bf16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K and
   Q6_K at small and large expert widths on a quiet card, then write what is missing, largest loss

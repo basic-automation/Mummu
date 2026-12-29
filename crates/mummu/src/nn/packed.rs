@@ -1503,15 +1503,22 @@ pub(crate) mod tests {
         norm.gamma = burn::module::Param::from_tensor(Tensor::<1>::from_data(TensorData::new(gamma.clone(), [HIDDEN]), &gpu));
         let rms = (x.iter().map(|v| v * v).sum::<f32>() / HIDDEN as f32 + 1e-5).sqrt();
         let normed: Vec<f32> = x.iter().zip(&gamma).map(|(x, g)| x / rms * g).collect();
-        for (i, mix) in mixes().into_iter().filter(|m| m.iter().all(|s| matches!(s, Stored::Blocks(_)))).enumerate() {
-            let act = if i % 2 == 0 { Activation::Silu } else { Activation::GeluTanh };
-            let mut c = Case::new(mix, true, act);
+        // Every mix of types, gated and gateless: f16, bf16 and f32 experts
+        // and experts without a gate take the same two launches as blocks.
+        for (i, mix) in mixes().into_iter().enumerate() {
+            for (gated, act) in [(true, if i % 2 == 0 { Activation::Silu } else { Activation::GeluTanh }), (false, Activation::Gelu), (false, Activation::GeluTanh)] {
+            let mut c = Case::new(mix, gated, act);
             let all: Vec<usize> = (0..WIDTHS.len()).collect();
             let bank = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(c.row.take().unwrap()), &all, &gpu).expect("lands"));
             // Another row of one expert, its types the other way round.
-            let mut other = Case::of([mix[2], mix[0], mix[1]], true, act, &[90]);
+            let mut other = Case::of([mix[2], mix[0], mix[1]], gated, act, &[90]);
             let beside = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(other.row.take().unwrap()), &[0], &gpu).expect("lands"));
-            assert!(bank.frames());
+            assert!(bank.frames() && beside.frames());
+            // The same two launches a Q4_K layer takes: units, then sums.
+            let route = packed_gpu::route_of(&[(0, &((vec![0i32], vec![1f32])))], 1, &gpu);
+            let before = framed_gpu::launched();
+            drop(values(bank.framed(Some(Choice::Made(&route)), Some(&*beside), row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) })));
+            assert_eq!(framed_gpu::launched() - before, 2, "{mix:?} gated {gated}: launches a layer");
             let (one, whole) = (([0i32].to_vec(), vec![1f32]), choices(1));
             let ones = Routing { tokens: 1, per_expert: vec![one.clone(); WIDTHS.len()] };
             let more = other.want(&normed, &Routing { tokens: 1, per_expert: vec![one] });
@@ -1527,12 +1534,13 @@ pub(crate) mod tests {
                         for made in [Some(Choice::Made(&route)), None].into_iter().take(if j == whole.len() { 2 } else { 1 }) {
                             let got = values(bank.framed(made, with, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
                             let d = apart(&got, &want);
-                            assert!(d < 1e-4, "{mix:?} {act:?} {c3:?}, choice {j}, chosen {}, beside {}: {d:.2e}", made.is_some(), with.is_some());
+                            assert!(d < 1e-4, "{mix:?} gated {gated} {act:?} {c3:?}, choice {j}, chosen {}, beside {}: {d:.2e}", made.is_some(), with.is_some());
                         }
                     }
                 }
             }
             framed_gpu::pin(None);
+            }
         }
     }
 

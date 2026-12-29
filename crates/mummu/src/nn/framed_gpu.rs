@@ -62,6 +62,14 @@ const SIGMOID: u32 = 64;
 const TWO: u32 = 128;
 /// The first run's units are weighed by the choice of their owners.
 const OWNED: u32 = 256;
+/// The first run has no gate: `act(up + bias)`, the bias where [`BIAS`].
+const GATELESS: u32 = 512;
+/// The second run has no gate.
+const GATELESS2: u32 = 1024;
+/// The second run's units have a bias of their own.
+const BIAS2: u32 = 2048;
+/// `act` is exact (erf) GELU, not SiLU or the tanh approximation.
+const EXACT: u32 = 4096;
 
 /// What `act` adds to [`PAIR`]; `None`: no kernel here has it.
 const fn gate_bits(act: Activation) -> Option<u32> {
@@ -76,6 +84,27 @@ const fn gate_bits(act: Activation) -> Option<u32> {
 #[must_use]
 pub const fn gated(act: Activation) -> bool {
     gate_bits(act).is_some()
+}
+
+/// What a run of units with `act` adds, gated or not; `None`: no kernel
+/// here has it. Without a gate the activation stands alone, so exact GELU
+/// (Whisper, MiniLM) has one too.
+const fn units_bits(act: Activation, gated: bool) -> Option<u32> {
+    if gated {
+        return gate_bits(act);
+    }
+    match act {
+        Activation::Silu => Some(0),
+        Activation::GeluTanh => Some(TANH),
+        Activation::Gelu => Some(EXACT),
+        _ => None,
+    }
+}
+
+/// Do the units of a run with `act`, gated or not, run framed?
+#[must_use]
+pub const fn units_fit(act: Activation, gated: bool) -> bool {
+    units_bits(act, gated).is_some()
 }
 
 thread_local! {
@@ -356,34 +385,47 @@ fn chosen(choice: super::Choice<'_>, x: &Tensor<2>, norm: Option<&RmsNorm>) -> T
     ))
 }
 
-/// Units end to end: gate, up and down.
-pub type Units<'a> = [&'a GpuWeight; 3];
+/// Units end to end: gate (where the experts have one), up and down.
+pub type Units = (Option<GpuWeight>, GpuWeight, GpuWeight);
 
 /// `plus + Σ weight · expert(n)` for a decode row `x [1, in]`, `n = norm(x)`,
 /// over experts that lie end to end: every unit of `first`, those of an
 /// expert by the weight `choice` gives it (its lanes' owners beside it;
-/// `None`: one each), and every unit of `beside` as it is. Two launches, the
-/// units and their sum, behind the choice's own.
+/// `None`: one each), and every unit of `beside` as it is. `bias`: each
+/// run's unit bias `[1, units]`, added before the activation where a run
+/// has no gate. Two launches, the units and their sum, behind the choice's
+/// own.
 ///
 /// # Panics
-/// No kernel here has `act` ([`gated`]), or more than one row.
+/// No kernel here has `act` for these runs ([`units_fit`]), or more than
+/// one row.
 #[must_use]
-pub fn units(first: Units<'_>, choice: Option<(super::Choice<'_>, &Tensor<2, burn::tensor::Int>)>, beside: Option<Units<'_>>, act: Activation, x: Tensor<2>, around: Around<'_>) -> Tensor<2> {
+pub fn units(first: Units, choice: Option<(super::Choice<'_>, &Tensor<2, burn::tensor::Int>)>, beside: Option<Units>, bias: [Option<Tensor<2>>; 2], act: Activation, x: Tensor<2>, around: Around<'_>) -> Tensor<2> {
     assert!(x.dims()[0] == 1, "one decode row");
     let x = x.cast(FloatDType::F32);
-    let bits = gate_bits(act).expect("a gate with a kernel");
-    let ([g, u, d], b) = (first.map(GpuWeight::parts), beside.map(|b| b.map(GpuWeight::parts)));
+    let bits = units_bits(act, first.0.is_some()).expect("units with a kernel");
+    // A gateless run's gate place holds its up again, unread.
+    let parts = |run: &Units| {
+        let (u, d) = (run.1.parts(), run.2.parts());
+        [run.0.as_ref().map_or_else(|| u.clone(), GpuWeight::parts), u, d]
+    };
+    let ([g, u, d], b) = (parts(&first), beside.as_ref().map(parts));
     let [g2, u2, d2] = b.clone().unwrap_or_else(|| [g.clone(), u.clone(), d.clone()]);
-    let outs = [g.2, if b.is_some() { g2.2 } else { 0 }];
+    let outs = [u.2, if b.is_some() { u2.2 } else { 0 }];
     let k = choice.map_or(0, |c| c.0.k());
     let route = choice.map(|(c, _)| chosen(c, &x, around.norm));
     let (gamma, eps) = gamma_of(around.norm, x.dims()[1]).unzip();
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
     let two = u32::from(b.is_some()) * TWO;
+    let gateless = u32::from(first.0.is_none()) * GATELESS | u32::from(beside.is_some_and(|run| run.0.is_none())) * GATELESS2;
+    let biased = u32::from(bias[0].is_some()) * BIAS | u32::from(bias[1].is_some()) * BIAS2;
+    let [bias, bias2] = bias.map(|b| b.map_or_else(|| x.clone(), |b| b.cast(FloatDType::F32)));
     let mid = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_units(
         x.clone().into_dispatch(),
         gamma.into_dispatch(),
         route.unwrap_or_else(|| x.clone()).into_dispatch(),
+        bias.into_dispatch(),
+        bias2.into_dispatch(),
         g.0.clone().into_dispatch(),
         u.0.into_dispatch(),
         g2.0.into_dispatch(),
@@ -391,7 +433,7 @@ pub fn units(first: Units<'_>, choice: Option<(super::Choice<'_>, &Tensor<2, bur
         choice.map_or(g.0, |c| c.1.clone()).into_dispatch(),
         eps.unwrap_or(0.0),
         [g.1, u.1, g2.1, u2.1],
-        has | bits | two | u32::from(k > 0) * OWNED,
+        has | bits | two | gateless | biased | u32::from(k > 0) * OWNED,
         outs,
         k,
     ));
@@ -552,6 +594,8 @@ pub trait FramedGpuOps: Backend {
         x: FloatTensor<Self>,
         gamma: FloatTensor<Self>,
         route: FloatTensor<Self>,
+        bias: FloatTensor<Self>,
+        bias2: FloatTensor<Self>,
         g: IntTensor<Self>,
         u: IntTensor<Self>,
         g2: IntTensor<Self>,
@@ -583,7 +627,7 @@ pub trait FramedGpuOps: Backend {
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
-    use super::{BIAS, FramedGpuOps, NORM, OWNED, PAIR, PLUS, SCALE, SIGMOID, TANH, TWO};
+    use super::{BIAS, BIAS2, EXACT, FramedGpuOps, GATELESS, GATELESS2, NORM, OWNED, PAIR, PLUS, SCALE, SIGMOID, TANH, TWO};
     use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self, Cold, Like};
@@ -629,6 +673,18 @@ mod cube_impl {
             raw[at + 3] = w[blk + 2 + 2 * n];
             raw[at + 4] = w[blk + 21 + t];
             raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
+        } else if comptime!(code >= 6) {
+            // Stored floats, 32 to a block: a lane's four values, f32 a word
+            // each, f16 and bf16 two to a word.
+            if comptime!(code == 8) {
+                #[unroll]
+                for i in 0..4usize {
+                    raw[at + i] = w[blk + 4 * t + i];
+                }
+            } else {
+                raw[at] = w[blk + 2 * t];
+                raw[at + 1] = w[blk + 2 * t + 1];
+            }
         } else {
             raw[at + 4] = flat(w, blk, t, code);
         }
@@ -673,6 +729,26 @@ mod cube_impl {
     /// run's sums, not to each value.
     #[cube]
     fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
+        if comptime!(code >= 6) {
+            // Stored floats: the values themselves, widened exact.
+            let mut acc = 0.0f32;
+            #[unroll]
+            for i in 0..4usize {
+                let mut v = 0.0f32;
+                if comptime!(code == 8) {
+                    v = f32::reinterpret(raw[at + i]);
+                } else {
+                    let bits = (raw[at + i / 2] >> comptime!((16 * (i % 2)) as u32)) & 0xFFFF;
+                    if comptime!(code == 7) {
+                        v = f32::reinterpret(bits << 16);
+                    } else {
+                        v = f32::cast_from(f16::reinterpret(u16::cast_from(bits)));
+                    }
+                }
+                acc += v * xs[x_at + i];
+            }
+            return acc;
+        }
         let d = f32::reinterpret(raw[at]);
         let q = raw[at + 4];
         let runs = comptime!(if code >= 3 { 1usize } else { 2usize });
@@ -966,11 +1042,18 @@ mod cube_impl {
         }
     }
 
-    /// The gate's activation.
+    /// The gate's activation; without a gate it stands alone, exact GELU
+    /// included (erf by Abramowitz and Stegun 7.1.26, good to 1.5e-7).
     #[cube]
     fn act(y: f32, #[comptime] has: u32) -> f32 {
         let mut a = 0.0f32;
-        if comptime!(has & TANH != 0) {
+        if comptime!(has & EXACT != 0) {
+            let z = y * core::f32::consts::FRAC_1_SQRT_2;
+            let t = 1.0f32 / (1.0f32 + 0.327_591_1f32 * f32::abs(z));
+            let p = t * (0.254_829_6f32 + t * (-0.284_496_7f32 + t * (1.421_413_7f32 + t * (-1.453_152_0f32 + t * 1.061_405_4f32))));
+            let e = 1.0f32 - p * f32::exp(-z * z);
+            a = 0.5f32 * y * (1.0f32 + select(z < 0.0f32, -e, e));
+        } else if comptime!(has & TANH != 0) {
             a = 0.5f32 * y * (1.0f32 + f32::tanh((y + y * y * y * 0.044_715f32) * GELU_TANH));
         } else {
             a = y / (1.0f32 + f32::exp(-y));
@@ -1051,6 +1134,8 @@ mod cube_impl {
         x: &Tensor<Vector<f32, N>>,
         gamma: &Tensor<Vector<f32, N>>,
         route: &Tensor<f32>,
+        bias: &Tensor<f32>,
+        bias2: &Tensor<f32>,
         out: &mut Tensor<f32>,
         eps: f32,
         na: u32,
@@ -1088,14 +1173,23 @@ mod cube_impl {
                     }
                 }
             }
-            // The units of an expert that is off are not read.
+            // The units of an expert that is off are not read. Without a
+            // gate only `up` runs, into `acc[0]`.
             if weight != 0.0f32 {
                 if comptime!(has & TWO != 0) {
                     if row < na {
-                        pair::<N>(g, u, x, gamma, row, inp, (pg, pu), &mut acc, &mut sq, comptime!([codes[0], codes[1]]), true, unroll, norm);
+                        if comptime!(has & GATELESS != 0) {
+                            pair::<N>(u, u, x, gamma, row, inp, (pu, pu), &mut acc, &mut sq, comptime!([codes[1], codes[1]]), false, unroll, norm);
+                        } else {
+                            pair::<N>(g, u, x, gamma, row, inp, (pg, pu), &mut acc, &mut sq, comptime!([codes[0], codes[1]]), true, unroll, norm);
+                        }
+                    } else if comptime!(has & GATELESS2 != 0) {
+                        pair::<N>(u2, u2, x, gamma, row - na, inp, (pu2, pu2), &mut acc, &mut sq, comptime!([codes[3], codes[3]]), false, unroll, norm);
                     } else {
                         pair::<N>(g2, u2, x, gamma, row - na, inp, (pg2, pu2), &mut acc, &mut sq, comptime!([codes[2], codes[3]]), true, unroll, norm);
                     }
+                } else if comptime!(has & GATELESS != 0) {
+                    pair::<N>(u, u, x, gamma, row, inp, (pu, pu), &mut acc, &mut sq, comptime!([codes[1], codes[1]]), false, unroll, norm);
                 } else {
                     pair::<N>(g, u, x, gamma, row, inp, (pg, pu), &mut acc, &mut sq, comptime!([codes[0], codes[1]]), true, unroll, norm);
                 }
@@ -1110,7 +1204,19 @@ mod cube_impl {
             if UNIT_POS_X == 0 {
                 let mut answer = 0.0f32;
                 if weight != 0.0f32 {
-                    answer = act(y, has) * up * weight;
+                    if comptime!(has & GATELESS != 0) && row < na {
+                        if comptime!(has & BIAS != 0) {
+                            y += bias[row];
+                        }
+                        answer = act(y, has) * weight;
+                    } else if comptime!(has & GATELESS2 != 0) && row >= na {
+                        if comptime!(has & BIAS2 != 0) {
+                            y += bias2[row - na];
+                        }
+                        answer = act(y, has) * weight;
+                    } else {
+                        answer = act(y, has) * up * weight;
+                    }
                 }
                 out[row] = answer;
             }
@@ -1752,6 +1858,12 @@ mod cube_impl {
                         long(&aux[0], 2 * k as usize, "choice");
                         long(&aux[1], na.div_ceil(32), "owners");
                     }
+                    if has & BIAS != 0 {
+                        long(&aux[2], na, "unit bias");
+                    }
+                    if has & BIAS2 != 0 {
+                        long(&aux[3], nb, "unit bias");
+                    }
                 }
                 Kind::Sums { na } => {
                     let na = na as usize;
@@ -1911,6 +2023,8 @@ mod cube_impl {
                             arg(x),
                             arg(gamma),
                             arg(&aux[0]),
+                            arg(&aux[2]),
+                            arg(&aux[3]),
                             arg(&outs[0]),
                             *eps,
                             na,
@@ -2005,7 +2119,7 @@ mod cube_impl {
                 Kind::Heads => ("framed-heads-v7", 0),
                 Kind::Conv => ("framed-conv-v7", self.outs[1].meta.shape()[2]),
                 Kind::Experts { k } => ("framed-experts-v7", k as usize),
-                Kind::Units { k, .. } => ("framed-units-v1", k as usize),
+                Kind::Units { k, .. } => ("framed-units-v2", k as usize),
                 Kind::Sums { .. } => ("framed-sums-v1", 0),
                 Kind::Route { k, .. } => ("framed-route-v7", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
@@ -2233,6 +2347,8 @@ mod cube_impl {
             x: FloatTensor<Self>,
             gamma: FloatTensor<Self>,
             route: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            bias2: FloatTensor<Self>,
             g: IntTensor<Self>,
             u: IntTensor<Self>,
             g2: IntTensor<Self>,
@@ -2244,13 +2360,13 @@ mod cube_impl {
             outs: [usize; 2],
             k: usize,
         ) -> FloatTensor<Self> {
-            let [x, gamma, route] = [x, gamma, route].map(into_contiguous);
+            let [x, gamma, route, bias, bias2] = [x, gamma, route, bias, bias2].map(into_contiguous);
             // What stands in for it where nothing is chosen is a weight.
             let owner = if has & OWNED != 0 { into_contiguous(owner) } else { owner };
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, outs.iter().sum()]));
             let small = |n: usize| u32::try_from(n).expect("a size fits u32");
             let kind = Kind::Units { k: small(k), na: small(outs[0]) };
-            Launch { kind, x, gamma, w: vec![g, u, g2, u2], aux: vec![route, owner], outs: vec![out.clone()], eps, codes, has }.go();
+            Launch { kind, x, gamma, w: vec![g, u, g2, u2], aux: vec![route, owner, bias, bias2], outs: vec![out.clone()], eps, codes, has }.go();
             out
         }
 
@@ -2347,9 +2463,9 @@ mod fusion_impl {
                     vec![B1::framed_experts(x, w, w2, route, beside, eps, codes, has, out, k)]
                 }
                 Kind::Units { eps, codes, has, outs, k } => {
-                    let [x, gamma, route] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
-                    let [g, u, g2, u2, owner] = [3, 4, 5, 6, 7].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
-                    vec![B1::framed_units(x, gamma, route, g, u, g2, u2, owner, eps, codes, has, outs, k)]
+                    let [x, gamma, route, bias, bias2] = [0, 1, 2, 3, 4].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
+                    let [g, u, g2, u2, owner] = [5, 6, 7, 8, 9].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
+                    vec![B1::framed_units(x, gamma, route, bias, bias2, g, u, g2, u2, owner, eps, codes, has, outs, k)]
                 }
                 Kind::Sums { codes, has, out, split } => {
                     let [x, plus] = [0, 1].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
@@ -2446,6 +2562,8 @@ mod fusion_impl {
             x: FloatTensor<Self>,
             gamma: FloatTensor<Self>,
             route: FloatTensor<Self>,
+            bias: FloatTensor<Self>,
+            bias2: FloatTensor<Self>,
             g: IntTensor<Self>,
             u: IntTensor<Self>,
             g2: IntTensor<Self>,
@@ -2458,7 +2576,7 @@ mod fusion_impl {
             k: usize,
         ) -> FloatTensor<Self> {
             let client = x.client.clone();
-            let ins = [x.into_ir(), gamma.into_ir(), route.into_ir(), g.into_ir(), u.into_ir(), g2.into_ir(), u2.into_ir(), owner.into_ir()];
+            let ins = [x.into_ir(), gamma.into_ir(), route.into_ir(), bias.into_ir(), bias2.into_ir(), g.into_ir(), u.into_ir(), g2.into_ir(), u2.into_ir(), owner.into_ir()];
             let [y] = register::<B, 1>(&client, "mummu_framed_units", Kind::Units { eps, codes, has, outs, k }, &ins, [Shape::new([1, outs.iter().sum()])]);
             y
         }
