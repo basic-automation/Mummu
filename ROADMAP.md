@@ -9774,9 +9774,15 @@
   over up to four rounds, placement on a busy PC, a message during the timing, tuning on a quiet PC
   and a chat interrupting it. It first asked the wrong port, then other jobs kept the PC busy; the
   first half passed on b4bc1b1. Repeat on current main, at most 30 minutes, with the whole card.
-- [ ] **A supervisor for the server.** After a card fault the server exits so that something
+- [x] **A supervisor for the server.** After a card fault the server exits so that something
   restarts it. Under a plain start nothing does, so every request fails from then on. Document it,
-  ship a service file, or restart inside.
+  ship a service file, or restart inside. Done 2026-12-29, all three: the binary supervises
+  itself (plain start re-runs as a marked child; an exit-75 restart starts a clean process, any
+  other exit passes through unchanged for an outer supervisor, three rapid restart exits in a
+  row give up visibly instead of spinning, stop signals aimed at the supervisor are forwarded
+  to the child on Unix), `deploy/mummu-serve.service` ships the systemd unit, and the README
+  says so. Tests written, not run (testing before release); a real card-fault restart under a
+  plain start is release testing.
 - [ ] **First sentence after an update is slow once.** Changed kernels are compiled and raced again
   after every update, a user sees that once. #264 can carry a card's compiled kernels with a tune;
   making them part of a release is not done.
