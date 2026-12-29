@@ -40,6 +40,16 @@ pub fn gpu_device() -> burn::tensor::Device {
 /// request: measured 1.5-3 s of time to first token on CUDA for a new
 /// length, every process. With it the compile happens once per machine and
 /// driver. Keeps an application's own earlier `CubeClRuntimeConfig::set`.
+///
+/// The cache itself — compiled kernels and autotune picks, one environment
+/// database — lives under Mummu's own cache folder
+/// ([`crate::persist::dir`]`/cubecl`), not where `CubeCL` would put it by
+/// default: under the outermost cargo project above the working directory,
+/// else the user's cache folder, so a server started from another folder
+/// compiled everything again. Only the default is replaced: a path named in
+/// the discovered file (the container image pins one beside its models)
+/// keeps its say, and test builds keep the shared project cache, since
+/// their own cache folder is a per-process temporary one.
 pub fn configure_runtime() {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
     {
@@ -47,8 +57,12 @@ pub fn configure_runtime() {
         ONCE.call_once(|| {
             use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
             use cubecl_runtime::config::autotune::AutotuneLevel;
+            use cubecl_runtime::config::cache::CacheConfig;
             let mut c = CubeClRuntimeConfig::from_current_dir().override_from_env();
             c.compilation.cache = true;
+            if let Some(root) = kernel_cache_root(&c.environment.path, &crate::persist::dir(), crate::persist::isolated()) {
+                c.environment.path = CacheConfig::Directory(root);
+            }
             // At `Balanced` the tuner files its picks by size class (powers
             // of two), so a new sentence or prompt length reuses the pick of
             // its class. It also bounds each race by the device's peak rate,
@@ -73,6 +87,22 @@ pub fn configure_runtime() {
             }
         });
     }
+}
+
+/// Where the compiled kernels and autotune picks go instead of `CubeCL`'s
+/// default root, or `None` to leave the configured path alone: only the
+/// default (`target`, resolved from the working directory) is replaced, by
+/// `cubecl` under Mummu's cache folder, and never in a test build, whose
+/// cache folder is temporary. The root is made absolute, so a cache folder
+/// named relative to one working directory does not move with the next.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
+fn kernel_cache_root(configured: &cubecl_runtime::config::cache::CacheConfig, cache: &std::path::Path, isolated: bool) -> Option<std::path::PathBuf> {
+    use cubecl_runtime::config::cache::CacheConfig;
+    if isolated || !matches!(configured, CacheConfig::Target) {
+        return None;
+    }
+    let root = cache.join("cubecl");
+    Some(if root.is_absolute() { root.clone() } else { std::path::absolute(&root).unwrap_or(root) })
 }
 
 /// The wgpu (Vulkan / DX12 / Metal) device — every GPU vendor and platform.
@@ -2054,6 +2084,27 @@ mod tests {
         let class = |x| cubecl_runtime::tune::anchor(x, None, None, None);
         assert_eq!((class(33), class(47), class(64)), (64, 64, 64));
         assert!(matches!(CubeClRuntimeConfig::get().autotune.level, AutotuneLevel::Full));
+    }
+
+    /// The kernels live under Mummu's cache folder wherever the process was
+    /// started from; a path somebody named, and a test build's temporary
+    /// cache, are left alone.
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
+    fn kernels_live_in_mummus_cache_folder_not_under_the_working_directory() {
+        use cubecl_runtime::config::cache::CacheConfig;
+        use std::path::Path;
+        let cache = std::env::temp_dir().join("mummu-cache-test");
+        assert_eq!(kernel_cache_root(&CacheConfig::Target, &cache, false), Some(cache.join("cubecl")));
+        // Named in the discovered file: the container's pin beside its models.
+        assert_eq!(kernel_cache_root(&CacheConfig::Directory("/models/.cubecl-cache".into()), &cache, false), None);
+        assert_eq!(kernel_cache_root(&CacheConfig::Local, &cache, false), None);
+        assert_eq!(kernel_cache_root(&CacheConfig::Global, &cache, false), None);
+        // A test build's cache folder is per-process: kernels stay shared.
+        assert_eq!(kernel_cache_root(&CacheConfig::Target, &cache, true), None);
+        // A relative cache folder is anchored where the process stands, once.
+        let relative = kernel_cache_root(&CacheConfig::Target, Path::new("cache"), false).expect("default replaced");
+        assert!(relative.is_absolute() && relative.ends_with("cache/cubecl"), "{relative:?}");
     }
 
     /// The name comes from the device, whichever one a race would pick.

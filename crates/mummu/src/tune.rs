@@ -14,23 +14,17 @@
 //!
 //! This module is the repair: report where the cache lives and delete it, so a
 //! consumer can offer a "re-tune GPU kernels" action instead of shipping a bad
-//! tune to a user forever. It reads the same configuration `CubeCL` reads
-//! (`[cubecl.autotune] cache` from the `cubecl.toml` / `burn.toml` discovered
-//! by walking up from the process CWD), so the path is right by construction
-//! rather than by convention.
+//! tune to a user forever. The cache is the environment database under the
+//! root [`crate::backend::configure_runtime`] settles — `cubecl` under
+//! Mummu's own cache folder, unless a `cubecl.toml` / `burn.toml` names a
+//! path of its own — so the path reported here is the one in force, not
+//! `CubeCL`'s working-directory default recomputed after the fact.
 
 use std::path::{Path, PathBuf};
 
-/// File-name stem of the environment database cubecl 0.11 persists autotune
-/// picks into, under the configured cache root. Load-bearing for safety:
-/// [`clear_autotune_cache`] removes only files starting with this stem, never
-/// the root itself (which defaults to the Cargo `target/` tree).
-const ENVIRONMENT_DB_STEM: &str = "environment";
-
-/// Bound on a cache walk. The layout is
-/// `<root>/autotune/<version>/<device>/<kernel>.json.log` — a few hundred
-/// files on a normal machine. A runaway count means the root is pointing
-/// somewhere it should not, and is an error rather than a long walk.
+/// Bound on a cache walk. The layout is one environment database file (and
+/// its sqlite sidecars) under the root. A runaway count means the root is
+/// pointing somewhere it should not, and is an error rather than a long walk.
 const MAX_CACHE_FILES: usize = 65_536;
 /// Bound on recursion depth for the same reason (the real layout is 3 deep).
 const MAX_CACHE_DEPTH: usize = 8;
@@ -61,7 +55,7 @@ pub enum TuneError {
 /// Where the autotune cache lives, and how much of it there is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TuneCacheReport {
-    /// The `<root>/autotune` directory `CubeCL` writes to.
+    /// The cache root the environment database lives under.
     pub dir: PathBuf,
     /// Number of cache files found (0 when the cache does not exist yet).
     pub files: usize,
@@ -77,21 +71,19 @@ impl TuneCacheReport {
     }
 }
 
-/// The directory `CubeCL` persists autotune picks to, per the configuration it
-/// would itself discover.
+/// The directory `CubeCL` persists autotune picks and compiled kernels
+/// under, as settled for this process.
 ///
-/// **Reads the global config**, which initializes it if no one has yet — the
-/// same one-shot singleton `RuntimeConfig::set` writes to. A consumer that
-/// wants to `set` a custom config must do so *before* calling this (and before
-/// building any backend), exactly as `CubeCL` requires.
+/// Settles the runtime configuration first ([`crate::backend::configure_runtime`]),
+/// so the answer is the root actually in force — `cubecl` under Mummu's
+/// cache folder by default — and not `CubeCL`'s own default recomputed from
+/// wherever the process happens to stand. A consumer that wants to `set` a
+/// custom config must do so *before* calling this (and before building any
+/// backend), exactly as `CubeCL` requires.
 #[must_use]
 pub fn autotune_cache_dir() -> PathBuf {
-    // cubecl 0.11 moved autotune persistence out of a per-file directory and
-    // into an environment database under the configured cache root (the
-    // `AutotuneConfig` no longer carries a path at all — only `disable_cache`).
-    // The root is still the thing a consumer wants to report and clear, so
-    // this returns it directly.
-    cubecl_runtime::config::cache::CacheConfig::default().root()
+    crate::backend::configure_runtime();
+    cubecl_environment::environment::root()
 }
 
 /// Measure the persisted cache without changing it. A missing directory is
@@ -120,37 +112,31 @@ pub fn autotune_cache_report() -> Result<TuneCacheReport, TuneError> {
 /// # Errors
 ///
 /// Everything [`autotune_cache_report`] returns, plus [`TuneError::Io`] when
-/// the root cannot be listed or an environment database file cannot be
-/// removed.
+/// the environment database file cannot be removed.
 pub fn clear_autotune_cache() -> Result<TuneCacheReport, TuneError> {
     let report = autotune_cache_report()?;
     if !report.dir.exists() {
         debug_assert!(report.is_empty(), "an absent cache cannot hold files");
         return Ok(report);
     }
-    // Remove the environment database files, never the root itself: under
-    // cubecl 0.11's default (`CacheConfig::Target`) that root is the Cargo
-    // `target/` tree, so a recursive delete here would blow away the build.
+    // Remove the active environment's database file and its sqlite sidecars,
+    // never the root itself: a root somebody named in a config file could be
+    // a folder with other things in it, and a recursive delete here would
+    // take them too. (The file is `<root>/<name>.db` — `default.db` unless
+    // another environment was chosen; an earlier stem match on
+    // "environment" removed nothing at all.)
+    let db = cubecl_environment::environment::path();
     let mut removed = false;
-    for entry in std::fs::read_dir(&report.dir).map_err(|e| TuneError::Io {
-        path: report.dir.clone(),
-        message: e.to_string(),
-    })? {
-        let entry = entry.map_err(|e| TuneError::Io {
-            path: report.dir.clone(),
-            message: e.to_string(),
-        })?;
-        let path = entry.path();
-        let is_db = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(ENVIRONMENT_DB_STEM));
-        if is_db && path.is_file() {
-            std::fs::remove_file(&path).map_err(|e| TuneError::Io {
-                path: path.clone(),
-                message: e.to_string(),
-            })?;
-            removed = true;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(TuneError::Io { path, message: e.to_string() });
+            }
         }
     }
     debug_assert!(
@@ -208,10 +194,10 @@ mod tests {
     #[test]
     fn the_cache_dir_is_an_absolute_root() {
         let dir = autotune_cache_dir();
-        // And it must be an absolute path — the roots CubeCL can resolve to
-        // (CWD, the project target dir, the user config dir, or an explicit
-        // file path) are all absolute in practice, and a relative one would
-        // make "clear the cache" depend on the caller's CWD.
+        // The root in force, not a default recomputed from the working
+        // directory — and absolute, since a relative one would make "clear
+        // the cache" depend on where the caller stands.
+        assert_eq!(dir, cubecl_environment::environment::root());
         assert!(dir.is_absolute(), "cache dir {dir:?} must be absolute");
     }
 
