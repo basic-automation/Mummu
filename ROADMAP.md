@@ -9102,7 +9102,15 @@
 - [ ] **Where compiled kernels are stored.** cubecl keeps them under the outermost cargo project
   above the working directory, else in the user's cache folder, so a server started from another
   folder compiles everything again. Next step: point it at Mummu's own cache folder and check that
-  nothing is recompiled after moving.
+  nothing is recompiled after moving. (2026-12-29: pointed — `configure_runtime` replaces only
+  cubecl's default root with `cubecl` under Mummu's cache folder, made absolute; a path named in
+  `cubecl.toml`/`burn.toml` (the container's `/models/.cubecl-cache`) keeps its say, and test
+  builds keep the shared project cache since their cache folder is per-process temporary.
+  `tune::autotune_cache_dir` now reports the root in force instead of recomputing cubecl's
+  default, and clearing removes the actual environment database (`default.db` and sidecars; the
+  old stem match removed nothing). Existing caches under the old roots are not carried over, so
+  each machine compiles and races once more after updating. Still owed: the check itself — start
+  the server from two folders on a card machine and confirm the second start compiles nothing.)
 - [ ] **First start of a large file in slow steps.** Qwen3.5-2B (16-bit file) took 545 s to its
   first answer after #164 on a busy PC; #169 brought it to 150 to 200 s from an empty cache (73 to
   99 s one-time import, 48 s prompt, 32 s writing) and 5.2 to 5.7 s once compiled (goal 2 s). Likely

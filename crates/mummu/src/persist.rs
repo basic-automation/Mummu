@@ -49,6 +49,14 @@ pub fn models_dir() -> PathBuf {
     if ISOLATED { user_dir().join("models") } else { dir().join("models") }
 }
 
+/// Is this a test build, whose cache is a per-process temporary folder?
+/// Things that must outlive one process on a real machine (the compiled
+/// kernels, [`crate::backend::configure_runtime`]) do not follow [`dir`]
+/// there: every test process would start cold.
+pub(crate) const fn isolated() -> bool {
+    ISOLATED
+}
+
 /// Is the cache one named for this run, or a test's?
 pub(crate) fn apart() -> bool {
     ISOLATED || std::env::var_os("MUMMU_CACHE_DIR").is_some_and(|v| !v.is_empty())

@@ -324,7 +324,9 @@ impl InitHandle {
 
 /// Start Mummu for an app: set the cache directory (`cache_dir`; `None`
 /// keeps [`crate::persist::dir`]'s default) and tune every model in
-/// `models` that this machine has no cached tune for.
+/// `models` that this machine has no cached tune for. Call it before
+/// anything else Mummu — a GPU device settles the compiled-kernel cache
+/// under the same folder, and both choices are one-shot.
 ///
 /// Returns at once. Missing tunes run on one background thread at the
 /// lowest CPU priority, pinned to the slowest cores, so a UI keeps its

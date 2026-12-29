@@ -1,12 +1,11 @@
 //! Real-GPU proof for `mummu::tune`: `CubeCL` really does persist autotune
 //! picks to the directory we report, and clearing it really does remove them.
 //!
-//! This test deliberately deletes the cache — its own crate's, never the
-//! benchmark crate's. `CubeCL` resolves the cache root by walking up from the
-//! process CWD for a `Cargo.toml`, and cargo runs these tests with CWD =
-//! `crates/mummu`, so the tree touched here is `crates/mummu/target/autotune`
-//! while the recorded benchmark numbers keep tuning out of
-//! `crates/mummu-bench/target/autotune`.
+//! This test deliberately deletes the cache. In a test build the root stays
+//! `CubeCL`'s project cache (the outermost `Cargo.toml` above the working
+//! directory, `target/environment`), shared with the benchmark crate; a
+//! shipped process keeps its kernels under Mummu's own cache folder instead
+//! (`backend::configure_runtime`), wherever it was started from.
 //!
 //! ```text
 //! cargo test -p mummu --release --test real_autotune_cache -- --ignored --nocapture
