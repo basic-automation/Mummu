@@ -3405,6 +3405,13 @@ fn mmproj_path(spec: &ModelSpec, models_root: &Path) -> Option<std::path::PathBu
     found.into_iter().next()
 }
 
+/// How this model's tokenizer spells image placeholders, from the token
+/// list in its header; `None` when it holds no whole known set.
+fn placeholder_spelling(f: &GgufFile) -> Option<mummu::vision::Placeholder> {
+    let tokens = f.get("tokenizer.ggml.tokens")?.as_array()?;
+    mummu::vision::spelling(|want| tokens.iter().any(|t| t.as_str() == Some(want)))
+}
+
 /// Is this model able to take images at all? What `/api/show` reports as
 /// "vision" (see `crate::shim`).
 pub fn supports_vision(spec: &ModelSpec, models_root: &Path) -> bool {
@@ -3412,10 +3419,9 @@ pub fn supports_vision(spec: &ModelSpec, models_root: &Path) -> bool {
         return false;
     };
     mmproj_path(spec, models_root).is_some()
-        && GgufFile::open(&path)
-            .ok()
-            .and_then(|f| disk::hidden_width(&f))
-            .is_some_and(|hidden| takes_images(spec, models_root, hidden))
+        && GgufFile::open(&path).ok().is_some_and(|f| {
+            disk::hidden_width(&f).is_some_and(|hidden| takes_images(spec, models_root, hidden)) && placeholder_spelling(&f).is_some()
+        })
 }
 
 /// Is there a tower beside the weights that projects into a model `hidden`
@@ -3519,9 +3525,15 @@ pub fn placeholders(
     let path = mmproj_path(spec, models_root).ok_or("no mmproj")?;
     let f = GgufFile::open(&path).map_err(|e| format!("open mmproj: {e:?}"))?;
     let cfg = mummu::vision::VisionConfig::from_gguf(&f)?;
+    // The placeholders are spelled as this model's own tokenizer spells
+    // them, read from its header before anything loads.
+    let model = spec.gguf_path(models_root).ok_or("no model file")?;
+    let header = GgufFile::open(&model).map_err(|e| format!("open model: {e:?}"))?;
+    let spelling = placeholder_spelling(&header)
+        .ok_or_else(|| format!("{}'s tokenizer holds no whole set of image placeholder tokens, so it cannot take images", spec.name))?;
     Ok(patches
         .iter()
-        .map(|p| mummu::vision::placeholder_text(mummu::vision::token_count(p, cfg.merge)))
+        .map(|p| mummu::vision::placeholder_text(mummu::vision::token_count(p, cfg.merge), spelling))
         .collect())
 }
 

@@ -168,15 +168,17 @@ fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, Stri
     let found = if let Some((file, bytes)) = main_gguf(files)? {
         let (architecture, facts) = gguf(&dir.join(&file))?;
         spec(architecture, WeightFormat::Gguf { file }, bytes, facts)
-    } else if has("config.json") && (has("model.safetensors") || has("model.safetensors.index.json")) {
+    } else if has("config.json") && (has("model.safetensors") || has("model.safetensors.index.json") || has("pytorch_model.bin")) {
         if !has("tokenizer.json") {
             return Err("there is no tokenizer.json beside its weights".into());
         }
-        let bytes = files.iter().filter(|(f, ..)| f.ends_with(".safetensors")).map(|(_, b, _)| b).sum();
+        // A single pytorch_model.bin is read as the state dict it is
+        // (onboard::hf); only the sharded form is not.
+        let bytes = files.iter().filter(|(f, ..)| f.ends_with(".safetensors") || *f == "pytorch_model.bin").map(|(_, b, _)| b).sum();
         let (architecture, facts) = checkpoint(dir)?;
         spec(architecture, WeightFormat::Safetensors, bytes, facts)
-    } else if has("config.json") && has("pytorch_model.bin") {
-        return Err("its weights are a pytorch_model.bin; the server takes safetensors or a GGUF".into());
+    } else if has("config.json") && has("pytorch_model.bin.index.json") {
+        return Err("its weights are a sharded pytorch_model.bin set; the server takes safetensors, a single pytorch_model.bin, or a GGUF".into());
     } else {
         return Ok(None);
     };
@@ -492,6 +494,24 @@ mod tests {
         assert_eq!((found.task(), found.file), (Task::Transcribe, None));
         assert_eq!(root.manager().refused(), []);
         assert!(root.manager().pullable(&chat.name).unwrap().files == chat.files);
+    }
+
+    #[test]
+    fn a_sharded_state_dict_is_refused_by_name_and_a_single_one_is_not() {
+        let root = Root::new("bin");
+        std::fs::create_dir_all(root.0.join("sharded")).unwrap();
+        for f in ["config.json", "tokenizer.json", "pytorch_model.bin.index.json"] {
+            std::fs::write(root.0.join("sharded").join(f), "{}").unwrap();
+        }
+        assert!(root.why("sharded").contains("sharded pytorch_model.bin"), "{}", root.why("sharded"));
+        // A single bin goes to the checkpoint reader, whose own refusal
+        // (here: no model_type) is what is reported — not a format refusal.
+        std::fs::create_dir_all(root.0.join("single")).unwrap();
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::write(root.0.join("single").join(f), "{}").unwrap();
+        }
+        std::fs::write(root.0.join("single/pytorch_model.bin"), b"not a state dict").unwrap();
+        assert!(!root.why("single").contains("safetensors or a GGUF"), "{}", root.why("single"));
     }
 
     #[test]

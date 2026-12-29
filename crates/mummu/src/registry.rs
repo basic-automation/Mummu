@@ -216,7 +216,7 @@ impl ModelSpec {
         self.gguf_path(models_root).map_or_else(
             || {
                 let has = |f: &str| self.dir(models_root).join(f).is_file();
-                (has("model.safetensors") || has("model.safetensors.index.json"))
+                (has("model.safetensors") || has("model.safetensors.index.json") || has("pytorch_model.bin"))
                     && has("config.json")
                     && has("tokenizer.json")
             },
@@ -256,7 +256,7 @@ impl ModelSpec {
                 None => vec![dir.join(file)],
             },
             WeightFormat::Safetensors => there(&|n| {
-                n.ends_with(".safetensors") || ["config.json", "tokenizer.json", crate::tok_config::FILE_NAME].contains(&n)
+                n.ends_with(".safetensors") || ["config.json", "tokenizer.json", "pytorch_model.bin", crate::tok_config::FILE_NAME].contains(&n)
             }),
         };
         crate::source::SourceId::of(&files)
