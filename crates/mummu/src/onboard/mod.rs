@@ -39,6 +39,7 @@ pub mod rehome;
 pub mod skip;
 pub mod source;
 pub mod speech;
+pub mod skip_down;
 pub mod spline;
 pub mod static_step;
 pub mod styled;
