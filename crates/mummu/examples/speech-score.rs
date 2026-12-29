@@ -63,7 +63,14 @@ fn main() {
     let refs: Vec<(Vec<f32>, String)> = (0..)
         .map_while(|i| pcm(&a[1], i).map(|p| (i, p)))
         .map(|(i, p)| {
-            let t = texts.get(i).cloned().unwrap_or_else(|| transcribe(&w, &p, rate).expect("transcribe"));
+            // No written text: WER/CER are then against what Whisper heard
+            // in the reference, so a mistake made on both recordings is
+            // invisible. Say so rather than let the numbers pose as
+            // against the sentences.
+            let t = texts.get(i).filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| {
+                eprintln!("sentence {i}: no text line; scoring against the reference transcript (shared mistakes invisible)");
+                transcribe(&w, &p, rate).expect("transcribe")
+            });
             (p, t)
         })
         .collect();

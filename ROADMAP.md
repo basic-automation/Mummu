@@ -7817,6 +7817,15 @@
 - [ ] **The text of Kokoro's five test sentences is missing.** The hearing test compares what
   Whisper hears in Mummu's speech with what it heard in the reference recordings. A mistake made on
   both goes unnoticed. Find or write down the original sentences and compare with them.
+  2026-12-29: the sentences themselves are only in the golden fixture (`ids.txt` phoneme ids and
+  `s{i}.pcm.f32`, outside the repo), so the text cannot be recovered from the repo. What landed:
+  `parity_kokoro` now requires a `text.txt` line per sentence and stops naming the missing line
+  instead of silently scoring against the reference transcript (the fallback remains behind
+  `MUMMU_KOKORO_TEXT_FALLBACK=transcript`, printed as such), and `speech-score` prints the same
+  warning when a sentence has no text line. Still owed, on the machine holding the golden folder:
+  write `golden/text.txt` with the five sentences (the duplicate item "Add the true text of the
+  five reference sentences" below is the same step), then the WER/CER gate compares against them.
+  The forced-NLL leg still forces the reference's transcript, not the written text.
 - [ ] **Larger and multilingual Whisper models are not converted.** Only the three English models
   are, and none of the others is on disk. Convert them if the user wants them.
 - [x] **Kokoro's excitation signal differs slightly from the original's calculation.**

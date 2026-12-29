@@ -41,8 +41,11 @@
 //! **intelligible**: by a converted Whisper ([`mummu::eval::asr`],
 //! `MUMMU_WHISPER_DIR`; required) the mean WER, CER and forced NLL over
 //! the sentences ([`mummu::eval::speech_score`], against the input text in
-//! the golden directory's `text.txt`, a line a sentence, or else the
-//! reference audio's own transcript) may each rise at most their margin
+//! the golden directory's `text.txt`, a line a sentence — required, since
+//! scoring against the reference audio's own transcript cannot see a
+//! mistake Whisper makes on both recordings; the old fallback is still
+//! there behind `MUMMU_KOKORO_TEXT_FALLBACK=transcript`, printed as such)
+//! may each rise at most their margin
 //! ([`mummu::eval::speech_rise`] ≤ 1). Under auto (lossy settings it judged by ear), SNR,
 //! max|Δ| and spectral convergence against the reference are printed as
 //! diagnostics only.
@@ -117,6 +120,39 @@ fn teacher_snr(model: &std::path::Path) -> Vec<f64> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| l.trim().parse().unwrap_or_else(|_| panic!("{}: '{l}' is not a dB value", path.display())))
         .collect()
+}
+
+/// The text sentence `i` is meant to say: line `i` of the golden
+/// directory's `text.txt`. `Ok(None)` only when the caller opted into the
+/// transcript fallback (`MUMMU_KOKORO_TEXT_FALLBACK=transcript`) and no
+/// line is there — the caller then scores against what Whisper heard in
+/// the reference, which cannot see a mistake made on both recordings, so
+/// it is never the silent default. A blank line is a missing sentence,
+/// not an empty one.
+fn expected_text(texts: &[String], i: usize, allow_transcript: bool) -> Result<Option<String>, String> {
+    match texts.get(i).map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        Some(t) => Ok(Some(t.to_string())),
+        None if allow_transcript => Ok(None),
+        None => Err(format!(
+            "sentence {i}: no line in the golden directory's text.txt ({} line(s) for it); \
+             write the sentences' true text there, one a line, or set \
+             MUMMU_KOKORO_TEXT_FALLBACK=transcript to score against the reference transcript knowingly",
+            texts.len()
+        )),
+    }
+}
+
+#[test]
+fn the_expected_text_is_the_sentence_not_the_transcript() {
+    let texts = vec!["First sentence.".to_string(), "  ".to_string()];
+    assert_eq!(expected_text(&texts, 0, false).unwrap().as_deref(), Some("First sentence."));
+    // A blank line and a line past the end are both missing, by name.
+    assert!(expected_text(&texts, 1, false).unwrap_err().contains("sentence 1"));
+    assert!(expected_text(&texts, 5, false).unwrap_err().contains("text.txt"));
+    // The transcript fallback exists only when asked for, and a written
+    // line still wins over it.
+    assert_eq!(expected_text(&texts, 1, true).unwrap(), None);
+    assert_eq!(expected_text(&texts, 0, true).unwrap().as_deref(), Some("First sentence."));
 }
 
 fn read<T: Copy>(p: &std::path::Path, f: fn([u8; 4]) -> T) -> Vec<T> {
@@ -201,15 +237,22 @@ fn kokoro_matches_pytorch_fp32() {
         println!("sentence {i}: log-spectral distance {lsd:.2} dB");
         // Intelligibility, by Whisper (required: its WER is the hard gate).
         // The expected text is the sentence's input text (a line of
-        // `text.txt` in the golden directory) when there is one, else the
-        // reference audio's own transcript; Mummu's output is scored
-        // against the reference clip ([`mummu::eval::speech_score`]: WER,
-        // CER, and the ASR's surprise at the expected text).
+        // `text.txt` in the golden directory); without one the gate stops
+        // rather than score against the reference audio's own transcript,
+        // which cannot see a mistake Whisper makes on both recordings
+        // (`MUMMU_KOKORO_TEXT_FALLBACK=transcript` asks for that knowingly).
+        // Mummu's output is scored against the reference clip
+        // ([`mummu::eval::speech_score`]: WER and CER against the expected
+        // text, forced NLL of the reference's transcript).
         {
             let w = mummu::eval::asr().expect("a converted Whisper (MUMMU_WHISPER_DIR): its WER is the gate");
-            let heard = match texts.get(i) {
-                Some(t) => t.clone(),
-                None => mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference"),
+            let allow_transcript = std::env::var("MUMMU_KOKORO_TEXT_FALLBACK").is_ok_and(|v| v == "transcript");
+            let heard = match expected_text(&texts, i, allow_transcript).unwrap_or_else(|e| panic!("{e}")) {
+                Some(t) => t,
+                None => {
+                    println!("sentence {i}: no text.txt line; scoring against the reference transcript (shared mistakes invisible)");
+                    mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference")
+                }
             };
             let got = mummu::eval::speech_score(&w, &out.pcm, &want, rate, &heard).expect("score output");
             let base = mummu::eval::speech_score(&w, &want, &want, rate, &heard).expect("score reference");
