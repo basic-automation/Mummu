@@ -400,8 +400,9 @@ impl Store {
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
         // What follows the kept state is read in the piece the driver uses
         // for it: wider than the usual chunk where the model is wholly on
-        // the card, the usual chunk where keeping states caps it there
-        // ([`prompt_piece`]). Judging is never run beside other sequences
+        // the card, the usual chunk where keeping states capped it there
+        // ([`piece`]; the driver no longer caps, the judge still does).
+        // Judging is never run beside other sequences
         // or a drafting layer, the two drivers that keep the usual chunk
         // whatever the model takes.
         let chunk = piece(model, !r.cache.can_truncate());
@@ -982,7 +983,14 @@ impl<C: SpecCache + Send + 'static> Recorder<C> {
     /// run in for the points to be where they should: the end of the first.
     #[must_use]
     pub fn stop(&self, done: usize, end: usize) -> usize {
-        self.cut.filter(|c| (done + 1..end).contains(c)).unwrap_or(end)
+        // The next point a state is kept at, inside this piece: where the
+        // next request is expected to part, and, for a state that cannot
+        // truncate, the next interval multiple. Cutting there is what lets
+        // the piece be wider than the usual chunk without keeping fewer
+        // states: the points stay where the usual chunks put them, and the
+        // forwards between them widen with the interval on long prompts.
+        let point = (!self.off && !self.truncatable).then(|| (done / self.interval + 1) * self.interval);
+        [self.cut, point].into_iter().flatten().filter(|c| (done + 1..end).contains(c)).min().unwrap_or(end)
     }
 
     /// The prefill reached `done` (a chunk boundary, `end` the prompt end).
@@ -999,15 +1007,18 @@ impl<C: SpecCache + Send + 'static> Recorder<C> {
 }
 
 /// Tokens of a prompt to hand `model` at once ([`CausalLm::prompt_piece`]).
-/// Not more than the usual chunk where `recorder` keeps states on the way:
-/// they are taken between chunks, and with fewer of them prompts that open
-/// alike would share less.
-pub fn prompt_piece<M: CausalLm + ?Sized>(model: &M, recorder: Option<&Recorder<M::Cache>>) -> usize {
-    piece(model, recorder.is_some_and(|r| !r.off && !r.truncatable))
+/// Where `recorder` keeps states on the way, the driver still cuts the
+/// piece at each point one is kept ([`Recorder::stop`]), so a wider piece
+/// keeps as many states as the usual chunk did and prompts that open alike
+/// share as much; between points the forwards are as wide as the interval
+/// (and the model) allows.
+pub fn prompt_piece<M: CausalLm + ?Sized>(model: &M, _recorder: Option<&Recorder<M::Cache>>) -> usize {
+    model.prompt_piece()
 }
 
-/// The piece a driver hands `model`, `capped` at the usual chunk where
-/// states are kept on the way (see [`prompt_piece`]).
+/// The piece the reuse judge reads in, `capped` at the usual chunk where
+/// states are kept on the way: the judge still reads at 1,024 there, even
+/// though the driver no longer caps its piece (see [`prompt_piece`]).
 fn piece<M: CausalLm + ?Sized>(model: &M, capped: bool) -> usize {
     if capped { crate::decode::prefill_chunk_len() } else { model.prompt_piece() }
 }
@@ -1025,14 +1036,19 @@ pub fn first_piece<'a, M: CausalLm + ?Sized>(
     device: &Device,
 ) -> (&'a [u32], usize) {
     let Some(r) = recorder.filter(|_| past < len) else { return (ids, past) };
-    let stop = r.stop(past, past + ids.len());
-    if stop == past + ids.len() {
-        return (ids, past);
+    // Every point inside the chunk, not just the first: a piece wider than
+    // the interval crosses several, and each keeps its state.
+    let (mut ids, mut past) = (ids, past);
+    loop {
+        let stop = r.stop(past, past + ids.len());
+        if stop == past + ids.len() {
+            return (ids, past);
+        }
+        let (first, rest) = ids.split_at(stop - past);
+        model.forward_advance(first, past, cache, device);
+        r.at(stop, len, cache);
+        (ids, past) = (rest, stop);
     }
-    let (first, rest) = ids.split_at(stop - past);
-    model.forward_advance(first, past, cache, device);
-    r.at(stop, len, cache);
-    (rest, stop)
 }
 
 #[cfg(test)]
@@ -1226,7 +1242,23 @@ mod tests {
         }
         let (s, usual) = (store(), crate::decode::prefill_chunk_len());
         let of = |trunc| prompt_piece(&Wide, Some(&s.recorder(9000, usual, &Toy { len: 0, trunc })));
-        assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, usual));
+        assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, 4096), "keeping states no longer narrows the piece");
+        // The points stay where the usual chunks put them: a piece crossing
+        // an interval multiple is cut there, however wide it was handed over.
+        let kept = s.recorder(32768, 1024, &Toy { len: 0, trunc: false });
+        assert_eq!((kept.stop(0, 16384), kept.stop(4096, 16384), kept.stop(0, 4096)), (4096, 8192, 4096));
+        let truncating = s.recorder(32768, 1024, &Toy { len: 0, trunc: true });
+        assert_eq!(truncating.stop(0, 16384), 16384, "a truncatable state needs no point on the way");
+        // And a driver handed one wide chunk keeps every point inside it.
+        let d = crate::backend::cpu_device();
+        let ids: Vec<u32> = (0..64).collect();
+        let mut cache = Cuts.new_cache();
+        let mut recorder = s.recorder(64, 8, &cache);
+        let (rest, past) = first_piece(&Cuts, Some(&mut recorder), &ids, 0, 64, &mut cache, &d);
+        assert_eq!((past, rest.len()), (56, 8));
+        assert_eq!(cache.1, [8; 7], "cut at every interval, not just the first");
+        let points: Vec<usize> = recorder.points().into_iter().map(|(at, _)| at).collect();
+        assert_eq!(points, [8, 16, 24, 32, 40, 48, 56]);
     }
 
     /// What follows a kept state is judged in the piece the driver uses:

@@ -5,7 +5,7 @@
 
 use burn::tensor::{Device, Tensor};
 
-use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, generate_loop, top_k_ids};
+use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, top_k_ids};
 use crate::spec::SpecCache;
 
 pub mod kokoro;
@@ -401,7 +401,7 @@ pub fn logit_rows<const D: usize>(x: Tensor<D>, hidden: usize) -> Tensor<2> {
 ///
 /// A logits readback that fails (the device returned an error or a
 /// non-float buffer), or a constraint that vetoes every token so no
-/// candidate can be sampled — both from [`generate_loop`].
+/// candidate can be sampled — both from [`crate::decode::generate_loop`].
 pub async fn generate_constrained<M>(
     model: &M,
     prompt_ids: &[u32],
@@ -542,12 +542,14 @@ pub async fn generate_multimodal(
         return Err("images in a model with rows of its own for every layer are not implemented".into());
     }
     let mut cache = model.new_cache();
-    generate_loop(
+    crate::decode::generate_loop_from(
         |ids, past, need_logits| {
             let x = crate::vision::splice(crate::disk::token_rows(model, ids, prompt.device), past, prompt.placed);
             model.forward_embeds(x, past, &mut cache, prompt.device, need_logits)
         },
         prompt.ids,
+        0,
+        model.prompt_piece(),
         prompt.max_tokens,
         prompt.opts,
         |id| model.is_eos(id),
