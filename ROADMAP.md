@@ -5797,16 +5797,28 @@
 
 #### Shared test runs and the queue
 
-- [ ] **Fix the queue check's handling of `CUDA_VISIBLE_DEVICES`.** In the gate's check script, line
+- [x] **Fix the queue check's handling of `CUDA_VISIBLE_DEVICES`.** In the gate's check script, line
   152 treats `export CUDA_VISIBLE_DEVICES=` and the line after it as a one-off prefix and erases
   both, so the exemption on line 155 never sees it and a processor-only job still counts as a card
   job and waits. Writing `export CUDA_VISIBLE_DEVICES=""` works around it. Likely fix: `[ \t]`
   instead of `\s` in that pattern, so that it cannot run onto the next line; the queue's notice
   should also stop recommending the bare spelling. On the evening of 25 December a wrong spelling of
   this setting was fixed and tested on six cases; it is not recorded whether that covers this exact
-  form, so check first.
-- [ ] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
-  recognise it as a graphics-card job, so it can run beside card tests and take their memory.
+  form, so check first. Checked 28 December by Pi: the `[ \t]` fix of 25 December does cover this
+  exact form - a script body with a bare `export CUDA_VISIBLE_DEVICES=` line followed by a
+  `--features cuda` command classifies without `gpu`, and the quoted spelling likewise; gate-queue
+  recommends no spelling (no such notice exists in it). What remains by design: a script that hides
+  the card only conditionally (`[ $d = cpu ] && export CUDA_VISIBLE_DEVICES=`, as v3.sh does) still
+  classifies as a card job, because the check cannot know the device; a wrapper whose own body carries
+  the standalone export line (scratch/pathmoe/handoff-scripts/whole-cpu-one.sh) is the workaround,
+  and two such CPU lanes ran side by side on 28 December where the unwrapped form had serialised.
+- [x] **Teach the queue that `cargo test --lib onboard::place` opens the card.** The check does not
+  recognise it as a graphics-card job, so it can run beside card tests and take their memory. Done
+  28 December by Pi: gate-check updated in place (backup `gate-check.bak-pre5808`) - `\bonboard::place\b`
+  added to the gpu pattern; `cargo test --release -p mummu --lib onboard::place` now classifies as
+  `gpu solo`, and seven cases checked afterwards: the bare-export and quoted export exemptions, the
+  conditional-export script (v3.sh form), the standalone-export wrapper, the search run.sh and a
+  build-only command all classify exactly as before.
 - [ ] **Shared-run scripts must use the binary built for that run.** An extra check attached to a
   shared run (`--with`) picked up an old main's binary once (24 December). The script should be
   given the path of the program built for the run.
