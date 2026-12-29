@@ -124,7 +124,7 @@ pub(super) fn rows(w: &KQuantWeight, a: &Acts, x: &Wide, o0: usize, n: usize, pu
 mod x86 {
     use std::arch::x86_64::*;
 
-    use super::super::{Acts, KQuantWeight, Kind, QK, flat_avx2};
+    use super::super::{Acts, KQuantWeight, Kind, QK, flat_avx2, flat_scale};
     use super::Wide;
 
     // Macros, not closures: those stayed calls, which spill every register,
@@ -180,7 +180,7 @@ mod x86 {
                 ($b:expr, $j:expr) => {
                     let blk = row.add($b * bb);
                     let q = _mm512_cvtepi8_epi16(flat_avx2(w.kind, blk));
-                    let d = _mm512_broadcastss_ps(half!(blk));
+                    let d = if w.kind == Kind::Mxfp4 { _mm512_set1_ps(flat_scale(w.kind, std::slice::from_raw_parts(blk, bb))) } else { _mm512_broadcastss_ps(half!(blk)) };
                     for r in 0..M {
                         let sum = _mm512_dpwssd_epi32(_mm512_setzero_si512(), q, _mm512_loadu_si512(qs.add(r * inp + $b * 32).cast()));
                         acc[r][$j] = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(sum), _mm512_set1_ps(*ds.add(r * nb + $b))), d, acc[r][$j]);

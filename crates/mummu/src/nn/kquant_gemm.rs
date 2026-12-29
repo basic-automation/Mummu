@@ -102,7 +102,7 @@ crate::flex::elementwise::simd! {
             for b in 0..n32 {
                 let (v, d) = row.map_or(([0i8; 32], 0.0), |row| {
                     let b = &row[b * bb..(b + 1) * bb];
-                    (super::flat(w.kind, b), super::f16(b))
+                    (super::flat(w.kind, b), super::flat_scale(w.kind, b))
                 });
                 let base = b * 32 * NR + o * 4;
                 for (t, c) in v.chunks_exact(4).enumerate() {
@@ -1225,7 +1225,7 @@ mod tests {
     /// kernel does, with a last block of any length.
     #[test]
     fn flat_gemm_matches_row_kernel() {
-        for kind in [Kind::Q80, Kind::Q40, Kind::Q50] {
+        for kind in [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4] {
             for (out, inp) in [(45, 512), (32, 32), (33, 992), (7, 288)] {
                 let w = KQuantWeight::new(kind, out, inp, super::super::tests::blocks(kind, out, inp)).expect("blocks");
                 for m in [1usize, 3, 7, 130] {

@@ -253,7 +253,7 @@ pub fn q8_1_min_term_rounding(xs: &[f32], width: usize) -> Vec<f32> {
 /// independent.
 pub fn fake_quant_rows(xs: &mut [f32], width: usize, dtype: GgmlType) {
     match dtype {
-        GgmlType::Q80 | GgmlType::Q51 | GgmlType::Q40 | GgmlType::Q50 | GgmlType::Q41 => {
+        GgmlType::Q80 | GgmlType::Q51 | GgmlType::Q40 | GgmlType::Q50 | GgmlType::Q41 | GgmlType::Mxfp4 => {
             xs.chunks_mut(width).for_each(fq_q8_0);
         }
         GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => {

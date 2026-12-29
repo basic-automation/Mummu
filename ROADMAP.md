@@ -8007,7 +8007,11 @@
     only the largest activations.
   - [ ] Gemma's embedding model: attention windows that reach both ways.
   - [ ] Gemma 4's own mixture version: refused when Gemma support landed.
-  - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel.
+  - [ ] gpt-oss: a 4-bit number format (GGUF type 39, MXFP4) without a kernel. (2026-12-29:
+    the format computes now — type 39 read, dequantized, and dotted natively on the processor
+    and the card as a flat kind, its E2M1 codes being whole numbers under the E8M0 exponent.
+    The family around it is still refused by name: attention sinks and its clamped swiglu have
+    no blocks yet, and no real gpt-oss file has been compared.)
   - [ ] nomic-bert: attention both ways over rotary positions and a gated feed-forward part. Its
     token ids matched on 16 of 20 texts; Korean, Hindi and very long words are to be compared with
     its own tokenizer.

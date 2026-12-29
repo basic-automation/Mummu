@@ -786,9 +786,9 @@ mod cube_impl {
             high = raw[at + 5] >> (2 * (u / 8));
         } else {
             // Whole numbers from `-levels / 2` on.
-            let levels = comptime!(if code == 3 { 256.0f32 } else if code == 4 { 16.0f32 } else { 32.0f32 });
+            let levels = comptime!(if code == 3 || code == 6 { 256.0f32 } else if code == 4 { 16.0f32 } else { 32.0f32 });
             by[0usize] = d * levels;
-            less[0usize] = d * comptime!(if code == 3 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
+            less[0usize] = d * comptime!(if code == 3 || code == 6 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
         }
         let mut acc = 0.0f32;
         #[unroll]
@@ -2721,7 +2721,7 @@ mod tests {
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
         let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
-        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50].into_iter().enumerate() {
+        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50, Kind::Mxfp4].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
             let (l, w, b) = lin(kind, out, inp, 1 + s, true);

@@ -185,6 +185,8 @@ pub fn facts(arch: &str) -> Facts {
         // that does not; attention beside the feed-forward part over one
         // shared norm (the tensors show it), and `logit_scale` multiplies.
         "cohere2" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, logits_scaled: true, ..d },
+        // Its MXFP4 experts compute now; the family around them does not.
+        "gpt-oss" => Facts { unsupported: Some("attention sinks and its clamped swiglu"), ..d },
         _ => d,
     }
 }
