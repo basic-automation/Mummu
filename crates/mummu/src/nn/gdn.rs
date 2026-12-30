@@ -13,9 +13,10 @@
 //! (`RMS(o)·gate(z)` per head, [`GdnGate`]) and projected back.
 //!
 //! Three evaluations of the same recurrence, chosen inside the layer: the
-//! fused host step (`flex::gdn`, decode on the flex host), the sequential
-//! tensor loop, and the chunkwise-parallel form for prefill spans, the
-//! last two raced per shape ([`recurrence_raced`]).
+//! fused host step (`flex::gdn`, on the flex host — one sequence or a
+//! batch of them, each sequence's own step), the sequential tensor loop,
+//! and the chunkwise-parallel form for prefill spans, the last two raced
+//! per shape ([`recurrence_raced`]).
 
 use super::linear::product;
 use burn::module::{Module, Param};
@@ -121,9 +122,12 @@ pub struct GatedDeltaNet {
 /// The state lives in exactly one of two worlds at a time: the tensor
 /// fields (prefill and the tensor decode path) or the host fields (the
 /// fused decode path, SPEC P3) — each path converts the other's fields on
-/// entry and leaves its own. `middle` caches the layer's extracted small
-/// weights for the fused kernel; per-request rebuild costs microseconds
-/// and avoids any global keyed on tensor storage.
+/// entry and leaves its own. The host twins hold ONE sequence: a fused
+/// batch (`b > 1`) reads and leaves the tensor fields, so a batch cache
+/// and a single-sequence cache never share a shape. `middle` caches the
+/// layer's extracted small weights for the fused kernel; per-request
+/// rebuild costs microseconds and avoids any global keyed on tensor
+/// storage.
 pub struct DeltaState {
     /// Last `conv_kernel - 1` mix columns, `[b, conv_dim, k-1]`.
     pub conv: Option<Tensor<3>>,
@@ -196,10 +200,21 @@ impl GatedDeltaNet {
 
         // The fused host step (SPEC P3): one function replaces the ~9
         // small-tensor ops between the projections, with the state kept as
-        // plain host memory across tokens. Any span of one sequence takes
-        // it, decode and prompt alike, and lands on the bits of as many
-        // single steps, with each projection batched across the rows.
-        if b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
+        // plain host memory across tokens. Any span takes it, decode and
+        // prompt alike, and lands on the bits of as many single steps,
+        // with each projection batched across the rows. A batch of
+        // several sequences takes it too — each sequence's own step over
+        // its own ring and memory, the projections still one call each
+        // for the whole batch — where the cache is a batch cache: no
+        // host twins (those hold one sequence) and tensor state of this
+        // batch's width or none yet. A cache that does not fit that
+        // shape keeps the tensor path below, as it always has.
+        let batch_fits = b == 1
+            || (cache.host_conv.is_none()
+                && cache.host_state.is_none()
+                && cache.conv.as_ref().is_none_or(|c| c.dims()[0] == b)
+                && cache.state.as_ref().is_none_or(|s| s.dims()[0] == b));
+        if batch_fits && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
             return self.forward_fused(x, cfg, cache, &device, had);
         }
         materialize_host_state(cache, cfg, &device);
@@ -392,10 +407,14 @@ impl GatedDeltaNet {
         out
     }
 
-    /// The fused host step over `t` tokens (SPEC P3): projections stay tensor ops (they
-    /// are single packed-GEMV dispatches on the twin path), everything
-    /// between them runs as one host function over the state kept in plain
-    /// memory. See `flex::gdn` for the pass structure and the algebra.
+    /// The fused host step over `b` sequences of `t` tokens (SPEC P3):
+    /// projections stay tensor ops (they are single packed-GEMV dispatches
+    /// on the twin path), everything between them runs as one host
+    /// function per sequence over the state kept in plain memory. The
+    /// rows arrive sequence after sequence, so each sequence's inputs,
+    /// ring, memory and gated rows are one contiguous slice — a batch is
+    /// exactly the single-sequence steps, sharing only the projections.
+    /// See `flex::gdn` for the pass structure and the algebra.
     fn forward_fused(
         &self,
         x: Tensor<3>,
@@ -404,13 +423,13 @@ impl GatedDeltaNet {
         device: &Device,
         had: Option<&LayerHadamard>,
     ) -> Tensor<3> {
-        let [_, t, hidden] = x.dims();
+        let [b, t, hidden] = x.dims();
         let FusedInputs {
             mixed,
             z: gate_z,
             beta,
             alpha,
-        } = self.fused_inputs(x.clone().reshape([t, 1, hidden]), cfg, device, had);
+        } = self.fused_inputs(x.reshape([b * t, 1, hidden]), cfg, device, had);
 
         let prof_fused = crate::prof::scope("delta.fused");
         let middle = if let Some(mid) = &cache.middle {
@@ -421,42 +440,63 @@ impl GatedDeltaNet {
             mid
         };
 
-        // The state's host twins, converted from tensors on first use
-        // (prefill ran the tensor path) or zero-initialized (no prefix).
-        if cache.host_conv.is_none() {
-            cache.host_conv = Some(cache.conv.take().map_or_else(
-                || vec![0f32; middle.ring_len()],
-                |tc| {
-                    tc.into_data()
-                        .try_to_vec::<f32>()
-                        .expect("conv window is f32")
-                },
-            ));
-        }
-        if cache.host_state.is_none() {
-            cache.host_state = Some(cache.state.take().map_or_else(
-                || vec![0f32; middle.state_len()],
+        // Every sequence's ring and memory, sequence after sequence:
+        // from the host twins (one sequence), converted from tensors on
+        // first use (prefill ran the tensor path), or zero-initialized
+        // (no prefix). A batch's caller has checked the cache is a batch
+        // cache, so the tensors it holds are this batch's width.
+        let (ring, memory) = (middle.ring_len(), middle.state_len());
+        let mut conv = cache.host_conv.take().unwrap_or_else(|| {
+            cache.conv.take().map_or_else(
+                || vec![0f32; b * ring],
+                |tc| tc.into_data().try_to_vec::<f32>().expect("conv window is f32"),
+            )
+        });
+        let mut state = cache.host_state.take().unwrap_or_else(|| {
+            cache.state.take().map_or_else(
+                || vec![0f32; b * memory],
                 |ts| ts.into_data().try_to_vec::<f32>().expect("state is f32"),
+            )
+        });
+        debug_assert_eq!(conv.len(), b * ring, "conv window width");
+        debug_assert_eq!(state.len(), b * memory, "state width");
+
+        let (cd, di, hv) = (cfg.conv_dim(), cfg.d_inner, cfg.n_v_heads);
+        let mut gated = vec![0f32; b * t * di];
+        for seq in 0..b {
+            crate::flex::gdn::gdn_step(
+                &middle,
+                crate::flex::gdn::GdnInputs {
+                    mixed: &mixed[seq * t * cd..(seq + 1) * t * cd],
+                    z: &gate_z[seq * t * di..(seq + 1) * t * di],
+                    beta_logits: &beta[seq * t * hv..(seq + 1) * t * hv],
+                    alpha_logits: &alpha[seq * t * hv..(seq + 1) * t * hv],
+                },
+                &mut conv[seq * ring..(seq + 1) * ring],
+                &mut state[seq * memory..(seq + 1) * memory],
+                &mut gated[seq * t * di..(seq + 1) * t * di],
+            );
+        }
+        // One sequence keeps its state in the host twins, as ever; a
+        // batch leaves tensor state of its own width (the twins hold one
+        // sequence — see [`DeltaState`]).
+        if b == 1 {
+            cache.host_conv = Some(conv);
+            cache.host_state = Some(state);
+        } else {
+            cache.conv = Some(Tensor::<3>::from_data(
+                TensorData::new(conv, [b, cd, cfg.conv_kernel - 1]),
+                device,
+            ));
+            cache.state = Some(Tensor::<4>::from_data(
+                TensorData::new(state, [b, hv, cfg.d_state, cfg.d_state]),
+                device,
             ));
         }
-
-        let mut gated = vec![0f32; t * cfg.d_inner];
-        crate::flex::gdn::gdn_step(
-            &middle,
-            crate::flex::gdn::GdnInputs {
-                mixed: &mixed,
-                z: &gate_z,
-                beta_logits: &beta,
-                alpha_logits: &alpha,
-            },
-            cache.host_conv.as_mut().expect("just filled"),
-            cache.host_state.as_mut().expect("just filled"),
-            &mut gated,
-        );
         drop(prof_fused);
-        let y = self.fused_output(gated, t, cfg, device, had);
+        let y = self.fused_output(gated, b * t, cfg, device, had);
         let out = y.dims()[2];
-        y.reshape([1, t, out])
+        y.reshape([b, t, out])
     }
 
     /// [`Self::forward_fused`] for every slot of a static step at
@@ -735,7 +775,8 @@ pub(crate) fn split_qkv(conv_out: Tensor<3>, cfg: &GatedDeltaNetConfig) -> (Tens
 /// chunk at 64. Which side of those reversals a machine falls on, and
 /// whether a shorter or longer chunk beats 64 there, is what the race
 /// settles. Decode (`t == 1`) is always sequential, and the flex host
-/// takes neither: it runs `flex::gdn` over any span of one sequence.
+/// takes neither: it runs `flex::gdn` over any span, one sequence or a
+/// batch of them.
 /// Reference arithmetic keeps the default plan unraced, so its rounding
 /// does not depend on the machine.
 pub(crate) fn recurrence_raced(inputs: &RecurrenceInputs<'_>, s0: Tensor<4>, scale: f32) -> (Tensor<4>, Tensor<4>) {
@@ -1508,6 +1549,81 @@ mod tests {
                 gdn_step(&mid, input, &mut ring, &mut state, &mut out);
             });
             eprintln!("t={t:3}  chunked {chunked:8.3} ms   fused {fused:8.3} ms");
+        }
+    }
+
+    /// Several prompts in one pass take the fused step, sequence by
+    /// sequence, and land on the very bits of the same prompts run one
+    /// at a time: every output row, and the ring and memory the next
+    /// span reads — checked over a first span from fresh caches and a
+    /// second span continuing both (the batch cache carrying tensor
+    /// state, the single caches their host twins). Bit equality, not a
+    /// tolerance: the batch shares only the projections, whose rows do
+    /// not depend on how many rows ride along.
+    #[test]
+    fn a_fused_batch_equals_the_single_prompts_bit_for_bit() {
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::flex::gdn::force_disable(false);
+        struct RestoreFused;
+        impl Drop for RestoreFused {
+            fn drop(&mut self) {
+                crate::flex::gdn::force_disable(false);
+            }
+        }
+        let _restore = RestoreFused;
+        let device = crate::backend::cpu_device();
+        let cfg = GatedDeltaNetConfig {
+            hidden_size: 24,
+            conv_kernel: 4,
+            d_inner: 32,
+            d_state: 8,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            eps: 1e-6,
+            gate: GdnGate::Silu,
+            l2: GdnL2::AddEps,
+        };
+        let mut net = GatedDeltaNet::init(&cfg, &device);
+        // A real decay magnitude (`a` holds `-exp(A_log)`); init's zeros
+        // would never decay.
+        net.a = Param::from_tensor(Tensor::<1>::ones([cfg.n_v_heads], &device).mul_scalar(-0.5));
+        let (b, t) = (3, 37);
+        let bits = |x: Tensor<3>| -> Vec<u32> {
+            x.into_data()
+                .try_to_vec::<f32>()
+                .expect("flex activations are f32")
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let mut batch_cache = DeltaState::empty();
+        let mut single_caches: Vec<DeltaState> = (0..b).map(|_| DeltaState::empty()).collect();
+        for span in [t, 5] {
+            let x = Tensor::<3>::random([b, span, cfg.hidden_size], Distribution::Normal(0.0, 0.5), &device);
+            let batched = bits(net.forward(x.clone(), &cfg, &mut batch_cache, None));
+            // The batch leaves tensor state of its own width, no twins.
+            assert!(batch_cache.host_conv.is_none() && batch_cache.host_state.is_none());
+            assert_eq!(batch_cache.state.as_ref().expect("batch state").dims()[0], b);
+            let row = span * cfg.hidden_size;
+            for seq in 0..b {
+                let one = x.clone().narrow(0, seq, 1);
+                let single = bits(net.forward(one, &cfg, &mut single_caches[seq], None));
+                assert_eq!(batched[seq * row..(seq + 1) * row], single[..], "span {span}, sequence {seq}");
+            }
+        }
+        // The state each form carries into a next span, bit for bit: the
+        // batch's tensor ring/memory against the singles' host twins.
+        let host = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+        let batch_conv = batch_cache.conv.take().expect("batch conv").into_data().try_to_vec::<f32>().expect("conv is f32");
+        let batch_state = batch_cache.state.take().expect("batch state").into_data().try_to_vec::<f32>().expect("state is f32");
+        let (ring, memory) = (cfg.conv_dim() * (cfg.conv_kernel - 1), cfg.n_v_heads * cfg.d_state * cfg.d_state);
+        for seq in 0..b {
+            let ring_of = single_caches[seq].host_conv.as_ref().expect("single ring");
+            assert_eq!(host(&batch_conv[seq * ring..(seq + 1) * ring]), host(ring_of), "ring, sequence {seq}");
+            let memory_of = single_caches[seq].host_state.as_ref().expect("single memory");
+            assert_eq!(host(&batch_state[seq * memory..(seq + 1) * memory]), host(memory_of), "memory, sequence {seq}");
         }
     }
 }
