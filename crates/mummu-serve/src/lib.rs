@@ -322,6 +322,15 @@ pub fn shim_disabled(addr: &str) -> bool {
     matches!(addr, "" | "off" | "disabled" | "0")
 }
 
+/// Is this `MUMMU_OPENAI` value one of the spellings that turn the OpenAI
+/// surface off? The same spellings as [`shim_disabled`], so the two
+/// switches read alike: each surface switches off alone (roadmap M-299).
+/// Unset means on — callers pass the variable's value or `"on"`.
+#[must_use]
+pub fn openai_disabled(value: &str) -> bool {
+    matches!(value, "" | "off" | "disabled" | "0")
+}
+
 /// Bind a listener, naming the address in the error so a failure to take
 /// port 8095 says which port it was.
 ///
@@ -343,6 +352,16 @@ pub async fn bind(addr: &str) -> std::io::Result<TcpListener> {
 /// fails. A shim that can't bind is logged and skipped — the native API
 /// keeps serving, which is the behavior the binary has always had.
 pub async fn serve(addr: &str, shim_addr: Option<&str>) -> std::io::Result<()> {
+    serve_with(addr, shim_addr, true).await
+}
+
+/// [`serve`] with the OpenAI surface's own switch: `openai` false removes
+/// `/v1/...` (and its unprefixed aliases) from both listeners and leaves
+/// the native API and the ollama shim up (roadmap M-299).
+///
+/// # Errors
+/// As [`serve`].
+pub async fn serve_with(addr: &str, shim_addr: Option<&str>, openai: bool) -> std::io::Result<()> {
     let api = bind(addr).await?;
     let shim = match shim_addr.filter(|a| !shim_disabled(a)) {
         Some(a) => match bind(a).await {
@@ -354,7 +373,7 @@ pub async fn serve(addr: &str, shim_addr: Option<&str>) -> std::io::Result<()> {
         },
         None => None,
     };
-    serve_on(api, shim, shutdown_signal()).await
+    serve_on_with(api, shim, openai, shutdown_signal()).await
 }
 
 /// Serve pre-bound listeners until `shutdown` resolves, then drain both.
@@ -369,6 +388,22 @@ pub async fn serve(addr: &str, shim_addr: Option<&str>) -> std::io::Result<()> {
 pub async fn serve_on<F>(
     api: TcpListener,
     shim: Option<TcpListener>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_on_with(api, shim, true, shutdown).await
+}
+
+/// [`serve_on`] with the OpenAI surface's own switch (see [`serve_with`]).
+///
+/// # Errors
+/// As [`serve_on`].
+pub async fn serve_on_with<F>(
+    api: TcpListener,
+    shim: Option<TcpListener>,
+    openai: bool,
     shutdown: F,
 ) -> std::io::Result<()>
 where
@@ -421,7 +456,7 @@ where
             Err(e) => eprintln!("[mummu-serve] ollama shim: local_addr: {e}"),
         }
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, shim::router())
+            if let Err(e) = axum::serve(listener, shim::router_with(openai))
                 .with_graceful_shutdown(triggered(rx, "ollama shim"))
                 .await
             {
@@ -438,7 +473,7 @@ where
     // One router, many concurrent requests: generations serialize on the
     // model-slot mutex inside `spawn_blocking`, but health/models/UI
     // requests keep answering on the async workers while one runs.
-    let result = axum::serve(api, router())
+    let result = axum::serve(api, router_with(openai))
         .with_graceful_shutdown(triggered(rx, "api"))
         .await;
     if let Err(e) = &result {
@@ -471,6 +506,14 @@ async fn triggered(mut rx: watch::Receiver<bool>, which: &'static str) {
 /// routes on its port too — clients already configured for it (base URL
 /// ending in the shim port, with or without `/v1`) keep working.
 pub fn router() -> Router {
+    router_with(true)
+}
+
+/// The native router, with the OpenAI surface merged in only when
+/// `openai` is on (roadmap M-299). Off removes `/v1/...` and its
+/// unprefixed aliases from this listener; the native API and the
+/// per-request visibility routes (`/api/requests`, `/api/stats`) stay.
+pub fn router_with(openai: bool) -> Router {
     let routes = Router::new()
         .route("/", get(ui))
         .route("/index.html", get(ui))
@@ -505,8 +548,12 @@ pub fn router() -> Router {
     // aliases, `/api/requests`, `/api/stats`), so the merge is a union.
     // Merged before the fallback and layers below, so an OpenAI request
     // gets this listener's 404 shape, body ceiling and log ring.
+    let routes = if openai {
+        routes.merge(openai::router())
+    } else {
+        routes.merge(openai::visibility_router())
+    };
     routes
-        .merge(openai::router())
         // The sync server matched on (method, path) and answered anything
         // else with the same 404 JSON — keep that, rather than axum's bare
         // 405, so a client sees one error shape.
@@ -527,6 +574,11 @@ pub fn router() -> Router {
 /// costs an OpenAI client nothing.
 pub fn ollama_router() -> Router {
     shim::router()
+}
+
+/// [`ollama_router`] with the OpenAI surface's own switch (roadmap M-299).
+pub fn ollama_router_with(openai: bool) -> Router {
+    shim::router_with(openai)
 }
 
 /// Resolve when the process is asked to stop. `serve_on` fans this out to
@@ -2428,6 +2480,27 @@ mod tests {
             request_status(ollama_router(), "GET", "/v1/models", "").await,
             200
         );
+    }
+
+    /// M-299: each surface switches off alone. OpenAI off removes
+    /// `/v1/...` from both listeners and leaves the native API, the
+    /// ollama protocol and the visibility routes up; the spellings of
+    /// "off" are the shim's.
+    #[tokio::test]
+    async fn openai_switches_off_alone() {
+        for spelling in ["", "off", "disabled", "0"] {
+            assert!(openai_disabled(spelling), "{spelling:?} is off");
+        }
+        assert!(!openai_disabled("on"));
+        // Native listener, OpenAI off: no /v1, native + visibility stay.
+        assert_eq!(request_status(router_with(false), "GET", "/v1/models", "").await, 404);
+        assert_eq!(request_status(router_with(false), "GET", "/models", "").await, 404);
+        assert_eq!(request_status(router_with(false), "GET", "/", "").await, 200);
+        assert_eq!(request_status(router_with(false), "GET", "/api/stats", "").await, 200);
+        // Shim listener, OpenAI off: ollama stays, /v1 goes.
+        assert_eq!(request_status(ollama_router_with(false), "GET", "/api/version", "").await, 200);
+        assert_eq!(request_status(ollama_router_with(false), "GET", "/v1/models", "").await, 404);
+        assert_eq!(request_status(ollama_router_with(false), "GET", "/api/stats", "").await, 200);
     }
 
     /// Without the feature there is no route to arm anything: the request is

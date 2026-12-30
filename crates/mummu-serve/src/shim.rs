@@ -53,7 +53,15 @@ use crate::{
 /// native router, so this listener being off (`MUMMU_OLLAMA_ADDR=off`)
 /// removes only the ollama protocol (roadmap M-517).
 pub fn router() -> Router {
-    Router::new()
+    router_with(true)
+}
+
+/// The shim's routes, with the OpenAI surface merged in only when
+/// `openai` is on — each surface switches off alone (roadmap M-299):
+/// this listener off removes the ollama protocol, `MUMMU_OPENAI=off`
+/// removes `/v1/...` from both listeners and leaves ollama up.
+pub fn router_with(openai: bool) -> Router {
+    let routes = Router::new()
         // `get` also answers HEAD (axum strips the body), which is what the
         // sync shim spelled out as a separate `HEAD /` arm.
         .route("/", get(root))
@@ -73,8 +81,13 @@ pub fn router() -> Router {
         .route("/api/rag", post(crate::retrieval::rag_endpoint))
         .route("/api/create", post(unsupported))
         .route("/api/copy", post(unsupported))
-        .route("/api/push", post(unsupported))
-        .merge(crate::openai::router())
+        .route("/api/push", post(unsupported));
+    let routes = if openai {
+        routes.merge(crate::openai::router())
+    } else {
+        routes.merge(crate::openai::visibility_router())
+    };
+    routes
         .fallback(not_found_path)
         .method_not_allowed_fallback(not_found_path)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 1))
