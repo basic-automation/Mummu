@@ -421,7 +421,15 @@ pub enum Score {
     Sigmoid,
 }
 
-/// What weights the experts a softmax chose get.
+impl Score {
+    /// As the routing kernels are told it.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+}
+
+/// What weights the experts a router chose get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shares {
     /// Their probabilities.
@@ -467,16 +475,23 @@ impl Gate {
         Self { score: Score::Softmax, renormalize, bias: None, weighted: true, off: Vec::new() }
     }
 
-    /// The weights of a softmax's choice without a bias, which the routing
-    /// kernels on a device compute.
+    /// The weights its choice gets, as the routing kernels on a device are
+    /// told them: every score and bias a gate can have is one they compute.
     #[must_use]
-    pub fn plain(&self) -> Option<Shares> {
-        let shares = match (self.weighted, self.renormalize) {
+    pub const fn shares(&self) -> Shares {
+        match (self.weighted, self.renormalize) {
             (false, _) => Shares::Ones,
             (true, true) => Shares::Renormalized,
             (true, false) => Shares::Scores,
-        };
-        (self.score == Score::Softmax && self.bias.is_none() && self.off.iter().all(|&o| !o)).then_some(shares)
+        }
+    }
+
+    /// Can the routing kernels on a device make this gate's choice: every
+    /// score and bias they compute, but an expert taken out of the choice
+    /// is masked on the host ([`picked`]), which they do not know.
+    #[must_use]
+    pub fn on_card(&self) -> bool {
+        self.off.iter().all(|&o| !o)
     }
 }
 
@@ -594,20 +609,20 @@ fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>,
 pub fn route_rows(router: &Linear, gate: &Gate, xt: Tensor<2>, e: usize, top_k: usize) -> Tensor<2> {
     let device = xt.device();
     let logits = super::linear2(router, xt);
-    match gate.plain() {
-        Some(shares) if super::kquant::supported(&device) && !crate::backend::is_flex(&device) && !super::refarith::enabled() => super::kquant_gpu::moe_route(logits, top_k, shares),
-        _ => {
-            let (vals, idx) = picked(gate, logits, e, top_k);
-            Tensor::cat(vec![vals, idx.float().cast(DType::F32)], 1)
-        }
+    if gate.on_card() && super::kquant::supported(&device) && !crate::backend::is_flex(&device) && !super::refarith::enabled() {
+        super::kquant_gpu::moe_route(logits, top_k, gate.shares(), gate.score, gate.bias.as_ref().map(Param::val))
+    } else {
+        let (vals, idx) = picked(gate, logits, e, top_k);
+        Tensor::cat(vec![vals, idx.float().cast(DType::F32)], 1)
     }
 }
 
 /// Which experts the rows of one call run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Choice<'a> {
-    /// The best `k` by this router's softmax, weighed as `shares` says.
-    Router { router: &'a Linear, k: usize, shares: Shares },
+    /// The best `k` by this router, scored as `score` says with `bias`
+    /// added for the choice alone, weighed as `shares` says.
+    Router { router: &'a Linear, k: usize, shares: Shares, score: Score, bias: Option<Tensor<1>> },
     /// Chosen already, for these very rows, by the layer this one follows:
     /// `[rows, 2k]`, the weights, then the ids ([`route_rows`]).
     Made(&'a Tensor<2>),
@@ -625,11 +640,11 @@ impl Choice<'_> {
 
     /// For the rows `xt` on their card, `[rows, 2k]`.
     pub(crate) fn on_card(&self, xt: &Tensor<2>) -> Tensor<2> {
-        match *self {
-            Self::Router { router, k, shares } => super::kquant_gpu::moe_route(super::linear2(router, xt.clone()), k, shares),
+        match self {
+            Self::Router { router, k, shares, score, bias } => super::kquant_gpu::moe_route(super::linear2(router, xt.clone()), *k, *shares, *score, bias.clone()),
             Self::Made(route) => {
                 assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
-                route.clone()
+                (*route).clone()
             }
         }
     }
@@ -637,14 +652,14 @@ impl Choice<'_> {
     /// Read back, over a layer of `n` experts.
     #[must_use]
     pub fn read(&self, xt: &Tensor<2>, n: usize) -> Routing {
-        match *self {
-            Self::Router { router, k, shares } => {
-                let gate = Gate { weighted: shares != Shares::Ones, ..Gate::softmax(shares == Shares::Renormalized) };
-                route_by(&gate, super::linear2(router, xt.clone()), n, k)
+        match self {
+            Self::Router { router, k, shares, score, bias } => {
+                let gate = Gate { score: *score, renormalize: *shares == Shares::Renormalized, bias: bias.clone().map(Param::from_tensor), weighted: *shares != Shares::Ones, off: Vec::new() };
+                route_by(&gate, super::linear2(router, xt.clone()), n, *k)
             },
             Self::Made(route) => {
                 assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
-                Routing::of(route.clone(), n)
+                Routing::of((*route).clone(), n)
             }
         }
     }

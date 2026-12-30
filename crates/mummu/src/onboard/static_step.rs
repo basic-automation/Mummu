@@ -298,7 +298,9 @@ impl Graph {
                         && r.way().chosen_on(device)
                         && r.pool.routes_on_device(r.layer, device)
                 }
-                Block::Route(r) => r.router.gate.plain().is_some() && r.router.linear.weight.val().device() == *device && crate::nn::kquant::supported(device),
+                Block::Route(r) => {
+                    r.router.gate.on_card() && r.router.linear.weight.val().device() == *device && r.router.gate.bias.as_ref().is_none_or(|b| b.val().device() == *device) && crate::nn::kquant::supported(device)
+                }
                 Block::PosSlice(_) | Block::Counts { .. } | Block::Expand => false,
                 _ => true,
             }
@@ -619,7 +621,7 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
 /// Is it still being raced where a routed layer of `g` routes that has all its
 /// experts on `device`?
 fn route_open(g: &Graph, device: &Device) -> bool {
-    g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().router().is_none_or(|r| r.gate.plain().is_some()) && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())))
+    g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().router().is_none_or(|r| r.gate.on_card() && r.gate.bias.as_ref().is_none_or(|b| b.val().device() == *device)) && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())))
 }
 
 /// Every expert pool's decode launches ([`crate::nn::ExpertPool::set_framed`]).

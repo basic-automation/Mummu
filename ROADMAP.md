@@ -10289,9 +10289,13 @@
   llama.cpp's processor answers were as far off, so the budget against llama.cpp was kept, but the
   processor started there without any judgement. Two-part rounding came later and this model has not
   been measured since. Next: repeat, find the layers with large inputs, let auto judge.
-- [ ] **LFM2-MoE's sigmoid routing on the card reads back to the host.** The device routing kernel
+- [x] **LFM2-MoE's sigmoid routing on the card reads back to the host.** The device routing kernel
   (kq_moe_route) handles softmax only; a sigmoid with a bias on the choice goes through the
-  processor. Add it to the shared kernel.
+  processor. Add it to the shared kernel. Done 2026-12-29: the shared kernel scores by sigmoid
+  as well as softmax and takes the choice bias, the weight staying the bare score; every gate a
+  file can name now routes on the card (the framed decode route still scores softmax only, so a
+  sigmoid gate's decode row goes through the shared kernel instead). Written, not run: a card
+  test of sigmoid with a bias against the host numbers.
 - [x] **Wrong results word by word on the processor: two-part rounding (6a794df and c44cb0a, on main
   through #270).** The conversion work for Tang found that converted LFM2.5 350M chose the
   converter's word at only 111 of 128 positions when writing word by word. Cause: a row is rounded

@@ -363,14 +363,16 @@ pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>, norm: &RmsNorm) -> Option<[Ten
 
 /// What `choice` says of `norm(x)`, `[1, 2k]`.
 fn chosen(choice: super::Choice<'_>, x: &Tensor<2>, norm: Option<&RmsNorm>) -> Tensor<2> {
-    let (router, k, shares) = match choice {
+    let (router, k, shares, score, bias) = match choice {
         super::Choice::Made(route) => return route.clone(),
-        super::Choice::Router { router, k, shares } => (router, k, shares),
+        super::Choice::Router { router, k, shares, score, bias } => (router, k, shares, score, bias),
     };
     let w = router.weight.val();
-    let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+    // The framed route kernel scores by softmax without a bias; any other
+    // gate is the shared routing kernel's, still on the card.
+    let whole = score == super::Score::Softmax && bias.is_none() && super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
     if !whole {
-        return super::kquant_gpu::moe_route(linear(router, x.clone(), norm, None), k, shares);
+        return super::kquant_gpu::moe_route(linear(router, x.clone(), norm, None), k, shares, score, bias);
     }
     let (gamma, eps) = gamma_of(norm, x.dims()[1]).unzip();
     let ([gamma, ..], has) = frame(x, gamma, None, None);
@@ -412,7 +414,8 @@ pub fn units(first: Units, choice: Option<(super::Choice<'_>, &Tensor<2, burn::t
     let ([g, u, d], b) = (parts(&first), beside.as_ref().map(parts));
     let [g2, u2, d2] = b.clone().unwrap_or_else(|| [g.clone(), u.clone(), d.clone()]);
     let outs = [u.2, if b.is_some() { u2.2 } else { 0 }];
-    let k = choice.map_or(0, |c| c.0.k());
+    let k = choice.as_ref().map_or(0, |c| c.0.k());
+    let owners = choice.as_ref().map(|c| c.1.clone());
     let route = choice.map(|(c, _)| chosen(c, &x, around.norm));
     let (gamma, eps) = gamma_of(around.norm, x.dims()[1]).unzip();
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
@@ -430,7 +433,7 @@ pub fn units(first: Units, choice: Option<(super::Choice<'_>, &Tensor<2, burn::t
         u.0.into_dispatch(),
         g2.0.into_dispatch(),
         u2.0.into_dispatch(),
-        choice.map_or(g.0, |c| c.1.clone()).into_dispatch(),
+        owners.unwrap_or(g.0).into_dispatch(),
         eps.unwrap_or(0.0),
         [g.1, u.1, g2.1, u2.1],
         has | bits | two | gateless | biased | u32::from(k > 0) * OWNED,
@@ -2664,16 +2667,16 @@ mod tests {
                 // Summed in f64: a matmul on the card may round to f16.
                 let nh = host(nx.clone());
                 let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
-                let route = moe_route(two(&logits, &device), k, shares);
+                let route = moe_route(two(&logits, &device), k, shares, crate::nn::Score::Softmax, None);
                 // The norm ahead has nothing to do with the activation.
                 for act in if n.is_some() { &[Activation::Silu, Activation::GeluTanh][..] } else { &[Activation::GeluTanh] }.iter().copied() {
-                let choice = crate::nn::Choice::Router { router: &router, k, shares };
+                let choice = crate::nn::Choice::Router { router: &router, k, shares, score: crate::nn::Score::Softmax, bias: None };
                 let want = host(moe_swiglu(&g, &u, &d, act, nx.clone(), &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
                 for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])).map(Some).chain([None]) {
                     // `None`: whichever wins the race.
                     *cube_impl::FORCE.lock().unwrap() = c;
-                    let got = experts(choice, [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host);
+                    let got = experts(choice.clone(), [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host);
                     // The same, chosen before.
                     let made = experts(crate::nn::Choice::Made(&route), [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host).expect("shapes");
                     assert!(made.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-4 * scale), "{ne} experts, chosen before");

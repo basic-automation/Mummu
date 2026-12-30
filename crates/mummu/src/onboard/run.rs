@@ -1803,7 +1803,7 @@ impl Graph {
             Block::ShortConv { conv, .. } => (conv_fits_weight(&conv.in_proj, device), fits(&conv.out_proj.weight, device)),
             Block::Experts(p) => {
                 // All of its launches or none: one description, one form.
-                let routed = p.routed.router().is_none_or(|r| r.gate.plain().is_some()) && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
+                let routed = p.routed.router().is_none_or(|r| r.gate.on_card() && r.gate.bias.as_ref().is_none_or(|b| b.val().device() == *device)) && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
                 let here = routed && p.pool.frames(p.layer) && framed_here(p, device);
                 (here, here)
             }
