@@ -12434,9 +12434,12 @@
   machine exists where a second accelerator helps. Experts that already sit on another device run on
   their own threads and streams; they must move onto the served model's stream before such a split
   step can be recorded.
-- [ ] **`Graph::run` takes any panic for "did not fit".** It then goes on in smaller pieces, which
+- [x] **`Graph::run` takes any panic for "did not fit".** It then goes on in smaller pieces, which
   hides real bugs. Stops are no longer caught this way since #229. Done means that only allocation
-  failures lead to smaller pieces and everything else is reported.
+  failures lead to smaller pieces and everything else is reported. (2026-12-29: the prompt runner
+  now asserts `place::short_of_memory` — the same classification the decode paths already used —
+  before any weight moves, so a bug or a device that failed for good is reported with the cache
+  restored instead of retried in smaller pieces; test written, not run.)
 - [ ] **A model too large for the free memory never races its route.** Expert banks whose stand-in
   buffers do not fit beside the weights stay on the default (both 35B files). Check that the default
   is right there, or race on a smaller sample.
