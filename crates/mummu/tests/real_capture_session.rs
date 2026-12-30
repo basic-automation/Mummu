@@ -137,7 +137,7 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
         let mut st = g.static_state(1, 256, &dev);
         let t = Tensor::<2, Int>::from_data(TensorData::new(vec![1000], [1, 1]), (&dev, int));
         let p = Tensor::<1, Int>::from_data(TensorData::new(vec![0], [1]), (&dev, int));
-        let _ = g.forward_static(&t, &p, &mut st, 256).into_data();
+        let _ = g.forward_static(&t, &p, &[], &mut st, 256).into_data();
         mummu::backend::return_memory(&dev);
         let before = mummu::backend::persistent_memory(&dev).expect("a CUDA card");
         let (held, banks) = (pool.resident_bytes(), (0..pool.num_layers()).filter_map(|l| pool.bank(l)).map(|b| std::sync::Arc::downgrade(&b)).collect::<Vec<_>>());
@@ -150,7 +150,7 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
         assert!(freed >= held / 10 * 9, "{freed} of {held}");
         // And the state goes on, recorded anew.
         let p = Tensor::<1, Int>::from_data(TensorData::new(vec![1], [1]), (&dev, int));
-        assert!(g.forward_static(&t, &p, &mut st, 256).into_data().iter::<f32>().all(f32::is_finite));
+        assert!(g.forward_static(&t, &p, &[], &mut st, 256).into_data().iter::<f32>().all(f32::is_finite));
     }
 }
 
@@ -278,7 +278,7 @@ fn steps_apart(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Devic
             g.seed_static(&mut st, 0, &cache);
             let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(ids[i]).unwrap()], [1, 1]), (dev, int));
             let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).unwrap()], [1]), (dev, int));
-            let parts = host(g.forward_static(&t, &p, &mut st, 256));
+            let parts = host(g.forward_static(&t, &p, &[], &mut st, 256));
             after();
             let want = host(g.forward(&[ids[i]], prompt.len() + i, &mut cache, dev));
             after();
@@ -308,7 +308,7 @@ fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tenso
         let mut parts = |i: usize| {
             let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(ids[i]).unwrap()], [1, 1]), (dev, int));
             let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).unwrap()], [1]), (dev, int));
-            host(g.forward_static(&t, &p, &mut st, 256))
+            host(g.forward_static(&t, &p, &[], &mut st, 256))
         };
         let n = 0..ids.len();
         let (want, got): (Vec<_>, Vec<_>) = if in_turns {

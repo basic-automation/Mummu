@@ -415,7 +415,7 @@ fn fixed<const D: usize>(like: &Tensor<D>, device: &Device) -> Arc<Mutex<Tensor<
 
 /// Run one decode step of `g` for one sequence, its recordable pieces
 /// replayed. `None`: this step has to run op by op (nothing was run).
-pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, st: &mut GraphStatic, len: usize) -> Option<Tensor<2>> {
+pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, host: &[(u32, usize)], st: &mut GraphStatic, len: usize) -> Option<Tensor<2>> {
     let device = tokens.device();
     if st.kept.off || tokens.dims() != [1, 1] {
         return None;
@@ -495,7 +495,7 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
         let under = Arc::clone(&p.under);
         let _set = under.set(g, st);
         let before = p.parts.is_empty().then(|| crate::backend::persistent_memory(&device)).flatten();
-        let ran = p.run(g, tokens, positions, len, &device);
+        let ran = p.run(g, tokens, positions, host, len, &device);
         if let (Some(before), Ran::Logits(_)) = (before, &ran) {
             let _ = Device::sync(&device);
             let took = crate::backend::persistent_memory(&device).map_or(0, |now| now.saturating_sub(before));
@@ -532,7 +532,7 @@ enum Ran {
 }
 
 impl Parts {
-    fn run(&mut self, g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, len: usize, device: &Device) -> Ran {
+    fn run(&mut self, g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, host: &[(u32, usize)], len: usize, device: &Device) -> Ran {
         refresh(&mut lock(&self.tokens), [0..1, 0..1], tokens);
         refresh(&mut lock(&self.positions), [0..1], positions);
         // The per-layer rows depend on the token alone: look them up where
@@ -592,7 +592,7 @@ impl Parts {
         let mut logits = None;
         for i in 0..self.pieces.len() {
             if i == self.parts.len() {
-                let part = self.make(g, i, &steps, device);
+                let part = self.make(g, i, &steps, host, device);
                 self.parts.push(part);
             }
             match &mut self.parts[i] {
@@ -629,7 +629,7 @@ impl Parts {
                     let mut slots = slots_of(reads);
                     let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
                     let (out, sparse) = under.with(|g, st| {
-                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None, masks: &masks, keys: None, rows: &rows };
+                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, host, steps: &plain, st, sparse: None, masks: &masks, keys: None, rows: &rows };
                         let out = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
                         let Exec::Static { sparse, .. } = cx else { unreachable!() };
                         (out, sparse)
@@ -646,7 +646,7 @@ impl Parts {
                         // behind it replays over it.
                         let from = nodes.end;
                         let y = under.with(|g, st| {
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse, masks: &masks, keys: None, rows: &rows };
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, host, steps: &plain, st, sparse, masks: &masks, keys: None, rows: &rows };
                             g.walk_part(&mut cx, device, &mut slots, from..g.nodes.len())
                         });
                         return Ran::Sparse(y.expect("a causal-LM graph ends in a head"));
@@ -692,7 +692,7 @@ impl Parts {
         written
     }
 
-    fn make(&self, g: &Graph, i: usize, steps: &Arc<StaticSteps>, device: &Device) -> Part {
+    fn make(&self, g: &Graph, i: usize, steps: &Arc<StaticSteps>, host: &[(u32, usize)], device: &Device) -> Part {
         let under = &self.under;
         let leaving = self.leaving(g, i);
         if crate::trace::on("parts") {
@@ -710,7 +710,7 @@ impl Parts {
                 });
                 // The shapes of a step's values are those of its inputs: one
                 // row of the residual's width, which only a run can tell.
-                let shapes = self.shapes(g, &nodes, &reads, &leaving, steps, device);
+                let shapes = self.shapes(g, &nodes, &reads, &leaving, steps, host, device);
                 Part::Plain { nodes, reads, writes: leaving.into_iter().zip(shapes).collect() }
             }
             Piece::Recorded { from, nodes, to } => {
@@ -770,7 +770,7 @@ impl Parts {
                             let rows: Vec<(usize, Tensor<3>)> = row_bufs.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
                             let mut keys = Vec::new();
                             let sparse = preset.as_ref().map(|buf| lock(buf).clone());
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse, masks: &masks, keys: Some(&mut keys), rows: &rows };
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, host, steps: &st_in, st, sparse, masks: &masks, keys: Some(&mut keys), rows: &rows };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
                             let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
                             // A value that is a view of a buffer or of another
@@ -795,14 +795,14 @@ impl Parts {
 
     /// Fixed buffers for the slots `leaving` a plain piece, by running it
     /// once and putting the state back.
-    fn shapes(&self, g: &Graph, nodes: &Range<usize>, reads: &Reads, leaving: &[usize], steps: &Arc<StaticSteps>, device: &Device) -> Vec<Arc<Mutex<Tensor<3>>>> {
+    fn shapes(&self, g: &Graph, nodes: &Range<usize>, reads: &Reads, leaving: &[usize], steps: &Arc<StaticSteps>, host: &[(u32, usize)], device: &Device) -> Vec<Arc<Mutex<Tensor<3>>>> {
         let _ = g;
         self.under.with(|g, st| {
             let mark = st.mark();
             let mut slots = slots_of(reads);
             let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
             let rows: Vec<(usize, Tensor<3>)> = self.rows.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
-            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None, masks: &self.masks, keys: None, rows: &rows };
+            let mut cx = Exec::Static { tokens: &tk, positions: &ps, host, steps, st, sparse: None, masks: &self.masks, keys: None, rows: &rows };
             let _ = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
             let Exec::Static { st, .. } = cx else { unreachable!() };
             st.rewind(mark);
@@ -1195,7 +1195,7 @@ mod tests {
             for i in 0..n {
                 let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i % 30], [1, 1]), (&device, int));
                 let p = Tensor::<1, Int>::from_data(TensorData::new(vec![3 + i], [1]), (&device, int));
-                let y = g.step_static(&t, &p, &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
+                let y = g.step_static(&t, &p, &[], &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
                 assert!(y.iter().all(|v| v.is_finite()));
             }
             st.kept.parts.last().map_or(0, |(_, p)| p.parts.len())

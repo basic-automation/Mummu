@@ -166,7 +166,7 @@ fn main() {
                     use mummu::capture::StaticDecode as _;
                     let tk = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(vec![toks[pos] as i32], [1, 1]), (&dev, int));
                     let ps = burn::tensor::Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(vec![pos as i32], [1]), (&dev, int));
-                    ls = logits(g.forward_static(&tk, &ps, st, mummu::nn::static_kv::bucket(pos, max_ctx)));
+                    ls = logits(g.forward_static(&tk, &ps, &[(toks[pos], pos)], st, mummu::nn::static_kv::bucket(pos, max_ctx)));
                 }
             }
             let target = toks[pos + 1] as usize;

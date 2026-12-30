@@ -128,7 +128,7 @@ pub(crate) fn static_parity(g: &super::Graph, mut cache: super::GraphCache, prom
         let tokens = int(vec![t, t], 2).reshape([2, 1]);
         let positions = int(vec![p, p], 2);
         let len = st.kv_bucket(pos + 1);
-        let got = host(g.step_static(&tokens, &positions, &mut st, len));
+        let got = host(g.step_static(&tokens, &positions, &[(tok, pos), (tok, pos)], &mut st, len));
         let v = want.len();
         for slot in 0..2 {
             let row = &got[slot * v..(slot + 1) * v];

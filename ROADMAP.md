@@ -12120,9 +12120,16 @@
 - [ ] **Stop running the indexer and per-layer embedding nodes one operation at a time.** Ten
   sparse-attention indexer nodes and one per-layer embedding node cut Qwen4's recording. Indexer
   layers cost 10 stops of 0.36 to 0.39 ms, 3.6 to 3.9 ms a token.
-  - [ ] **First, drop needless read-backs.** Position and token id are read back from the card
+  - [x] **First, drop needless read-backs.** Position and token id are read back from the card
     (`host_ints` in `onboard/run.rs`) although the host wrote them just before. Safe and small, but
     alone it removes no cut.
+    *(2026-12-29, done: the step's drivers hand their host copy of token and position per slot to
+    `forward_static`, and the per-slot nodes — indexer, per-layer embedding, unrotated attention's
+    length check — read it there instead of reading the tensors back; the last of those now reads
+    nothing at all outside debug assertions. A recording's closure passes no copy (its buffers move
+    as it runs) and those nodes read back as before; no recording contains one. As said, alone this
+    removes no cut: the indexer still stops the step, it just no longer waits on a read-back of a
+    value the host wrote. Whether the stops get cheaper is for the trace at release testing.)*
   - [x] **Then record the key write and split the embedding node.** Look the table row up on the
     host at the start of the token and record the rest. Together worth about 1 to 3 ms (a guess; the
     first claim was 4 to 10). Done 2026-12-29 in the recorded-in-parts step Qwen4 runs: while

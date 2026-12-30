@@ -1469,7 +1469,7 @@ fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
         for i in 0..8 {
             let at = [3 + i, 12 + i];
             let int = |v: [usize; 2]| Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.map(|v| i32::try_from(v).unwrap()).to_vec(), [2]), (d, crate::backend::int_dtype(d)));
-            let y = values(g.step_static(&int(at.map(|a| ids[a] as usize)).reshape([2, 1]), &int(at), &mut st, 32));
+            let y = values(g.step_static(&int(at.map(|a| ids[a] as usize)).reshape([2, 1]), &int(at), &[], &mut st, 32));
             for (row, at) in y.chunks(super::toys::VOCAB).zip(at) {
                 same("static", at, row);
             }
@@ -1506,7 +1506,7 @@ fn holds(what: &str, g: &Graph, ids: &[u32], want: &[Vec<f64>], d: &Device, with
         }
         for i in 0..10 {
             let at: Vec<usize> = slots.iter().map(|n| n + i).collect();
-            let y = values(g.step_static(&int(at.iter().map(|&a| ids[a] as usize).collect()).reshape([slots.len(), 1]), &int(at.clone()), &mut st, 32));
+            let y = values(g.step_static(&int(at.iter().map(|&a| ids[a] as usize).collect()).reshape([slots.len(), 1]), &int(at.clone()), &[], &mut st, 32));
             for (row, at) in y.chunks(v).zip(at) {
                 same(&format!("a step of {}", slots.len()), at, row);
             }

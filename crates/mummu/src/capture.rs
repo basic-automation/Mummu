@@ -116,10 +116,19 @@ pub trait StaticDecode: CausalLm {
     /// must touch nothing but device tensors (no uploads): it runs inside a
     /// capture window. Every buffer of `state` it advances it must advance
     /// in place.
+    ///
+    /// `host` is the caller's copy of the two inputs, per slot `(token,
+    /// position)`: a node that keeps host state reads its slot's values
+    /// there instead of reading the tensors back, which would wait for
+    /// everything queued before it. Empty when the caller has no copy at
+    /// hand — a recording's closure, whose buffers move as it runs; such a
+    /// node reads back then. No recording contains one: a step that has
+    /// one is not [`Self::static_capturable`].
     fn forward_static(
         &self,
         tokens: &Tensor<2, Int>,
         positions: &Tensor<1, Int>,
+        host: &[(u32, usize)],
         state: &mut Self::State,
         len: usize,
     ) -> Tensor<2>;
@@ -469,7 +478,9 @@ fn forward_erased<M: StaticDecode>(
     // SAFETY: see `ModelPtr`: the step only runs inside `generate_reusing`,
     // which holds `&M` at the address the session recorded.
     let model = unsafe { &*model.0.cast::<M>() };
-    model.forward_static(tokens, positions, state, len)
+    // No host copy: this runs inside a recording, whose buffers move as it
+    // runs (see `StaticDecode::forward_static`).
+    model.forward_static(tokens, positions, &[], state, len)
 }
 
 struct Session<S> {
@@ -775,7 +786,7 @@ for left in (0..TRIES).rev() {
             let len = bucket(past, *max_ctx);
             if mode == StepMode::Static {
                 refresh();
-                let logits = model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len);
+                let logits = model.forward_static(&lock(tokens), &lock(positions), &[(ids[0], past)], &mut lock(kv), len);
                 let argmax = greedy.then(|| {
                     let id = logits.clone().argmax(1).into_data().convert::<i64>();
                     u32::try_from(id.iter::<i64>().next().expect("one row")).unwrap_or(u32::MAX)
