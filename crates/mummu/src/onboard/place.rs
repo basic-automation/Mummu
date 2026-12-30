@@ -971,6 +971,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     let sample: Vec<usize> = which.iter().flat_map(|&c| spread(&(t..rows.len()).filter(|&r| rows[r].class == c).collect::<Vec<_>>(), TIMED)).collect();
     let mut timed_rows: BTreeMap<usize, Vec<RowTimes>> = BTreeMap::new();
     let mut moved_off = Vec::new();
+    let cross_s = st.cross_s;
     let mut card = Card::new(g, st, rows, room);
     // Some parts of each class on the card; a routing part carries the timing
     // of its row, whose router has to be there.
@@ -1036,7 +1037,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                     if let Ok(s) = timed {
                         let of_class = timed_parts.entry(class).or_default();
                         of_class.push(s);
-                        rates[class].full_s = part_card_s(median(of_class.clone()), st.cross_s);
+                        rates[class].full_s = part_card_s(median(of_class.clone()), cross_s);
                     }
                 }
             }
@@ -1383,7 +1384,12 @@ fn rates_line(c: usize, units: usize, r: &Rates) -> String {
     // At home nothing timed is 0; on the card it is `MAX`, and 0 there is a
     // part whose whole timed span was the crossing (`part_card_s`).
     let ms = |s: f64, known: bool| if known { format!("{:.3} ms", s * 1e3) } else { "not timed".into() };
-    let part = if units <= 1 { String::new() } else { format!(", from {} in part", ms(r.mixed[0], r.mixed[0] < f64::MAX)) };
+    let part = if units <= 1 {
+        String::new()
+    } else {
+        let first = r.mixed.first().map_or(f64::MAX, |&(_, s)| s);
+        format!(", from {} in part", ms(first, first < f64::MAX))
+    };
     format!("[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator{part}", ms(r.host_s, r.host_s > 0.0), ms(r.full_s, r.full_s < f64::MAX))
 }
 

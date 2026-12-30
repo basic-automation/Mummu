@@ -2662,6 +2662,7 @@ mod gate_tests {
     #[test]
     fn only_cuda_is_supported() {
         assert!(!supported(&Device::flex()));
+        #[cfg(feature = "rocm")]
         assert!(!supported(&Device::rocm(0)));
         assert!(!supported(&Device::wgpu(burn::tensor::DeviceKind::default())));
         assert_eq!(supported(&Device::cuda(0)), cfg!(feature = "cuda"));

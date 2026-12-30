@@ -143,7 +143,7 @@ impl EarlyFloats {
         if crate::backend::cuda_client(device).is_some() && tensors.iter().all(|t| t.dims()[0] == 1 && t.dtype() == DType::F32) {
             let found: Vec<Found> = tensors
                 .iter()
-                .map(|t| {
+                .map(|&t| {
                     let found = Found::default();
                     drop(Tensor::<2>::from_dispatch(<burn::backend::Dispatch as BufferOf>::float_buffer_of(t.clone().into_dispatch(), found.clone())));
                     found

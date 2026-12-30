@@ -883,7 +883,7 @@ for left in (0..TRIES).rev() {
             drop_graphs(graphs, device);
             dynamic = None;
             *lock(kv) = model.static_state(1, initial_ctx(1, ceiling), device);
-            let sent = model.make_room_after_failure();
+            let sent = StaticDecode::make_room_after_failure(model);
             crate::backend::return_memory(device);
             say_again(1, sent, &e);
             again = true;

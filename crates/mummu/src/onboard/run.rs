@@ -1733,7 +1733,7 @@ impl Graph {
                             // recordings are remade without this form.
                             keys.push((ni, crate::nn::linear(&indexer.k_proj, x.clone())));
                         }
-                        Exec::Static { st, positions, steps, sparse, masks, .. } => {
+                        Exec::Static { st, positions, steps, sparse, masks, host, .. } => {
                             let pos = step_positions(host, positions);
                             let len = steps.steps.first().map_or(0, |s| s.len);
                             let k = pos.len();
@@ -2483,7 +2483,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
     };
     let routing_of = |xt: &Tensor<2>| {
             let _s = crate::prof::scope("moe.route");
-            match (choice, r.router()) {
+            match (&choice, r.router()) {
                 (Some(c), _) => c.read(xt, r.n_experts),
                 (None, Some(own)) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, xt.clone()), r.n_experts, p.pool.top_k(r.top_k)),
                 (None, None) => unreachable!("a layer that follows has a choice"),
@@ -2499,14 +2499,14 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
-        if let Some(y) = choice.and_then(|c| p.pool.run_routed_split(p.layer, c, &xt)) {
+        if let Some(y) = choice.as_ref().and_then(|c| p.pool.run_routed_split(p.layer, c.clone(), &xt)) {
             return y;
         }
         let routing = routing_of(&xt);
         p.pool.run_layer(p.layer, xt, &routing)
     };
-    let routed = match choice {
-        Some(c) => p.pool.run_routed_device(p.layer, c, xt.clone(), step, &per_expert),
+    let routed = match &choice {
+        Some(c) => p.pool.run_routed_device(p.layer, c.clone(), xt.clone(), step, &per_expert),
         None => per_expert(xt.clone()),
     };
     with_always(p, xt, routed.reshape([b * t, e]), step).reshape([b, t, e])

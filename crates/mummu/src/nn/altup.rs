@@ -156,7 +156,8 @@ impl AltUpEnds {
 /// `y` at `x`'s root mean square, row by row.
 fn rescaled(y: Tensor<3>, x: &Tensor<3>) -> Tensor<3> {
     let rms = |v: &Tensor<3>| v.clone().powi_scalar(2).mean_dim(2).sqrt();
-    y.mul(rms(x).div(rms(&y)))
+    let scale = rms(x).div(rms(&y));
+    y.mul(scale)
 }
 
 /// A layer's per-layer rows under alternating updates: read through the
@@ -219,7 +220,7 @@ mod tests {
     }
 
     fn norm(gamma: &[f32], device: &Device) -> RmsNorm {
-        let mut n = crate::nn::rms_norm(gamma.len(), 0.0, device);
+        let mut n = crate::nn::rms_norm(gamma.len(), 1e-12, device);
         n.gamma = Param::from_tensor(Tensor::from_data(TensorData::new(gamma.to_vec(), [gamma.len()]), device));
         n
     }

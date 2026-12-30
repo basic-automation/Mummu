@@ -127,6 +127,11 @@ const ANNOTATIONS: &[&str] = &[
     "writeOnly",
 ];
 
+/// Maximum nesting depth for JSON Schema compilation, feasibility checks,
+/// and partial JSON parsing, preventing stack overflow on deeply nested or
+/// cyclic schemas.
+const MAX_DEPTH: usize = 64;
+
 struct Compiler {
     /// Raw `$defs` values, compiled lazily so recursive schemas work: a
     /// `$ref` reserves its slot before the target is compiled.
@@ -156,7 +161,7 @@ impl Schema {
             defs: (0..raw_defs.len()).map(|_| None).collect(),
             raw_defs,
         };
-        let root = cx.node(doc)?;
+        let root = cx.node(doc, 0)?;
         // Compile every definition the root reached (slots left `None` are
         // unreferenced; give them `Any` so indices stay stable).
         let defs = cx
@@ -180,7 +185,7 @@ impl Schema {
     }
 
     fn can_be_container(&self, node: &Node, depth: usize) -> bool {
-        if depth > 64 {
+        if depth > MAX_DEPTH {
             return false;
         }
         match node {
@@ -200,16 +205,19 @@ impl Schema {
 }
 
 impl Compiler {
-    fn node(&mut self, doc: &Value) -> Result<Node, String> {
+    fn node(&mut self, doc: &Value, depth: usize) -> Result<Node, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("JSON Schema nesting exceeds maximum depth of {MAX_DEPTH}"));
+        }
         match doc {
             Value::Bool(true) => Ok(Node::Any),
             Value::Bool(false) => Ok(Node::Never),
-            Value::Object(obj) => self.object_node(obj),
+            Value::Object(obj) => self.object_node(obj, depth),
             _ => Err("a schema must be an object or a boolean".into()),
         }
     }
 
-    fn object_node(&mut self, obj: &Map<String, Value>) -> Result<Node, String> {
+    fn object_node(&mut self, obj: &Map<String, Value>, depth: usize) -> Result<Node, String> {
         // Combinators and `$ref` may sit beside ordinary keywords; the
         // whole object is the conjunction of its parts.
         let mut parts: Vec<Node> = Vec::new();
@@ -218,7 +226,7 @@ impl Compiler {
             rest.remove(key);
         }
         if let Some(r) = rest.remove("$ref") {
-            parts.push(self.reference(&r)?);
+            parts.push(self.reference(&r, depth)?);
         }
         for (key, make) in [
             ("anyOf", Node::AnyOf as fn(Vec<Node>) -> Node),
@@ -232,13 +240,13 @@ impl Compiler {
                     .ok_or_else(|| format!("`{key}` must be a non-empty array of schemas"))?;
                 let nodes = list
                     .iter()
-                    .map(|s| self.node(s))
+                    .map(|s| self.node(s, depth + 1))
                     .collect::<Result<Vec<_>, _>>()?;
                 parts.push(make(nodes));
             }
         }
         if !rest.is_empty() {
-            parts.push(self.typed_node(&rest)?);
+            parts.push(self.typed_node(&rest, depth)?);
         }
         Ok(match parts.len() {
             0 => Node::Any,
@@ -247,7 +255,7 @@ impl Compiler {
         })
     }
 
-    fn reference(&mut self, r: &Value) -> Result<Node, String> {
+    fn reference(&mut self, r: &Value, depth: usize) -> Result<Node, String> {
         let r = r
             .as_str()
             .ok_or_else(|| "`$ref` must be a string".to_string())?;
@@ -268,14 +276,14 @@ impl Compiler {
             // Reserve before compiling so a recursive schema terminates.
             self.defs[idx] = Some(Node::Any);
             let raw = self.raw_defs[idx].1.clone();
-            self.defs[idx] = Some(self.node(&raw)?);
+            self.defs[idx] = Some(self.node(&raw, depth + 1)?);
         }
         Ok(Node::Ref(idx))
     }
 
     /// A schema object with no combinators left: `enum`/`const`, or a
     /// `type` with its type-specific keywords.
-    fn typed_node(&mut self, obj: &Map<String, Value>) -> Result<Node, String> {
+    fn typed_node(&mut self, obj: &Map<String, Value>, depth: usize) -> Result<Node, String> {
         for key in obj.keys() {
             match key.as_str() {
                 k if ANNOTATIONS.contains(&k) => {}
@@ -325,14 +333,14 @@ impl Compiler {
                 || obj.contains_key("minProperties")
                 || obj.contains_key("maxProperties")
             {
-                parts.push(self.object_family(obj, false)?);
+                parts.push(self.object_family(obj, false, depth)?);
             }
             if obj.contains_key("items")
                 || obj.contains_key("prefixItems")
                 || obj.contains_key("minItems")
                 || obj.contains_key("maxItems")
             {
-                parts.push(self.array_family(obj, false)?);
+                parts.push(self.array_family(obj, false, depth)?);
             }
             if obj.contains_key("minLength") || obj.contains_key("maxLength") {
                 parts.push(Node::Str {
@@ -350,8 +358,8 @@ impl Compiler {
         let mut branches = Vec::new();
         for t in types {
             branches.push(match t {
-                "object" => self.object_family(obj, true)?,
-                "array" => self.array_family(obj, true)?,
+                "object" => self.object_family(obj, true, depth)?,
+                "array" => self.array_family(obj, true, depth)?,
                 "string" => Node::Str {
                     min: count(obj, "minLength")?,
                     max: count(obj, "maxLength")?,
@@ -376,14 +384,14 @@ impl Compiler {
         })
     }
 
-    fn object_family(&mut self, obj: &Map<String, Value>, binds: bool) -> Result<Node, String> {
+    fn object_family(&mut self, obj: &Map<String, Value>, binds: bool, depth: usize) -> Result<Node, String> {
         let mut props = Vec::new();
         if let Some(p) = obj.get("properties") {
             let p = p
                 .as_object()
                 .ok_or_else(|| "`properties` must be an object of schemas".to_string())?;
             for (name, sub) in p {
-                props.push((name.clone(), self.node(sub)?));
+                props.push((name.clone(), self.node(sub, depth + 1)?));
             }
         }
         let required = match obj.get("required") {
@@ -401,7 +409,7 @@ impl Compiler {
         let additional = match obj.get("additionalProperties") {
             None | Some(Value::Bool(true)) => Additional::Allow,
             Some(Value::Bool(false)) => Additional::Deny,
-            Some(sub) => Additional::Schema(Box::new(self.node(sub)?)),
+            Some(sub) => Additional::Schema(Box::new(self.node(sub, depth + 1)?)),
         };
         Ok(Node::Object {
             props,
@@ -413,21 +421,21 @@ impl Compiler {
         })
     }
 
-    fn array_family(&mut self, obj: &Map<String, Value>, binds: bool) -> Result<Node, String> {
+    fn array_family(&mut self, obj: &Map<String, Value>, binds: bool, depth: usize) -> Result<Node, String> {
         let mut prefix = Vec::new();
         if let Some(p) = obj.get("prefixItems") {
             let p = p
                 .as_array()
                 .ok_or_else(|| "`prefixItems` must be an array of schemas".to_string())?;
             for sub in p {
-                prefix.push(self.node(sub)?);
+                prefix.push(self.node(sub, depth + 1)?);
             }
         }
         let items = match obj.get("items") {
             None => Some(Box::new(Node::Any)),
             Some(Value::Bool(false)) => None,
             Some(Value::Bool(true)) => Some(Box::new(Node::Any)),
-            Some(sub) => Some(Box::new(self.node(sub)?)),
+            Some(sub) => Some(Box::new(self.node(sub, depth + 1)?)),
         };
         Ok(Node::Array {
             prefix,
@@ -537,11 +545,14 @@ impl Parser<'_> {
         self.bytes.get(self.at).copied()
     }
 
-    fn value(&mut self) -> Partial {
+    fn value(&mut self, depth: usize) -> Partial {
+        if depth > MAX_DEPTH {
+            return Partial::Missing;
+        }
         match self.peek() {
             None => Partial::Missing,
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => self.object(depth + 1),
+            Some(b'[') => self.array(depth + 1),
             Some(b'"') => {
                 let (s, done) = self.string();
                 Partial::Str(s, done)
@@ -682,7 +693,7 @@ impl Parser<'_> {
         Some(char::from_u32(first).unwrap_or('\u{FFFD}'))
     }
 
-    fn array(&mut self) -> Partial {
+    fn array(&mut self, depth: usize) -> Partial {
         self.at += 1; // [
         let mut items = Vec::new();
         loop {
@@ -695,12 +706,12 @@ impl Parser<'_> {
                 Some(b',') => {
                     self.at += 1;
                 }
-                Some(_) => items.push(self.value()),
+                Some(_) => items.push(self.value(depth)),
             }
         }
     }
 
-    fn object(&mut self) -> Partial {
+    fn object(&mut self, depth: usize) -> Partial {
         self.at += 1; // {
         let mut entries: Vec<Entry> = Vec::new();
         loop {
@@ -722,7 +733,7 @@ impl Parser<'_> {
                     };
                     if key_done && self.peek() == Some(b':') {
                         self.at += 1;
-                        let v = self.value();
+                        let v = self.value(depth);
                         if v != Partial::Missing {
                             entry.value = Some(v);
                         }
@@ -736,7 +747,7 @@ impl Parser<'_> {
 }
 
 fn parse_partial(text: &[u8]) -> Partial {
-    Parser { bytes: text, at: 0 }.value()
+    Parser { bytes: text, at: 0 }.value(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +758,13 @@ impl Schema {
     /// Could `partial` still be completed into a document this schema
     /// accepts? For a complete partial this is exact validation.
     fn feasible(&self, node: &Node, partial: &Partial) -> bool {
+        self.feasible_at(node, partial, 0)
+    }
+
+    fn feasible_at(&self, node: &Node, partial: &Partial, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
         if matches!(partial, Partial::Missing) {
             return !matches!(node, Node::Never);
         }
@@ -756,7 +774,7 @@ impl Schema {
             Node::Ref(i) => self
                 .defs
                 .get(*i)
-                .is_some_and(|n| self.feasible(n, partial)),
+                .is_some_and(|n| self.feasible_at(n, partial, depth + 1)),
             Node::Enum(values) => values.iter().any(|v| prefix_of(partial, v)),
             Node::Str { min, max, binds } => match partial {
                 Partial::Str(s, done) => {
@@ -790,6 +808,7 @@ impl Schema {
                     *max,
                     entries,
                     *done,
+                    depth + 1,
                 ),
                 _ => !binds,
             },
@@ -809,21 +828,21 @@ impl Schema {
                     }
                     elems.iter().enumerate().all(|(i, elem)| {
                         let node = prefix.get(i).or(items.as_deref());
-                        node.is_some_and(|n| self.feasible(n, elem))
+                        node.is_some_and(|n| self.feasible_at(n, elem, depth + 1))
                     })
                 }
                 _ => !binds,
             },
-            Node::AnyOf(nodes) => nodes.iter().any(|n| self.feasible(n, partial)),
+            Node::AnyOf(nodes) => nodes.iter().any(|n| self.feasible_at(n, partial, depth + 1)),
             Node::OneOf(nodes) => {
-                let hits = nodes.iter().filter(|n| self.feasible(n, partial)).count();
+                let hits = nodes.iter().filter(|n| self.feasible_at(n, partial, depth + 1)).count();
                 if partial.is_complete() {
                     hits == 1
                 } else {
                     hits >= 1
                 }
             }
-            Node::AllOf(nodes) => nodes.iter().all(|n| self.feasible(n, partial)),
+            Node::AllOf(nodes) => nodes.iter().all(|n| self.feasible_at(n, partial, depth + 1)),
         }
     }
 
@@ -837,6 +856,7 @@ impl Schema {
         max: Option<usize>,
         entries: &[Entry],
         done: bool,
+        depth: usize,
     ) -> bool {
         if max.is_some_and(|max| entries.len() > max) {
             return false;
@@ -868,7 +888,7 @@ impl Schema {
                 },
             };
             if let (Some(node), Some(value)) = (node, &entry.value)
-                && !self.feasible(node, value)
+                && !self.feasible_at(node, value, depth)
             {
                 return false;
             }
@@ -1136,5 +1156,63 @@ mod tests {
         assert!(c.allows(1));
         c.accept(1);
         assert!(c.is_complete());
+    }
+
+    #[test]
+    fn deeply_nested_schema_returns_error_instead_of_stack_overflow() {
+        let mut doc = json!({"type": "string"});
+        for _ in 0..=MAX_DEPTH + 4 {
+            doc = json!({
+                "type": "object",
+                "properties": { "nested": doc }
+            });
+        }
+        let err = Schema::compile(&doc).expect_err("deeply nested schema must be rejected");
+        assert!(err.contains("depth"), "expected depth error, got: {err}");
+    }
+
+    #[test]
+    fn recursive_ref_schema_terminates_without_stack_overflow() {
+        // Recursive linked-list schema: compiles and validates bounded nesting.
+        let s = schema(json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {
+                        "val": {"type": "integer"},
+                        "next": {"$ref": "#/$defs/node"}
+                    },
+                    "required": ["val"],
+                    "additionalProperties": false
+                }
+            },
+            "$ref": "#/$defs/node"
+        }));
+        assert!(admits_all(&s, r#"{"val": 1, "next": {"val": 2}}"#));
+        assert!(!admits_all(&s, r#"{"val": "bad"}"#));
+
+        // Direct self-referential `$ref` cycle: rejected as non-container
+        // without overflowing the stack.
+        let direct_cycle = json!({
+            "$defs": { "loop": { "$ref": "#/$defs/loop" } },
+            "$ref": "#/$defs/loop"
+        });
+        assert!(Schema::compile(&direct_cycle).is_err());
+
+        // Self-referential cycle reachable through `anyOf`: compiles, and
+        // feasibility terminates cleanly without stack overflow.
+        let cycle_anyof = schema(json!({
+            "$defs": {
+                "loop": {
+                    "anyOf": [
+                        { "$ref": "#/$defs/loop" },
+                        { "type": "object", "properties": { "x": { "type": "integer" } }, "additionalProperties": false }
+                    ]
+                }
+            },
+            "$ref": "#/$defs/loop"
+        }));
+        assert!(admits_all(&cycle_anyof, r#"{"x": 1}"#));
+        assert!(!admits_all(&cycle_anyof, r#"{"x": "nope"}"#));
     }
 }

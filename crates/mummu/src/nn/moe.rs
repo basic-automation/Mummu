@@ -1850,14 +1850,10 @@ impl ExpertPool {
     /// [`PREFETCH_BUDGET_BYTES`] and [`PREFETCH_EXPERTS`] a layer, so a
     /// cold pool (no history) and a resident one advise nothing, and a
     /// wrong guess costs bounded readahead, never correctness:
-    /// placement only affects speed. `MUMMU_NO_PREFETCH` turns it off.
+    /// placement only affects speed.
     /// Returns the bytes advised.
     pub fn prefetch_ahead(&self, layer: usize) -> u64 {
         use std::sync::atomic::Ordering;
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var_os("MUMMU_NO_PREFETCH").is_some()) {
-            return 0;
-        }
         let next = layer + 1;
         if next >= self.num_layers() || self.counted[next].load(Ordering::Relaxed) == 0 {
             return 0;

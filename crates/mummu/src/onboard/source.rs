@@ -143,7 +143,15 @@ impl Sources {
                 read.len()
             };
             if self.loading.load(Ordering::Relaxed) {
-                crate::progress::advance(done as u64, self.pack.bytes_read());
+                #[cfg(test)]
+                let _turn = crate::progress::test_turn();
+                #[cfg(test)]
+                let counts = _turn.is_some();
+                #[cfg(not(test))]
+                let counts = true;
+                if counts {
+                    crate::progress::advance(done as u64, self.pack.bytes_read());
+                }
             }
         }
         Some(t)

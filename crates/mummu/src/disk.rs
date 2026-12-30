@@ -276,6 +276,8 @@ struct Fill<'a> {
     experts: Option<&'a Experts>,
     entries: HashMap<ParamId, String>,
     done: u64,
+    #[cfg(test)]
+    _turn: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl<'a> Fill<'a> {
@@ -285,9 +287,25 @@ impl<'a> Fill<'a> {
         experts: Option<&'a Experts>,
         matrices: usize,
     ) -> Result<Self, String> {
-        crate::progress::begin(crate::progress::Phase::Loading, matrices as u64, crate::progress::Unit::Tensors);
+        #[cfg(test)]
+        let turn = crate::progress::test_turn();
+        #[cfg(test)]
+        let counts = turn.is_some();
+        #[cfg(not(test))]
+        let counts = true;
+        if counts {
+            crate::progress::begin(crate::progress::Phase::Loading, matrices as u64, crate::progress::Unit::Tensors);
+        }
         eprintln!("[mummu] load: {matrices} matrices from the pack");
-        Ok(Self { pack, now, experts, entries: HashMap::new(), done: 0 })
+        Ok(Self {
+            pack,
+            now,
+            experts,
+            entries: HashMap::new(),
+            done: 0,
+            #[cfg(test)]
+            _turn: turn,
+        })
     }
 
     fn entry(&self, name: &str) -> Result<&'a TensorEntry, String> {
@@ -298,6 +316,10 @@ impl<'a> Fill<'a> {
     fn note(&mut self, id: ParamId, name: &str) {
         self.entries.insert(id, name.to_string());
         self.done += 1;
+        #[cfg(test)]
+        if self._turn.is_none() {
+            return;
+        }
         if self.now.is_some() {
             crate::progress::advance(self.done, self.pack.bytes_read());
         }

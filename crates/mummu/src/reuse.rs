@@ -67,10 +67,9 @@
 //! on a background thread (reading a card's KV back must not stall the
 //! request that just prefilled), entries under [`MIN_PERSIST_TOKENS`]
 //! tokens are not worth a file, and the directory is pruned to
-//! [`MAX_DISK_ENTRIES`] entries / [`MAX_DISK_BYTES`]. `MUMMU_KV_PERSIST=off`
-//! turns the disk half off; `MUMMU_AUTO=off` already turns all of reuse
-//! off. A file whose header hash, checksum, or state shape does not verify
-//! is ignored, never trusted.
+//! [`MAX_DISK_ENTRIES`] entries / [`MAX_DISK_BYTES`]. `MUMMU_AUTO=off`
+//! turns all of reuse off. A file whose header hash, checksum, or state shape
+//! does not verify is ignored, never trusted.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -627,12 +626,8 @@ impl Store {
         self.drop_disk();
     }
 
-    /// Where this store's disk entries live, when it knows its weights and
-    /// the disk half is on.
+    /// Where this store's disk entries live, when it knows its weights.
     fn disk_dir(&self) -> Option<std::path::PathBuf> {
-        if std::env::var("MUMMU_KV_PERSIST").is_ok_and(|v| v == "off" || v == "0") {
-            return None;
-        }
         self.key.as_ref().map(|k| crate::persist::dir().join(format!("{}-kv", crate::persist::name_of(k))))
     }
 

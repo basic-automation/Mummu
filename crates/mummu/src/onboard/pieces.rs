@@ -879,6 +879,7 @@ impl Parts {
                 let masks = self.masks.clone();
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
                 let row_bufs = self.rows.clone();
+                let host = host.to_vec();
                 let step = record(
                     under,
                     device,
@@ -899,7 +900,7 @@ impl Parts {
                             let rows: Vec<(usize, Tensor<3>)> = row_bufs.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
                             let mut keys = Vec::new();
                             let sparse = preset.as_ref().map(|buf| lock(buf).clone());
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, host, steps: &st_in, st, sparse, masks: &masks, keys: Some(&mut keys), rows: &rows };
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, host: &host, steps: &st_in, st, sparse, masks: &masks, keys: Some(&mut keys), rows: &rows };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
                             let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
                             // A value that is a view of a buffer or of another
@@ -1404,10 +1405,10 @@ mod tests {
         assert!(r.pool.has_always(r.layer), "the toy has a shared expert");
         let x = Tensor::<2>::ones([1, super::super::toys::HIDDEN], (&device, burn::tensor::DType::F32));
         let sent = Sent { x: x.clone(), route: x.clone(), here: None };
-        let split = Split::new(r, 0, &sent, &device);
+        let split = super::Split::new(r, 0, &sent, &device);
         assert!(split.always_here, "the middle recording holds the shared expert");
         let here = split.here.as_ref().expect("a recording to start").output().clone();
-        let want = super::run::with_always(r, x.clone(), x.clone().zeros_like(), true);
+        let want = super::super::run::with_always(r, x.clone(), x.clone().zeros_like(), true);
         let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("reads back");
         assert_eq!(read(here.clone()), read(want), "the shared expert alone, once");
         let home = Mutex::new(x.clone().mul_scalar(2.0));

@@ -220,7 +220,7 @@ fn reseeding_a_slot_replaces_every_kind_of_state() {
             let tokens = int(i32::try_from(tok).unwrap()).reshape([1, 1]);
             let positions = int(i32::try_from(pos).unwrap());
             let len = st.kv_bucket(pos + 1);
-            host(g.step_static(&tokens, &positions, st, len))
+            host(g.step_static(&tokens, &positions, &[(tok, pos)], st, len))
         };
         // The first request fills the slot and advances it.
         let mut st = g.new_static(1, 64, &device);

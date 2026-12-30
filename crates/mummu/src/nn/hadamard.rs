@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use burn::tensor::{Device, Tensor, TensorData};
-use mummu_num::f32_from_usize;
+use mummu_num::{f32_from_usize, f64_from_usize, narrow};
 
 use crate::gguf::{GgufFile, GgufValue};
 
@@ -299,14 +299,82 @@ impl HadamardSpec {
                 *v *= s;
             }
         }
-        let scale = 1.0 / f32_from_usize(self.block).sqrt();
         for chunk in x.chunks_mut(self.block) {
-            mummu_mix::hadamard::fwht(chunk);
-            for v in chunk.iter_mut() {
-                *v *= scale;
+            fwht_normalized(chunk);
+        }
+        Ok(())
+    }
+
+    /// The inverse transform on host memory: normalized blockwise WHT first,
+    /// then signs — exact host mirror of [`DeviceConsts::inverse`] and the
+    /// exact inverse of [`Self::forward_host`].
+    ///
+    /// # Errors
+    ///
+    /// An error when the block does not divide `x.len()`, or (explicit
+    /// sign mode) when `x.len()` has no declared sign vector.
+    pub fn inverse_host(&self, x: &mut [f32]) -> Result<(), String> {
+        let width = x.len();
+        if !width.is_multiple_of(self.block) {
+            return Err(format!(
+                "prism.hadamard block {} does not divide width {width}",
+                self.block
+            ));
+        }
+        for chunk in x.chunks_mut(self.block) {
+            fwht_normalized(chunk);
+        }
+        if let Some(s) = self.signs_for(width)? {
+            for (v, s) in x.iter_mut().zip(s) {
+                *v *= s;
             }
         }
         Ok(())
+    }
+}
+
+/// In-place orthonormal Sylvester Walsh–Hadamard transform `H_n = (1/√n)·F_n`
+/// (`H_nᵀ H_n = I_n`, `O(n log n)` butterfly).
+///
+/// # Panics
+///
+/// Panics if `x.len()` is not a positive power of two.
+pub fn fwht_normalized(x: &mut [f32]) {
+    let n = x.len();
+    assert!(
+        n.is_power_of_two(),
+        "fwht_normalized: length {n} is not a power of two"
+    );
+    if n == 1 {
+        return;
+    }
+    mummu_mix::hadamard::fwht(x);
+    let scale = narrow(1.0 / f64_from_usize(n).sqrt());
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
+/// Apply [`fwht_normalized`] in-place to each contiguous power-of-two block
+/// in `blocks`, forming an exact block-diagonal orthogonal transform
+/// `diag(H_{b_0}, H_{b_1}, …)` on `x`.
+///
+/// # Panics
+///
+/// Panics if the sum of `blocks` does not equal `x.len()` or if any block size
+/// is not a positive power of two.
+pub fn apply_blocks_fwht(x: &mut [f32], blocks: &[usize]) {
+    let total: usize = blocks.iter().sum();
+    assert_eq!(
+        total,
+        x.len(),
+        "apply_blocks_fwht: block sum {total} does not match slice length {}",
+        x.len()
+    );
+    let mut off = 0;
+    for &b in blocks {
+        fwht_normalized(&mut x[off..off + b]);
+        off += b;
     }
 }
 
@@ -697,6 +765,13 @@ mod tests {
         }
         for (g, w) in got.iter().zip(&want) {
             assert!((g - w).abs() < 1e-5, "{g} vs {w}");
+        }
+        let mut round_trip = want;
+        for row in round_trip.chunks_mut(24) {
+            s.inverse_host(row).unwrap();
+        }
+        for (r, v) in round_trip.iter().zip(&vals) {
+            assert!((r - v).abs() < 1e-5, "{r} vs {v}");
         }
         let back = consts
             .inverse(consts.forward(x))

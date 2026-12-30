@@ -287,7 +287,9 @@ impl Toy {
         let mut t = Self::borrowing().gelu();
         t.arch = "gemma3n";
         t.x.altup = Some(AltUp { inputs: 4, active: 0, laurel_rank: 8 });
-=======
+        t
+    }
+
     /// Gemma 4's mixture: a dense gated part beside the routed experts in
     /// every layer, each on its own norms, the router scaled and reading
     /// the residual, the experts in one fused gate/up bank.
@@ -574,7 +576,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 24] = [
+        let all: [(&str, fn() -> Self); 25] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),

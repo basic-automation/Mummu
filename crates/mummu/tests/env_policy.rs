@@ -26,6 +26,7 @@ const ALLOWED: &[&str] = &[
     "MUMMU_APP_OPENAI",
     "MUMMU_MODELS_DIR",
     "MUMMU_CACHE_DIR",
+    "MUMMU_CALIB_DIR",
     "MUMMU_BUILD_SHA",
     // Debugging aids: tracing, profiling, the reference-arithmetic
     // emulation, turning auto or the eval transcriber off to see the

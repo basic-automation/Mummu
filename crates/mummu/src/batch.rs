@@ -499,7 +499,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             self.graphs.clear();
             self.inputs.clear();
             self.state = None;
-            let sent = model.make_room_after_failure();
+            let sent = StaticDecode::make_room_after_failure(model);
             crate::backend::return_memory(&device);
             crate::capture::say_again(self.seqs.len(), sent, &e);
         }
