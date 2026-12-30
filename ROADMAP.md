@@ -12189,6 +12189,13 @@
   a time at 28.9 ms, and uses a faded hit rate); elsewhere 87 ms against 55 and, on 22 Dec, 25
   tokens/s against 6. Router and shared expert are counted twice, in the trunk part and in the row.
   Price the trunk from recorded pieces.
+  *(2026-12-29: two of the cancelling errors are out. A pool row is now timed for its experts
+  alone — the choice is made ahead and the always-on expert left out (`ExpertsOnly`) — so router
+  and shared expert are priced once, with the trunk part they move with; saved rates were re-keyed
+  (v11) so the old double-counted ones are not read back. The drafting part is charged as often
+  as drafting was seen to run, like its row, not every token. Still open: pricing the trunk from
+  recorded pieces instead of part by part, the faded hit rate, and checking the prediction
+  against a measured token on the 35B — release testing.)*
 - [ ] **Unknowns of the 35B step.** True number of missed experts in timed steps; number and cost of
   exchanges in them; what limits the processor part (starting threads, cache misses or memory); why
   single passes fall to 10 tokens/s; why Mummu holds more experts on the card (3,470 to 3,600) than

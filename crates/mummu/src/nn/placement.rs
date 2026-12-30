@@ -1114,6 +1114,27 @@ mod tests {
     }
 
     #[test]
+    fn a_drafting_part_is_charged_as_often_as_drafting_runs() {
+        // A trunk part, its row, and a drafting part with its row: the
+        // drafting pair at a quarter of tokens. Each priced once, at its
+        // share: charged every token, the drafting graph alone added
+        // milliseconds no token paid (Qwen4-35B, 2026-12).
+        let part = Row { unit_bytes: MIB, units: 1, k: 1, ..row(1, 1) };
+        let mut rows = vec![part.clone(), part, row(16, 4), row(16, 4)];
+        rows[1].calls = 0.25;
+        rows[3].calls = 0.25;
+        let links = [Link { part: 0, row: Some(2) }, Link { part: 1, row: Some(3) }];
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[64 * MIB] };
+        let held: Held = vec![None; 4];
+        // Host prices: part 4 ms + row 4 ms, the drafting pair a quarter.
+        assert!((p.predict(&[rates()], &held) - 10.0e-3).abs() < 1e-12, "{}", p.predict(&[rates()], &held));
+        rows[1].calls = 0.0;
+        rows[3].calls = 0.0;
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[64 * MIB] };
+        assert!((p.predict(&[rates()], &held) - 8.0e-3).abs() < 1e-12, "unmeasured drafting is not charged");
+    }
+
+    #[test]
     fn hot_experts_move_in_and_cold_ones_out() {
         let mut usage = Usage::default();
         let units = 16;

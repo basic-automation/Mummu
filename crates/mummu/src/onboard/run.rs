@@ -2352,6 +2352,33 @@ impl CausalLm for Graph {
 
 thread_local! {
     static WITHOUT_EXPERTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXPERTS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, this thread's routed nodes run their experts alone:
+/// no router (the choice is given, as a following layer's is) and no
+/// always-on expert. The planner prices a pool row so, for the router and
+/// the shared expert are priced with the trunk part they move with
+/// ([`WithoutExperts`]); timing them in both charged them twice in the
+/// plan's predicted token time.
+pub(super) struct ExpertsOnly;
+
+impl ExpertsOnly {
+    pub(super) fn here() -> Self {
+        EXPERTS_ONLY.set(true);
+        Self
+    }
+}
+
+impl Drop for ExpertsOnly {
+    fn drop(&mut self) {
+        EXPERTS_ONLY.set(false);
+    }
+}
+
+/// Is this thread pricing experts alone ([`ExpertsOnly`])?
+pub(super) fn experts_only() -> bool {
+    EXPERTS_ONLY.get()
 }
 
 /// While this lives, this thread's routed nodes do all but their experts:
@@ -2427,7 +2454,12 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
         return with_always(p, xt.clone(), xt, step).reshape([b, t, e]);
     }
     let route: Option<Tensor<2>> = route.map(|r| r.flatten(0, 1));
-    let choice = r.choice(&p.pool, route.as_ref());
+    // Priced alone, the choice is given even where the layer has a router
+    // of its own: the router is the trunk part's to price.
+    let choice = match (&route, experts_only()) {
+        (Some(route), true) => Some(crate::nn::Choice::Made(route)),
+        _ => r.choice(&p.pool, route.as_ref()),
+    };
     let routing_of = |xt: &Tensor<2>| {
             let _s = crate::prof::scope("moe.route");
             match (choice, r.router()) {
@@ -2463,6 +2495,9 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
 /// bias ([`crate::nn::ExpertPool::with_plain`]). `step`: as
 /// [`routed`]'s; only such a row is worth framed launches.
 pub(super) fn with_always(p: &super::ir::ExpertLayer, xt: Tensor<2>, sum: Tensor<2>, step: bool) -> Tensor<2> {
+    if experts_only() {
+        return sum;
+    }
     // What the layer adds whichever experts ran: the down bias of a part
     // split without a gate, and its expert without a gate every row runs.
     let sum = p.pool.with_plain(p.layer, &xt, sum);
