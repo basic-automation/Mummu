@@ -13692,7 +13692,10 @@
   the upsampling with separate multiply and add where PyTorch uses a fused one. SNR of this piece
   against PyTorch is 68 dB, and 147 dB with the fused form. Main at `4d797cb8` still has the
   separate form. Not urgent and not audible as far as known; done when the fused form is in and the
-  reference SNR file is remade.
+  reference SNR file is remade. The fused form landed 2026-12-29 under the duplicate occurrence
+  above ("Kokoro's excitation signal differs slightly…", `audio::source::upsampled`); what remains
+  here is remaking the reference SNR file against PyTorch, which needs the reference recordings and
+  is release testing.
 - [x] **Converted Kokoro written, checked and published (`voice-moe-v1`, 28 December 2026).**
   `kokoro-82m-moe.tar`, 326,092,800 bytes, is on the mummu-models repository with its GGUF,
   `config.json`, the original's per-sentence SNR (`teacher-snr.txt`: 37.90, 30.56, 36.95, 28.26 and
