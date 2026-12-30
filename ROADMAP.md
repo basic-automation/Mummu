@@ -10506,7 +10506,16 @@
     all experts missing and after an exchange; a forced host error ends in an error, not a hang;
     keep it only if the fixed cost of a row falls below 0.3 ms. Saved placement prices then need a
     new version. The first claim of 8 to 13 ms was checked and cut to 2 to 5 ms (a guess), because
-    the "17.5 ms fixed cost" is the intercept of a fitted line and not a measured stop.
+    the "17.5 ms fixed cost" is the intercept of a fitted line and not a measured stop. Checked
+    29 Dec 2026: the logits leg is now a test against today's cut
+    (`gpu_a_split_toys_logits_do_not_depend_on_who_is_resident`, CUDA, ignored like the other card
+    tests): the routed toy recorded in pieces, routed on the host so every layer is cut, answers
+    as the unrecorded all-at-home run with none, some and all experts missing, and after an
+    exchange under the same recordings. It is written, not yet run on a card. The forced-host-
+    error leg has nothing to force today: the split middle (`Split::middle`) has no injectable
+    error point and no error to return — a failed read panics, the host's sum cannot fail — so
+    that leg waits on stage b's flag, whose release-on-error is what it has to prove. The 0.3 ms
+    keep/drop measurement and the placement-price version bump remain, as release testing.
 - [ ] **Decide on the card-feeding threads that stay awake (branch `claude/awake-queue`, paused).**
   Two threads that hand work to the card fall asleep about 28 times a token while the processor
   calculates. Keeping them awake cut a Qwen4-35B token by 12 to 16% in two comparisons (about 48 to
