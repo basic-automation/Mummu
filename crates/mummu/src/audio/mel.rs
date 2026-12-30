@@ -1,5 +1,12 @@
 //! Speech in: a resampler and the log-mel spectrogram speech recognisers are
 //! trained on (25 ms Hann windows every 10 ms at 16 kHz, 30 s at a time).
+//! The transform is the shared [`crate::nn::stft::Stft`]'s power analysis
+//! ([`LogMel`]); [`log_mel`] is the same spectrogram on the host, kept as
+//! the reference the device form is checked against.
+
+use burn::tensor::{Device, Tensor, TensorData};
+
+use crate::nn::stft::Stft;
 
 /// The sample rate the spectrogram is taken at.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -106,6 +113,65 @@ pub fn log_mel(pcm: &[f32], filters: &[f32], n_mels: usize) -> Vec<f32> {
     mel
 }
 
+/// Whisper's log-mel front end on a device: the shared transform's power
+/// spectrum through the mel filterbank, `log10`, clamp to 8 below the max,
+/// `(x + 4) / 4` — [`log_mel`]'s spectrogram, computed where the model is.
+pub struct LogMel {
+    stft: Stft,
+    /// `[n_mels, N_FFT / 2 + 1]`.
+    filters: Tensor<2>,
+    n_mels: usize,
+    device: Device,
+}
+
+impl LogMel {
+    #[must_use]
+    pub fn new(n_mels: usize, device: &Device) -> Self {
+        let win: Vec<f32> = (0..N_FFT).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N_FFT as f64).cos()) as f32).collect();
+        let bins = N_FFT / 2 + 1;
+        Self {
+            stft: Stft::new(N_FFT, HOP, &win, device),
+            filters: Tensor::from_data(
+                TensorData::new(mel_filters(n_mels), [n_mels, bins]),
+                (device, crate::backend::float_dtype(device)),
+            ),
+            n_mels,
+            device: device.clone(),
+        }
+    }
+
+    /// Log-mel `[1, n_mels, N_FRAMES]` of 16 kHz mono `pcm`, padded or cut
+    /// to 30 s.
+    #[must_use]
+    pub fn forward(&self, pcm: &[f32]) -> Tensor<3> {
+        let mut x = vec![0f32; N_SAMPLES];
+        let n = pcm.len().min(N_SAMPLES);
+        x[..n].copy_from_slice(&pcm[..n]);
+        self.finish(self.stft.power(&x, &self.device))
+    }
+
+    /// The same of samples already a tensor, differentiable in `x` (a
+    /// training graph's front end).
+    #[must_use]
+    pub fn forward_tensor(&self, x: Tensor<1>) -> Tensor<3> {
+        let l = x.dims()[0].min(N_SAMPLES);
+        let x = x.slice([0..l]);
+        let x = if l < N_SAMPLES { Tensor::cat(vec![x, Tensor::<1>::zeros([N_SAMPLES - l], &self.device)], 0) } else { x };
+        self.finish(self.stft.power_tensor(x))
+    }
+
+    /// Power `[1, bins, frames]` (the centred transform's last frame is
+    /// dropped, as Whisper drops it) to log-mel.
+    fn finish(&self, power: Tensor<3>) -> Tensor<3> {
+        let bins = N_FFT / 2 + 1;
+        let power = power.slice([0..1, 0..bins, 0..N_FRAMES]).reshape([bins, N_FRAMES]);
+        let mel = self.filters.clone().matmul(power).clamp_min(1e-10).log() / std::f64::consts::LN_10;
+        let top = mel.clone().max().detach();
+        let floor = top.sub_scalar(8.0).reshape([1, 1]).repeat_dim(0, self.n_mels).repeat_dim(1, N_FRAMES);
+        ((mel.max_pair(floor) + 4.0) / 4.0).reshape([1, self.n_mels, N_FRAMES])
+    }
+}
+
 /// Band-limited resample (windowed sinc, Hann window, 32 zero crossings).
 #[must_use]
 pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
@@ -147,6 +213,30 @@ mod tests {
         // Every filter has some weight; none extends above 8 kHz (bin 200).
         for m in 0..80 {
             assert!(w[m * n_freq..(m + 1) * n_freq].iter().any(|v| *v > 0.0), "filter {m} empty");
+        }
+    }
+
+    /// The device front end (shared transform) is the host spectrogram:
+    /// same values within float rounding, host and tensor inputs alike.
+    #[test]
+    fn device_log_mel_matches_the_host() {
+        let pcm: Vec<f32> = (0..3 * SAMPLE_RATE as usize)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                0.4 * (std::f32::consts::TAU * 440.0 * t).sin() + 0.2 * (std::f32::consts::TAU * 1234.0 * t).sin()
+            })
+            .collect();
+        let want = log_mel(&pcm, &mel_filters(80), 80);
+        let device = crate::backend::cpu_device();
+        let front = LogMel::new(80, &device);
+        let read = |t: Tensor<3>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("readback");
+        for got in [
+            read(front.forward(&pcm)),
+            read(front.forward_tensor(Tensor::from_data(TensorData::new(pcm.clone(), [pcm.len()]), &device))),
+        ] {
+            assert_eq!(got.len(), want.len());
+            let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "worst log-mel difference {worst}");
         }
     }
 
