@@ -9921,7 +9921,13 @@
   tuner queues a model only when nothing of it is split, so a split model keeps its first choices, for example
   its starting precision levels. Placement and tuning were rewritten since. Next step: check on main whether a
   split model now gets a background tune. Done means a split converted model is tuned while it serves, with a
-  test that shows it.
+  test that shows it. Checked 2026-12-29: the rewrite had fixed the knobs — a split model's settings, precision
+  levels included, are raced on the served copy in idle time — but its idle tune was knobs only, so its host
+  thread count and speculation acceptance were raced nowhere and kept their first choices, and once its knobs
+  stood final (borrowed, say) no idle tune was left at all. Now the idle tune is the whole placed tune, split
+  or not, and it stays owed until a whole one has landed timed quiet (`split-tuned-v1` mark), not only until
+  the knobs stand. Still open: showing it on a split converted model on a card is release testing; the test
+  written covers the owing and that an idle run races the legs beyond the knobs.
 - [ ] **First request at a new prompt length on the 35B models.** Measured for Qwen4-35B at 4,096 tokens before
   the kernel cache and saved tunes were improved: 242 s in the first process and 84 s in the second, most of it
   spent compiling and trying kernels. Next step: measure the first request at a new length on current main,
