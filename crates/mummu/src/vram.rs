@@ -81,11 +81,15 @@ pub(crate) fn pretend(free: u64) -> Pretended {
     Pretended
 }
 
-/// Bytes a new allocation on `device` can draw on: the card's free memory
+/// Bytes transient work on `device` can draw on: the card's free memory
 /// plus what this process's own pool holds but does not use. NVML counts
 /// that idle pool as used, so [`memory`] alone shrinks after every large
-/// request although the next one reuses the same blocks. `None` as
-/// [`memory`].
+/// request although the next one reuses the same blocks. For a new tenant
+/// or a persistent weight allocation the idle credit is not room — the
+/// held pages come back in the sizes they were taken in, and counting
+/// them is the pool-slack OOM (ROADMAP M-043); budget those against
+/// [`memory`]'s free bytes, or the serve budget that subtracts everything
+/// the pool holds. `None` as [`memory`].
 #[must_use]
 pub fn available_on(device: &burn::tensor::Device) -> Option<u64> {
     let idle = device.memory_pool_usage().map_or(0, |u| u.bytes_reserved.saturating_sub(u.bytes_in_use));

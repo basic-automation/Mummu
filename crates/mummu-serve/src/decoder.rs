@@ -811,9 +811,9 @@ fn guarded<T>(
 /// What the card must find room for beside the placement before a batch
 /// may admit `job` from a request that joined it — and placement's free
 /// bytes for the card (`free_for_new`: capacity under the guard, less
-/// everything in use, nothing at all while the GPU is yielded). It joins
-/// only when the first fits in the second. Two things need the room, plus
-/// [`BATCH_MARGIN`] for the steps after:
+/// everything our pool holds, freed pages included, nothing at all while
+/// the GPU is yielded). It joins only when the first fits in the second.
+/// Two things need the room, plus [`BATCH_MARGIN`] for the steps after:
 ///
 /// * its state: the batch's state grown to every live sequence's last
 ///   position and the job's, less what it holds already, plus the graph of

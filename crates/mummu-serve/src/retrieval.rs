@@ -22,11 +22,13 @@
 //!
 //! An embedder and a reranker each have a slot of their own, so neither
 //! evicts the chat model (or each other). **The card belongs to the chat
-//! model**: its placement spends the card down to a measured margin, and it
-//! measures our pool by the bytes *in use* — a second model's freed-but-held
-//! pool pages (~1.5 GiB per 0.6B after a 1000-token forward, even after a
-//! cleanup) read to it as free, and the next chat load ran out of device
-//! memory on a card it had planned to fit. Measured on this change, twice.
+//! model**: its placement spends the card down to a measured margin, and a
+//! budget that measures our pool by the bytes *in use* reads a second
+//! model's freed-but-held pool pages (~1.5 GiB per 0.6B after a 1000-token
+//! forward, even after a cleanup) as free — the next chat load then ran out
+//! of device memory on a card it had planned to fit. Measured on this
+//! change, twice. (The budget counts everything the pool holds now; the
+//! card still belongs to the chat model first.)
 //! So each retrieval model is placed when it loads:
 //!
 //! - on the **accelerator**, split by the one placement plan
