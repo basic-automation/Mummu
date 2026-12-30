@@ -3409,6 +3409,21 @@ mod memory_tests {
         assert_eq!(attempt(&host, || 7), Ok(7));
     }
 
+    /// Only a missing allocation is answered with room and smaller pieces
+    /// (the prompt runner asserts this of a failed prompt): a bug's panic
+    /// comes back as a failure that is no shortage,
+    /// so it is reported instead of retried away.
+    #[test]
+    fn only_a_missing_allocation_is_answered_with_smaller_pieces() {
+        let host = crate::backend::cpu_device();
+        let bug = attempt(&host, || -> u32 { panic!("index out of bounds: the len is 4 but the index is 9") }).unwrap_err();
+        assert!(!short_of_memory(&bug), "{bug}");
+        let full = attempt(&host, || -> u32 { panic!("failed to reserve 64 bytes of device memory: out of device memory") }).unwrap_err();
+        assert!(short_of_memory(&full), "{full}");
+        let dead = attempt(&host, || -> u32 { panic!("out of device memory, then CUDA_ERROR_ILLEGAL_ADDRESS") }).unwrap_err();
+        assert!(!short_of_memory(&dead), "{dead}");
+    }
+
     /// Who stops a tune is not told that the card is full: the stop goes on
     /// to where the tune began.
     #[test]

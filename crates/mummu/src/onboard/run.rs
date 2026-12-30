@@ -771,6 +771,11 @@ impl Graph {
                     Err(e) => e,
                 };
                 *cache = before.snapshot();
+                // Only a missing allocation is answered with room and
+                // smaller pieces. Anything else is a bug or a device that
+                // failed for good: it goes on as it is, before any weight
+                // moves, instead of being hidden by a retry.
+                assert!(super::place::short_of_memory(&e), "{e}");
                 let sent = super::place::make_room_after_failure(self);
                 let smaller = self.advances_in_pieces() && chunk > 64;
                 assert!(sent || smaller, "{e}");
