@@ -84,11 +84,17 @@ pub struct Options {
     /// Pack every projection worth packing again at this level instead of
     /// keeping the file's own form (`Off`, the default).
     pub quant: crate::quant::QuantPolicy,
+    /// Keep a matrix the file stores in half precision (f16/bf16) in half
+    /// precision on the device, widened only when a product uses it
+    /// ([`crate::nn::project`]), instead of widening it at load. For the
+    /// image tower, whose matrices are most of its card memory and which
+    /// no placement, recording or race reads as floats.
+    pub keep_half: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { quant: crate::quant::QuantPolicy::Off }
+        Self { quant: crate::quant::QuantPolicy::Off, keep_half: false }
     }
 }
 
@@ -208,7 +214,7 @@ pub fn open(path: &Path, device: &Device) -> Result<Graph, String> {
 
 /// The model `x` describes, over the weights of `f`.
 pub(crate) fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: Options) -> Result<Graph, String> {
-    let mut g = build::build(x, &mut weights::FileWeights::new(f, x, device, opts.quant)?)?;
+    let mut g = build::build(x, &mut weights::FileWeights::new(f, x, device, opts.quant, opts.keep_half)?)?;
     place::place_loaded(&mut g);
     Ok(g)
 }

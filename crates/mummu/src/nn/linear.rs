@@ -115,6 +115,12 @@ pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor
 pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     let [w_in, w_out] = weight.dims();
     let x = super::refarith::linear_input2(x, w_in, w_out);
+    // A weight kept in half precision (an image tower's, loaded so) is
+    // widened for the product and only there: burn refuses a product of
+    // mixed types, and the widening is exact, so the answer is the one
+    // the widened-at-load weight gave. What stays on the device between
+    // products is the half form.
+    let weight = if matches!(weight.dtype(), DType::F16 | DType::BF16) && weight.dtype() != x.dtype() { weight.cast(x.dtype()) } else { weight };
     if let Some(y) = super::float_row::product(&x, &weight) {
         return y;
     }
@@ -131,6 +137,8 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
 ///
 /// An f32 product stays f32 there ([`super::full_gpu`]).
 pub(crate) fn product<const D: usize>(x: Tensor<D>, w: Tensor<D>) -> Tensor<D> {
+    // As in [`project`]: a half-precision weight widens for the product.
+    let w = if matches!(w.dtype(), DType::F16 | DType::BF16) && w.dtype() != x.dtype() { w.cast(x.dtype()) } else { w };
     if crate::backend::is_flex(&x.device()) || matches!(w.dtype(), DType::QFloat(_)) {
         return x.matmul(w);
     }
@@ -367,6 +375,27 @@ mod product_tests {
         assert_eq!(a.dims(), b.dims());
         let v = |t: Tensor<4>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         v(a).iter().zip(&v(b)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    /// A weight kept in half precision answers exactly as its widening
+    /// does, through both product paths, and stays half meanwhile.
+    #[test]
+    fn a_half_weight_widens_only_for_the_product() {
+        let device = crate::backend::cpu_device();
+        let x = wave([1, 1, 5, 8], 37, &device).reshape([5, 8]);
+        // Values a half holds exactly, so the widening is the identity.
+        let v: Vec<f32> = (0..8 * 6).map(|i| f32_from_usize(i % 13) / 4.0 - 1.5).collect();
+        let wide = Tensor::<2>::from_data(TensorData::new(v, [8, 6]), &device);
+        for dtype in [DType::F16, DType::BF16] {
+            let half = wide.clone().cast(dtype);
+            let want = project(x.clone(), wide.clone()).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            let got = project(x.clone(), half.clone()).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            assert_eq!(got, want, "{dtype:?}");
+            assert_eq!(half.dtype(), dtype, "the stored weight is not widened in place");
+            let lin = linear_from(half, None);
+            let got = linear2(&lin, x.clone()).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            assert_eq!(got, want, "{dtype:?} through linear2");
+        }
     }
 
     #[test]

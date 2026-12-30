@@ -14442,12 +14442,19 @@
   recommendation is yes: convert the towers like any other part, then let the loader refuse dense
   ones. Done when a converted tower answers image questions within 3% of the original and the
   exception is gone.
-- [ ] **Keep half-precision image towers in half precision.** Since the tower moved onto the shared
+- [x] **Keep half-precision image towers in half precision.** Since the tower moved onto the shared
   loader (#178), an F16 tower is computed and stored as f32: the 27B's 0.93 GB file takes about 1.85
   GiB on the card. An earlier version kept f16 there. The shared linear path would have to keep f16
   and bf16 and widen only when used, because burn refuses products of mixed types. An 8-bit tower
   file is not affected. The native f16 and bf16 expert kernels added in #272 may give this for free
-  once towers are experts.
+  once towers are experts. (2026-12-29: the tower loads with `keep_half`: its layers' matrices —
+  q/k/v cut from the stacked tensor in bytes — and the projector's stay in the file's f16/bf16, and
+  the shared linear path widens a half weight only for the product, exactly, so answers are the
+  widened-at-load ones. The patch kernel, position table, biases and norms stay floats; they are
+  small, and the patch kernels are summed. The reserve counts the half matrices at two bytes, and
+  moving a half weight between devices no longer widens it. A widened copy of one matrix at a time
+  is the transient cost. Card memory and first load still to repeat, next item; tests written, not
+  run.)
 - [ ] **Memory and first load of the image tower on the card.** A comparison showed a card peak of
   3,186 MiB against 2,450 before #178, probably the f32 widening. The slow first load was the disk,
   not compiling. Repeat after the previous item.

@@ -192,7 +192,7 @@ pub fn bytes(g: &Graph, part: &Part, device: &Device) -> u64 {
 #[must_use]
 pub fn bytes_at(g: &Graph, part: &Part, device: &Device, rank: u16) -> u64 {
     let float = crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64;
-    let mut s = Size { bytes: 0, float, sources: g.sources.as_deref(), rank, device };
+    let mut s = Size { bytes: 0, sources: g.sources.as_deref(), rank, device };
     for i in part.nodes.clone().chain(part.table) {
         visit(&g.nodes[i].block, &mut s);
         if let Block::Experts(p) = &g.nodes[i].block {
@@ -265,7 +265,6 @@ pub(crate) fn ids(g: &Graph, part: &Part) -> Vec<ParamId> {
 
 struct Size<'a> {
     bytes: u64,
-    float: u64,
     sources: Option<&'a Sources>,
     rank: u16,
     device: &'a Device,
@@ -281,7 +280,9 @@ impl ModuleVisitor for Size<'_> {
         self.bytes += match (kquant::site(&p.id), p.val().dtype()) {
             (Some(s), _) => s.device_bytes(),
             (None, DType::QFloat(q)) => (n * q.value.size_bits() as u64).div_ceil(8) + n / 8,
-            _ => n * self.float,
+            // At the width it is stored at: a half-precision weight (an
+            // image tower's) is half the float width, not the whole of it.
+            (None, dtype) => n * dtype.size() as u64,
         };
     }
 }
@@ -339,6 +340,9 @@ fn float_on<const D: usize>(t: Tensor<D>, to: &Device) -> Tensor<D> {
                 None => f.cast(crate::backend::float_dtype(to)),
             }
         }
+        // Kept in half precision on purpose (an image tower's matrices):
+        // moving it does not widen it; the product does, when used.
+        DType::F16 | DType::BF16 => crate::backend::move_to(t, to),
         _ => crate::backend::move_to(t, to).cast(crate::backend::float_dtype(to)),
     }
 }

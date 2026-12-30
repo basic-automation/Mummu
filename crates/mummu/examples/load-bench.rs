@@ -64,7 +64,7 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
         "f32" => mummu::import::with_float_load(load)?,
         // The f32 load re-quantized to block-32 Q4 after the fact.
         "q4" => mummu::import::with_float_load(|| {
-            mummu::onboard::onboard_gguf(path.as_ref(), &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4 })
+            mummu::onboard::onboard_gguf(path.as_ref(), &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4, ..Default::default() })
         })?,
         _ => load()?,
     };
