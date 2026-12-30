@@ -2183,6 +2183,7 @@ fn tune_graph_settings(
     part_shared_picks(id);
     graph.host.set_ways(None);
     graph.host.set_draft_ways(None);
+    graph.host.set_wide_draft_ways(None);
     // Where the weights run comes first: every later race times the model as
     // it will be served.
     let provisional = PROVISIONAL.get();
@@ -2221,6 +2222,7 @@ fn tune_placed(
     let prompt = &sample.prompt[..];
     graph.host.set_ways(None);
     graph.host.set_draft_ways(None);
+    graph.host.set_wide_draft_ways(None);
     // Host threads matter to whatever has work on the host.
     if crate::backend::is_flex(device) {
         tune_graph_threads(graph, id, prompt, device)?;
@@ -2305,10 +2307,15 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
     let small = few(&pool, &other)?;
     graph.host.set_ways(Some(Arc::new(Ways::around(&pool, graph.host.team(), less.clone(), other, small))));
     let Some(draft) = held(&graph.draft_pool) else { return Ok(()) };
-    let less = if Arc::ptr_eq(&draft, &pool) { less } else { fewer(&draft)? };
-    let other = beside(&draft, [held(&graph.prefill_pool), Some(pool)]);
+    let less_draft = if Arc::ptr_eq(&draft, &pool) { less.clone() } else { fewer(&draft)? };
+    let other = beside(&draft, [held(&graph.prefill_pool), Some(Arc::clone(&pool))]);
     let small = few(&draft, &other)?;
-    graph.host.set_draft_ways(Some(Arc::new(Ways::around(&draft, graph.host.draft_team(), less, other, small))));
+    graph.host.set_draft_ways(Some(Arc::new(Ways::around(&draft, graph.host.draft_team(), less_draft, other, small))));
+    let Some(wide) = held(&graph.wide_draft_pool) else { return Ok(()) };
+    let less = if Arc::ptr_eq(&wide, &pool) { less } else { fewer(&wide)? };
+    let other = beside(&wide, [Some(draft), Some(pool)]);
+    let small = few(&wide, &other)?;
+    graph.host.set_wide_draft_ways(Some(Arc::new(Ways::around(&wide, graph.host.wide_draft_team(), less, other, small))));
     Ok(())
 }
 
@@ -2556,14 +2563,17 @@ struct Before {
     pool: Option<Arc<rayon::ThreadPool>>,
     prefill_pool: Option<Arc<rayon::ThreadPool>>,
     draft_pool: Option<Arc<rayon::ThreadPool>>,
+    wide_draft_pool: Option<Arc<rayon::ThreadPool>>,
     team: bool,
     draft_team: bool,
+    wide_draft_team: bool,
     kv_half_from: usize,
     kv_e4m3_from: usize,
     /// What that cache loses, in the ledger it is entered in.
     kv_loss: (Ledger, f64),
     ways: Option<Arc<crate::flex::ways::Ways>>,
     draft_ways: Option<Arc<crate::flex::ways::Ways>>,
+    wide_draft_ways: Option<Arc<crate::flex::ways::Ways>>,
 }
 
 impl Before {
@@ -2573,13 +2583,16 @@ impl Before {
             pool: pool(&graph.pool),
             prefill_pool: pool(&graph.prefill_pool),
             draft_pool: pool(&graph.draft_pool),
+            wide_draft_pool: pool(&graph.wide_draft_pool),
             team: graph.host.team(),
             draft_team: graph.host.draft_team(),
+            wide_draft_team: graph.host.wide_draft_team(),
             kv_half_from: graph.host.kv_half_from(),
             kv_e4m3_from: graph.host.kv_e4m3_from(),
             kv_loss: { let loss = ledger.entry(ledger::KV_CACHE); (ledger, loss) },
             ways: graph.host.ways(),
             draft_ways: graph.host.draft_ways(),
+            wide_draft_ways: graph.host.wide_draft_ways(),
         }
     }
 
@@ -2587,13 +2600,16 @@ impl Before {
         *graph.pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.pool;
         *graph.prefill_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prefill_pool;
         *graph.draft_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.draft_pool;
+        *graph.wide_draft_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.wide_draft_pool;
         graph.host.set_team(self.team);
         graph.host.set_draft_team(self.draft_team);
+        graph.host.set_wide_draft_team(self.wide_draft_team);
         graph.host.set_kv_half_from(self.kv_half_from);
         graph.host.set_kv_e4m3_from(self.kv_e4m3_from);
         self.kv_loss.0.debit(ledger::KV_CACHE, self.kv_loss.1);
         graph.host.set_ways(self.ways);
         graph.host.set_draft_ways(self.draft_ways);
+        graph.host.set_wide_draft_ways(self.wide_draft_ways);
     }
 }
 
@@ -2626,6 +2642,8 @@ fn tune_graph_threads(
     // Until they are timed themselves ([`tune_draft_steps`]).
     graph.use_pool(&graph.draft_pool, &pool);
     graph.host.set_draft_team(false);
+    graph.use_pool(&graph.wide_draft_pool, &pool);
+    graph.host.set_wide_draft_team(false);
     // A prompt of PREFILL_SAMPLE tokens (the sample prompt repeated): the
     // shape whose throughput prefill needs.
     let long: Vec<u32> = prompt.iter().copied().cycle().take(PREFILL_SAMPLE).collect();
@@ -2819,23 +2837,36 @@ fn trace_ways(ways: &[StepWay], times: &[f64]) -> String {
 /// bytes and takes half as long again on the four (LFM2.5 and qwen2.5 on eight
 /// cores, 2026-12-25). Racing only the former gave the latter its threads too.
 ///
+/// The wide steps (six rows and more, up to [`crate::spec::MAX_WINDOW`] plus
+/// one) are raced apart from the short ones: they compute more still on the
+/// same bytes, so a larger team can pay there where it does not for a short
+/// draft, and one pick for both would be a compromise neither chose. On
+/// LFM2.5 the larger team won at nine rows as at five; whether another
+/// model's picks differ between the bands is what the two races now say.
+///
 /// Rayon calls on the raced decode pool, and calls and a team at each of
-/// [`team_sizes`]; [`best_step_way`] decides. A load never waits for this: a
-/// tune saved before there was such a race goes on with the decode pool until
-/// the server is idle. Cached like the thread counts.
+/// [`team_sizes`]; [`best_step_way`] decides each band. A load never waits
+/// for this: a tune saved before there was such a race goes on with the
+/// decode pool until the server is idle, and one saved before the wide band
+/// keeps its short pick meanwhile and races only the wide steps when idle.
+/// Cached like the thread counts, both picks in the one entry.
 fn tune_draft_steps(
     graph: &crate::onboard::Graph,
     id: &str,
     prompt: &[u32],
     device: &burn::tensor::Device,
 ) -> Result<(), String> {
-    /// Rows of the timed steps: short drafts are the common ones.
+    /// Rows of the timed short steps: short drafts are the common ones.
     const WIDTHS: [usize; 9] = [2, 3, 5, 2, 3, 5, 2, 3, 5];
+    /// Rows of the timed wide steps, the band's ends and between: each is
+    /// longer than a short one, so fewer of them time as much work.
+    const WIDE_WIDTHS: [usize; 4] = [6, 9, 7, 9];
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("draft-steps-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let fp = crate::persist::cpu_fingerprint();
+    let key = format!("draft-steps-v2-{id}-{fp}");
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let ranked = crate::backend::cpus_ranked();
     // The same threads as plain steps have where it is the same way: they
@@ -2847,13 +2878,31 @@ fn tune_draft_steps(
             None => pool_of_with(&ranked, w.threads, w.idle).map(Arc::new),
         }
     };
-    if let Some(v) = crate::persist::read(&key)
-        && let Some(way) = StepWay::parse(&v).map(|w| StepWay { threads: w.threads.min(all), ..w })
-    {
+    let apply = |slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, set_team: &dyn Fn(bool), way: &StepWay| -> Result<(), String> {
+        graph.use_pool(slot, &pool(way)?);
+        set_team(way.team);
+        Ok(())
+    };
+    let clamp = |w: StepWay| StepWay { threads: w.threads.min(all), ..w };
+    // A wide pick of `None` is a tune from before the wide band: its short
+    // pick stands, and the wide steps run with it until they are raced.
+    let saved = crate::persist::read(&key)
+        .and_then(|v| parse_draft_steps(&v).map(|p| (v, p)))
+        .or_else(|| crate::persist::read(&format!("draft-steps-v1-{id}-{fp}")).and_then(|v| parse_draft_steps(&v).map(|p| (v, p))));
+    let mut kept = None;
+    if let Some((v, (short, wide))) = saved {
         if settled(v.ends_with(" busy")) {
-            graph.use_pool(&graph.draft_pool, &pool(&way)?);
-            graph.host.set_draft_team(way.team);
-            return Ok(());
+            let (short, wide) = (clamp(short), wide.map(clamp));
+            apply(&graph.draft_pool, &|on| graph.host.set_draft_team(on), &short)?;
+            apply(&graph.wide_draft_pool, &|on| graph.host.set_wide_draft_team(on), &wide.unwrap_or(short))?;
+            if wide.is_some() {
+                return Ok(());
+            }
+            if AT_LOAD.get() {
+                PROVISIONAL.set(true);
+                return Ok(());
+            }
+            kept = Some(short);
         }
     } else if defer_at_load() {
         return Ok(());
@@ -2868,18 +2917,44 @@ fn tune_draft_steps(
         ways.push(StepWay { threads: p.current_num_threads(), team: false, idle });
     }
     let pools = ways.iter().map(pool).collect::<Result<Vec<_>, _>>()?;
-    let set = |i: usize| {
-        graph.use_pool(&graph.draft_pool, &pools[i]);
-        graph.host.set_draft_team(ways[i].team);
+    let race = |widths: &[usize], slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, set_team: &dyn Fn(bool), what: &str| -> Result<(StepWay, Load), String> {
+        let set = |i: usize| {
+            graph.use_pool(slot, &pools[i]);
+            set_team(ways[i].team);
+        };
+        let (times, load) = time_steps(graph, prompt, device, widths, (ways.len(), &set))?;
+        let i = best_step_way(&ways, &times);
+        set(i);
+        if trace_on() {
+            eprintln!("auto: {what} {} -> {}", trace_ways(&ways, &times), ways[i]);
+        }
+        Ok((ways[i], load))
     };
-    let (times, load) = time_steps(graph, prompt, device, &WIDTHS, (ways.len(), &set))?;
-    let i = best_step_way(&ways, &times);
-    set(i);
-    if trace_on() {
-        eprintln!("auto: steps that verify a draft {} -> {}", trace_ways(&ways, &times), ways[i]);
-    }
-    crate::persist::write(&key, &format!("{}{}", ways[i], load.mark()));
+    let mut busy = false;
+    let short = match kept {
+        Some(short) => short,
+        None => {
+            let (way, load) = race(&WIDTHS, &graph.draft_pool, &|on| graph.host.set_draft_team(on), "steps that verify a draft")?;
+            busy |= load.mark() == " busy";
+            way
+        }
+    };
+    let (wide, load) = race(&WIDE_WIDTHS, &graph.wide_draft_pool, &|on| graph.host.set_wide_draft_team(on), "wide steps that verify a draft")?;
+    busy |= load.mark() == " busy";
+    crate::persist::write(&key, &format!("{short} | {wide}{}", if busy { " busy" } else { "" }));
     Ok(())
+}
+
+/// The picks [`tune_draft_steps`] saved: the short steps' and the wide
+/// steps', the latter `None` in an entry from before the wide band.
+fn parse_draft_steps(v: &str) -> Option<(StepWay, Option<StepWay>)> {
+    let mut it = v.split('|');
+    let short = StepWay::parse(it.next()?)?;
+    match it.next() {
+        None => Some((short, None)),
+        Some(wide) if it.next().is_none() => Some((short, Some(StepWay::parse(wide)?))),
+        Some(_) => None,
+    }
 }
 
 /// Cache lengths [`tune_kv_cache`] times a decode step at.
@@ -5182,6 +5257,25 @@ mod knob_tests {
         }
     }
 
+    #[test]
+    fn draft_step_picks_are_saved_and_read_back_by_band() {
+        let (short, wide) = (StepWay { threads: 4, team: true, idle: false }, StepWay { threads: 8, team: true, idle: false });
+        assert_eq!(parse_draft_steps(&format!("{short} | {wide}")), Some((short, Some(wide))));
+        assert_eq!(parse_draft_steps(&format!("{short} | {wide} busy")), Some((short, Some(wide))));
+        // From before the wide band: the short pick alone.
+        assert_eq!(parse_draft_steps(&short.to_string()), Some((short, None)));
+        for bad in ["", "garbage", "4 team |", "| 8 team", "4 team | 8 team | 2"] {
+            assert_eq!(parse_draft_steps(bad), None, "{bad}");
+        }
+        // The bands may pick differently, and each is kept: on LFM2.5 the
+        // larger team won at nine rows as at five, but a model whose short
+        // steps tie at four and whose wide ones do not keeps both answers.
+        let way = |threads, team| StepWay { threads, team, idle: false };
+        let ways = [way(4, false), way(4, true), way(8, false), way(8, true)];
+        assert_eq!(best_step_way(&ways, &[17.1, 15.7, 15.5, 15.4]), 1, "short");
+        assert_eq!(best_step_way(&ways, &[60.0, 55.0, 45.0, 42.0]), 3, "wide");
+    }
+
     /// A finished tune from before drafted steps had a race: the load does not
     /// wait for it, the idle server runs that one and no other.
     #[test]
@@ -5194,7 +5288,7 @@ mod knob_tests {
         LOAD.set(Some(0.0));
         tune_graph(&mut toy(), ID, prompt.clone(), &device).unwrap();
         let fp = crate::persist::cpu_fingerprint();
-        let (drafts, team) = (format!("draft-steps-v1-{ID}-{fp}"), format!("decode-team-v2-{ID}-{fp}"));
+        let (drafts, team) = (format!("draft-steps-v2-{ID}-{fp}"), format!("decode-team-v2-{ID}-{fp}"));
         assert!(crate::persist::read(&drafts).is_some(), "raced with the others");
         // Nothing else may touch what is final: a pick no race would write.
         crate::persist::write(&team, "0 ");

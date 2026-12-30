@@ -78,6 +78,7 @@ pub struct Profile {
     device_batch: AtomicUsize,
     team: AtomicBool,
     draft_team: AtomicBool,
+    wide_draft_team: AtomicBool,
     /// 0 exact, 1 f16 tensor cores too, 2 their f16 sums.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
@@ -87,6 +88,7 @@ pub struct Profile {
     kv_e4m3_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
     draft_ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
+    wide_draft_ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
 
 impl Default for Profile {
@@ -100,6 +102,7 @@ impl Default for Profile {
             device_batch: AtomicUsize::new(usize::MAX),
             team: AtomicBool::new(false),
             draft_team: AtomicBool::new(false),
+            wide_draft_team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
@@ -108,6 +111,7 @@ impl Default for Profile {
             kv_e4m3_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
             draft_ways: std::sync::Mutex::new(None),
+            wide_draft_ways: std::sync::Mutex::new(None),
         }
     }
 }
@@ -151,6 +155,17 @@ impl Profile {
     pub fn set_draft_team(&self, on: bool) {
         self.draft_team.store(on, Ordering::Relaxed);
     }
+    /// [`Self::draft_team`] of the wide steps that verify a draft (six rows
+    /// and more): they compute more on the same bytes, so the team that is
+    /// fastest for a short draft need not be fastest for them.
+    #[must_use]
+    pub fn wide_draft_team(&self) -> bool {
+        self.wide_draft_team.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::wide_draft_team`] (auto's pick).
+    pub fn set_wide_draft_team(&self, on: bool) {
+        self.wide_draft_team.store(on, Ordering::Relaxed);
+    }
     /// The ways decode steps choose among as they run ([`super::ways`]);
     /// `None`: they run on the graph's pool as [`Self::team`] says.
     #[must_use]
@@ -170,6 +185,15 @@ impl Profile {
     /// Set [`Self::draft_ways`].
     pub fn set_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
+    }
+    /// [`Self::ways`] of the wide steps that verify a draft.
+    #[must_use]
+    pub fn wide_draft_ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.wide_draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::wide_draft_ways`].
+    pub fn set_wide_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
+        *self.wide_draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
     /// May the output layer run in two passes?
     #[must_use]

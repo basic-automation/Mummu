@@ -659,6 +659,12 @@ pub struct Graph {
     /// rows at once, so it gains from more threads than a step of one row.
     /// [`Self::pool`] until auto has raced it.
     pub(crate) draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    /// The pool a wide step that verifies a draft runs on (six to
+    /// [`crate::spec::MAX_WINDOW`] plus one rows), raced apart from
+    /// [`Self::draft_pool`]: it computes more on the same bytes, so more
+    /// threads can pay there where they do not for a short draft.
+    /// [`Self::draft_pool`] until auto has raced it.
+    pub(crate) wide_draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// Which of its weights a device holds, and why ([`super::place`]).
     pub(crate) placed: std::sync::Mutex<Option<super::place::State>>,
     /// The file its weights are read from when placement says where and at
@@ -726,6 +732,12 @@ impl Graph {
     #[must_use]
     pub fn draft_threads(&self) -> &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>> {
         &self.draft_pool
+    }
+
+    /// The threads a wide step that verifies a draft runs on, once raced.
+    #[must_use]
+    pub fn wide_draft_threads(&self) -> &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>> {
+        &self.wide_draft_pool
     }
 
     /// Its host-path picks.
@@ -822,6 +834,7 @@ impl Graph {
             host: Arc::default(),
             prefill_pool: Arc::default(),
             draft_pool: Arc::default(),
+            wide_draft_pool: Arc::default(),
             placed: std::sync::Mutex::new(None),
             sources: None,
         }
