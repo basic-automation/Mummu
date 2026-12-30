@@ -12,6 +12,7 @@ pub mod conv_moe;
 pub mod expand;
 mod cell;
 mod float_row;
+pub mod altup;
 pub mod hyper;
 pub(crate) mod hyper_gpu;
 pub mod ple;

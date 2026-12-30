@@ -328,6 +328,12 @@ impl Reference<'_> {
                     *seen += t;
                     y
                 }
+                Block::AltUpExpand(m) => m.expand(x(0)),
+                Block::AltUpCollapse(m) => m.collapse(x(0)),
+                Block::AltUpPredict(m) => m.predict(x(0)),
+                Block::AltUpCorrect(m) => m.correct(x(0), x(1)),
+                Block::Laurel(m) => m.forward(x(0)),
+                Block::AltUpRows(m) => m.forward(x(0), x(1)),
                 Block::Tap | Block::LogitSpan => x(0),
                 Block::Head(head) => {
                     let last = crate::models::logit_rows(x(0), g.hidden);

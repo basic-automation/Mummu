@@ -61,7 +61,7 @@ fn stored(t: &Toy) -> Vec<(String, Vec<u64>, Vec<f32>)> {
 fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
-        (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
+        (x.streams, x.altup, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
         (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.types, x.emb_normed, x.table, x.passes, x.given),
         (x.local.clone(), x.caps, x.expert_widths.clone()),
     )

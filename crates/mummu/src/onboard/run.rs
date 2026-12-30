@@ -1299,6 +1299,18 @@ impl Graph {
                     let x = arg(0);
                     l.forward(x, arg(1))
                 }
+                Block::AltUpExpand(m) => m.expand(arg(0)),
+                Block::AltUpCollapse(m) => m.collapse(arg(0)),
+                Block::AltUpPredict(m) => m.predict(arg(0)),
+                Block::AltUpCorrect(m) => {
+                    let pred = arg(0);
+                    m.correct(pred, arg(1))
+                }
+                Block::Laurel(m) => m.forward(arg(0)),
+                Block::AltUpRows(m) => {
+                    let res = arg(0);
+                    m.forward(res, arg(1))
+                }
                 Block::PosEmbed { pos, types } => {
                     let x = arg(0);
                     let at = match cx {

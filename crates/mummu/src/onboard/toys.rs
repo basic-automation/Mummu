@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams, Ungated};
+use super::features::{AltUp, Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams, Ungated};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -90,6 +90,7 @@ impl Toy {
             draft: None,
             drafts: 0,
             streams: None,
+            altup: None,
             layer_rows: None,
             delta: None,
             output: Output::Head,
@@ -279,6 +280,14 @@ impl Toy {
         t
     }
 
+    /// Alternating updates over four streams with a low-rank path, rows
+    /// of their own for every layer, windowed and borrowing keys and
+    /// values: a converted Gemma 3n in miniature.
+    pub fn altup() -> Self {
+        let mut t = Self::borrowing().gelu();
+        t.arch = "gemma3n";
+        t.x.altup = Some(AltUp { inputs: 4, active: 0, laurel_rank: 8 });
+=======
     /// Gemma 4's mixture: a dense gated part beside the routed experts in
     /// every layer, each on its own norms, the router scaled and reading
     /// the residual, the experts in one fused gate/up bank.
@@ -587,6 +596,7 @@ impl Toy {
             ("gelu_pairs", Self::gelu_pairs),
             ("converted", Self::converted),
             ("gelu_borrowing", Self::gelu_borrowing),
+            ("altup", Self::altup),
             ("no_rope", Self::no_rope),
             ("hybrid_no_rope", Self::hybrid_no_rope),
             ("beside", Self::beside),
@@ -731,6 +741,9 @@ impl Toy {
         }
         if let Some(r) = x.layer_rows {
             g = g.kv_u32(&k("embedding_length_per_layer_input"), n(r.width));
+        }
+        if let Some(a) = x.altup {
+            g = g.kv_u32(&k("altup.num_inputs"), n(a.inputs)).kv_u32(&k("altup.active_idx"), n(a.active));
         }
         if let Some(cap) = x.caps.scores {
             g = g.kv_f32(&k("attn_logit_softcapping"), cap);

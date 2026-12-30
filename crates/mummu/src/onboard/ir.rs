@@ -426,6 +426,20 @@ pub enum Block {
     /// `eh_proj(cat(enorm(embed), hnorm(h)[s]))` → `[b, t, S·E]` (`S` = 1
     /// without hyper-connections: the plain `DeepSeek` MTP input).
     MtpInput(MtpInput),
+    /// Alternating updates: token rows `[b, t, E]` to the residual
+    /// streams `[b, t, S·E]` ([`crate::nn::altup`]).
+    AltUpExpand(crate::nn::altup::AltUpEnds),
+    /// The streams folded back to one row `[b, t, E]`.
+    AltUpCollapse(crate::nn::altup::AltUpEnds),
+    /// Every stream predicted from all of them.
+    AltUpPredict(crate::nn::altup::AltUp),
+    /// `(predictions, layer output)`: the streams corrected.
+    AltUpCorrect(crate::nn::altup::AltUp),
+    /// The low-rank path past a layer's attention.
+    Laurel(crate::nn::altup::Laurel),
+    /// `(streams, rows)`: the layer's per-layer rows added beside the
+    /// active stream.
+    AltUpRows(crate::nn::altup::AltUpRows),
     /// Pass-through that keeps a copy of its input as the forward's tapped
     /// hidden state ([`super::GraphCache::tap`]): what an MTP drafter reads.
     Tap,
@@ -496,6 +510,12 @@ impl Block {
             Self::LayerInput(_) => "layer_input",
             Self::Indexer { .. } => "indexer",
             Self::MtpInput(_) => "mtp_input",
+            Self::AltUpExpand(_) => "altup_expand",
+            Self::AltUpCollapse(_) => "altup_collapse",
+            Self::AltUpPredict(_) => "altup_predict",
+            Self::AltUpCorrect(_) => "altup_correct",
+            Self::Laurel(_) => "laurel",
+            Self::AltUpRows(_) => "altup_rows",
             Self::Tap => "tap",
         }
     }
@@ -773,6 +793,10 @@ impl Graph {
         for n in &self.nodes {
             match &n.block {
                 Block::Linear(l) => reg(l.inner(), group),
+                Block::AltUpExpand(m) | Block::AltUpCollapse(m) => reg(m, group),
+                Block::AltUpPredict(m) | Block::AltUpCorrect(m) => reg(m, group),
+                Block::Laurel(m) => reg(m, group),
+                Block::AltUpRows(m) => reg(m, group),
                 Block::Head(Head::Linear(l)) => reg(l, group),
                 Block::Attn { attn, .. } => reg(attn, group),
                 Block::Delta { net, .. } => reg(net, group),

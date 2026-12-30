@@ -218,6 +218,10 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
         Block::Ple(p) => p.block.visit(v),
         Block::LayerRows(m) => m.visit(v),
         Block::LayerInput(m) => m.visit(v),
+        Block::AltUpExpand(m) | Block::AltUpCollapse(m) => m.visit(v),
+        Block::AltUpPredict(m) | Block::AltUpCorrect(m) => m.visit(v),
+        Block::Laurel(m) => m.visit(v),
+        Block::AltUpRows(m) => m.visit(v),
         Block::Indexer { indexer, .. } => {
             indexer.q_proj.visit(v);
             indexer.k_proj.visit(v);
@@ -564,6 +568,12 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
         Block::HcMix(h) => Block::HcMix(h.clone().map(m)),
         Block::LayerRows(r) => Block::LayerRows(r.clone().map(m)),
         Block::LayerInput(l) => Block::LayerInput(l.clone().map(m)),
+        Block::AltUpExpand(x) => Block::AltUpExpand(x.clone().map(m)),
+        Block::AltUpCollapse(x) => Block::AltUpCollapse(x.clone().map(m)),
+        Block::AltUpPredict(x) => Block::AltUpPredict(x.clone().map(m)),
+        Block::AltUpCorrect(x) => Block::AltUpCorrect(x.clone().map(m)),
+        Block::Laurel(x) => Block::Laurel(x.clone().map(m)),
+        Block::AltUpRows(x) => Block::AltUpRows(x.clone().map(m)),
         Block::Ple(p) => Block::Ple(PleNode { block: p.block.clone().map(m), input: Arc::clone(&p.input), state: p.state, advance: p.advance }),
         Block::Indexer { indexer, state } => {
             let mut x = (**indexer).clone();
@@ -618,6 +628,10 @@ fn check(b: &Block) -> Result<(), String> {
         Block::HcMix(m) => m.visit(&mut c),
         Block::LayerRows(m) => m.visit(&mut c),
         Block::LayerInput(m) => m.visit(&mut c),
+        Block::AltUpExpand(m) | Block::AltUpCollapse(m) => m.visit(&mut c),
+        Block::AltUpPredict(m) | Block::AltUpCorrect(m) => m.visit(&mut c),
+        Block::Laurel(m) => m.visit(&mut c),
+        Block::AltUpRows(m) => m.visit(&mut c),
         Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(&mut c)),
         Block::Route(r) => r.router.linear.visit(&mut c),
         Block::Mlp(m) => m.visit(&mut c),

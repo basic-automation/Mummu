@@ -8103,7 +8103,13 @@
     converting to experts before use.)
   - [ ] Gemma 1: every feature runs, but no real file has been compared.
   - [ ] Gemma 3n: several parallel residuals, low-rank paths past its layers and gates that keep
-    only the largest activations.
+    only the largest activations. 2026-12-29: the parallel residuals (alternating updates:
+    predict, run on the active stream, correct), the low-rank path (LAuReL) beside attention and
+    the per-layer rows beside the active stream landed as general blocks (`nn::altup`) and a
+    converted file runs through them; the sparse gate landed as a function but is not run — a file
+    whose `activation_sparsity_scale` is above zero is refused by name, since the sparsity shaped
+    the dense part the experts were trained from. Still owed: a real file checked against
+    llama.cpp in f32, and the converter contract that drops the sparsity (or trains it in).
   - [ ] Gemma's embedding model: attention windows that reach both ways.
     *(2026-12-29, still open: `gemma-embedding` now loads as Gemma 3's trunk read both ways —
     rotary rows, no cache, its window reaching half its width either side (`both_ways_mask`),
@@ -8820,12 +8826,15 @@
 
 - [ ] **Files that Mummu still refuses, by feature.** The loader refuses with a reason instead of
   guessing. Still refused: Gemma 1 and Gemma's embedding model (never checked with real files),
-  Gemma 3n (several residual streams side by side, low-rank paths and unusual gates), Gemma 4's
+  Gemma 3n (its residual streams, low-rank paths and per-layer rows run since 2026-12-29; a real
+  file against llama.cpp in f32 and the sparse-gate converter contract are still owed), Gemma 4's
+  mixture version and pictures in a model with a token table per layer, EXAONE 4's 64-layer model
+  and Cohere 2 (layers without rotary positions; Cohere 2 also runs attention beside the
+  feed-forward part; smaller EXAONE 4 files lack such layers but get the same message). Each missing  Gemma 3n (several residual streams side by side, low-rank paths and unusual gates), Gemma 4's
   mixture version and pictures in a model with a token table per layer, and EXAONE 4's 64-layer
   model (layers without rotary positions; smaller EXAONE 4 files lack such layers but get the
   same message). Cohere 2's parallel part and unturned whole-text layers landed 2026-12-29,
-  uncompared with a real file. Each missing
-  piece should be added as a general block, checked against llama.cpp run in f32, and converted to
+  uncompared with a real file. Each missing  piece should be added as a general block, checked against llama.cpp run in f32, and converted to
   experts before use. The user said Mummu should find and run any model, not only tested ones.
 - [ ] **Two models split unusual text into other tokens than llama.cpp.** Noted when #167 and #168
   merged on 23 Dec 2026: two of the newly loading models may tokenise unusual text differently. #231
