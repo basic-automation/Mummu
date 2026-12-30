@@ -9798,7 +9798,13 @@
   plain start is release testing.
 - [ ] **First sentence after an update is slow once.** Changed kernels are compiled and raced again
   after every update, a user sees that once. #264 can carry a card's compiled kernels with a tune;
-  making them part of a release is not done.
+  making them part of a release is not done. 2026-12-29: the carrying is built — a release ships
+  `*.tunes.json` start-up files in a `kernels` folder beside the executable and the server takes
+  them all up at startup, before the first model loads (`known::import_shipped`; how to make one
+  in `kernels/README.md`). Left open: no release carries such files yet — which cards to make them
+  for is the decision recorded below ("should apps ship start-up files"), the files are made on
+  each card per release, and the first sentence after an update with one shipped is still to be
+  timed on a card.
 - [ ] **Batching beyond two chats is not measured.** One `Batcher` serves every graph since #161, 8
   at once by default, but no figure for 4, 8 or 16 chats is on record, nor a limit that lets a long
   prompt and running answers share time. Audit item: race the number of slots against time per token

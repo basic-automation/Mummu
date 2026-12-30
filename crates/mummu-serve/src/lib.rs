@@ -289,6 +289,30 @@ pub fn log_device_policy(root: &std::path::Path) {
     );
 }
 
+/// Where a release carries its compiled kernels: a `kernels` folder beside
+/// the executable, holding one start-up file per model and card (see
+/// `kernels/README.md` in the repository).
+fn shipped_kernels_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    exe.parent().map(|d| d.join("kernels"))
+}
+
+/// Take up the compiled kernels this release shipped beside the executable
+/// ([`mummu::known::import_shipped`]), before the first model loads: after
+/// an update the changed kernels would otherwise be compiled and raced
+/// again inside the first sentence a user asks for. A release that ships
+/// none — the usual case until one is made for known cards — costs one
+/// look at a folder that is not there. Both front ends get this through
+/// [`serve_on`]; it is also callable on its own, before serving.
+pub fn take_shipped_kernels() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|exe| shipped_kernels_dir(&exe)) else { return };
+    for (file, taken) in mummu::known::import_shipped(&dir) {
+        match taken {
+            Ok((start, new)) => eprintln!("[mummu-serve] shipped kernels {}: starts from {start:?}, {new} new here", file.display()),
+            Err(e) => eprintln!("[mummu-serve] shipped kernels {} left out: {e}", file.display()),
+        }
+    }
+}
+
 /// Is this `MUMMU_OLLAMA_ADDR` value one of the spellings that turn the shim
 /// off? Kept here so the binary and the app agree on what "off" means. Off
 /// is the ollama protocol only: the OpenAI routes are merged into the
@@ -359,6 +383,11 @@ where
     // this hook (cubecl swallows it on its own thread — see `recovery`), so a
     // load that runs before it is installed could fail unseen. Idempotent.
     recovery::install_panic_hook();
+    // And the kernels this release shipped, before any request can load a
+    // model and pay to compile and race them again after an update. The
+    // listeners are already bound, so this delays answers, not the window;
+    // with nothing shipped it is one look at a missing folder.
+    take_shipped_kernels();
     // Start watching host memory as soon as we are serving: the pressure it
     // guards against arrives from OTHER processes, so it must not depend on
     // this one receiving traffic. See `engine::spawn_host_pressure_watch`.
@@ -1737,6 +1766,18 @@ mod tests {
 
     fn chat_request(body: &str) -> ChatRequest {
         serde_json::from_str(body).expect("valid chat request")
+    }
+
+    /// A release's compiled kernels live beside its executable, wherever
+    /// that was installed; an executable with no folder has none shipped.
+    #[test]
+    fn shipped_kernels_live_beside_the_executable() {
+        assert_eq!(
+            shipped_kernels_dir(std::path::Path::new("/opt/mummu/mummu-serve")),
+            Some(std::path::PathBuf::from("/opt/mummu/kernels"))
+        );
+        assert_eq!(shipped_kernels_dir(std::path::Path::new("mummu-serve")), Some(std::path::PathBuf::from("kernels")));
+        assert_eq!(shipped_kernels_dir(std::path::Path::new("/")), None);
     }
 
     /// The bug this guards against: a top-level `max_tokens` was an unknown
