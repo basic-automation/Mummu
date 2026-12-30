@@ -102,7 +102,7 @@ fn keep_all_on_real_weights() {
     let same = agreement("olmoe", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
     assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
     // Packed experts: the grouped routed decode vs the per-expert loop.
-    let q = mummu::onboard::onboard_gguf(&p, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4 }).expect("olmoe q4").graph;
+    let q = mummu::onboard::onboard_gguf(&p, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4, ..Default::default() }).expect("olmoe q4").graph;
     let grouped = run(&q);
     mummu::nn::set_experts_only(true);
     let alone = run(&q);

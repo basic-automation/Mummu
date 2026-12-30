@@ -126,6 +126,8 @@ pub struct FileWeights<'a> {
     rope_dim: usize,
     /// The level every projection worth packing is packed again at.
     repack: QuantPolicy,
+    /// Keep f16/bf16 matrices in half precision ([`super::Options::keep_half`]).
+    keep_half: bool,
     done: u64,
     bytes: u64,
     /// The progress state is one a process, and tests run side by side.
@@ -150,10 +152,14 @@ pub fn float_bytes(t: &GgufTensorInfo, device: &Device) -> u64 {
 }
 
 /// Bytes [`FileWeights`] puts on `device` for `t`, a projection or a vector
-/// of a model loaded with no other level asked for.
+/// of a model loaded with no other level asked for; `keep_half` as in
+/// [`super::Options::keep_half`].
 #[must_use]
-pub fn device_bytes(t: &GgufTensorInfo, device: &Device) -> u64 {
+pub fn device_bytes(t: &GgufTensorInfo, device: &Device, keep_half: bool) -> u64 {
     let n = t.element_count();
+    if keep_half && t.dims.len() == 2 && matches!(t.dtype, crate::gguf::GgmlType::F16 | crate::gguf::GgmlType::BF16) && !crate::import::float_load() {
+        return n * 2;
+    }
     native_bytes(t, device).unwrap_or_else(|| {
         let side = |i: usize| usize::try_from(t.dims[i]).unwrap_or(usize::MAX);
         let packs = t.dtype.block_size() > 1 && t.dims.len() == 2 && !crate::import::float_load() && QuantPolicy::Q8.eligible(&[side(0), side(1)]);
@@ -167,7 +173,7 @@ impl<'a> FileWeights<'a> {
     ///
     /// # Errors
     /// `f` is not the file `x` describes.
-    pub fn new(f: &'a GgufFile, x: &Features, device: &'a Device, repack: QuantPolicy) -> Result<Self, String> {
+    pub fn new(f: &'a GgufFile, x: &Features, device: &'a Device, repack: QuantPolicy, keep_half: bool) -> Result<Self, String> {
         let mut paired = HashMap::new();
         if x.positions.is_none() && x.rope.pairs == RopePairs::Adjacent {
             for (l, layer) in x.blocks() {
@@ -198,6 +204,7 @@ impl<'a> FileWeights<'a> {
             paired,
             rope_dim: x.rope.dim,
             repack,
+            keep_half,
             done: 0,
             bytes: 0,
             #[cfg(test)]
@@ -213,6 +220,57 @@ impl<'a> FileWeights<'a> {
             return;
         }
         crate::progress::advance(self.done, self.bytes);
+    }
+
+    /// The matrix `name` in the half precision the file stores it in, with
+    /// zero rows behind it up to `rows` where asked: `None` where
+    /// [`super::Options::keep_half`] does not apply (another form, rows to
+    /// reorder, a level asked for), and the caller loads it as floats as
+    /// before. The product widens it when used
+    /// ([`crate::nn::project`]), so what stays on the device is the file's
+    /// own two bytes a value.
+    fn half(&mut self, name: &str, rows: Option<usize>) -> Option<Result<Param<Tensor<2>>, String>> {
+        if !self.keep_half || self.repack != QuantPolicy::Off || crate::import::float_load() || self.paired.contains_key(name) {
+            return None;
+        }
+        let want = self.wants.get(name)?;
+        if want.kind != Kind::Matrix {
+            return None;
+        }
+        let (at, part) = self.places.get(name)?.clone();
+        let info = &self.f.tensors[at];
+        let dtype = match info.dtype {
+            crate::gguf::GgmlType::F16 => burn::tensor::DType::F16,
+            crate::gguf::GgmlType::BF16 => burn::tensor::DType::BF16,
+            _ => return None,
+        };
+        let size = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
+        let (inp, out) = match (size(want.dims[0]), size(want.dims[1])) {
+            (Ok(i), Ok(o)) => (i, o),
+            (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
+        };
+        let rows = rows.unwrap_or(out);
+        if rows < out {
+            return Some(Err(format!("'{name}' has {out} units, more than {rows}")));
+        }
+        crate::nn::refarith::register_linear(inp, out, info.dtype);
+        let bytes = info.byte_len() * out as u64 / info.dims[1].max(1);
+        let got = self.f.read_tensor_raw(&info.name).map_err(|e| e.to_string()).and_then(|raw| {
+            // A part of a stacked tensor (a tower's q/k/v in one) is its
+            // rows of the whole, cut in bytes as [`Self::rows`] cuts values.
+            let mut raw = match &part {
+                Some(r) => raw.get(r.start * inp * 2..r.end * inp * 2).map(<[u8]>::to_vec).ok_or_else(|| format!("'{name}': rows {r:?} past the tensor"))?,
+                None => raw,
+            };
+            if raw.len() != out * inp * 2 {
+                return Err(format!("'{name}': {} bytes for {out}x{inp} half values", raw.len()));
+            }
+            raw.resize(rows * inp * 2, 0);
+            let data = burn::tensor::TensorData::from_bytes_vec(raw, [rows, inp], dtype);
+            Ok(Param::from_tensor(Tensor::<2>::from_data(data, (self.device, dtype)).swap_dims(0, 1)))
+        });
+        self.step(bytes);
+        Some(got)
     }
 
     /// The matrix `name`'s blocks when native kernels run them on this
@@ -275,6 +333,9 @@ impl Weights for FileWeights<'_> {
     }
 
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        if let Some(half) = self.half(name, None) {
+            return half;
+        }
         let ([inp, out], w, blocky) = self.rows(name)?;
         Ok(match w {
             Ok(w) => kquant::param(w, self.device, &self.group),
@@ -337,6 +398,9 @@ impl Weights for FileWeights<'_> {
     }
 
     fn matrix_filled(&mut self, name: &str, rows: usize) -> Result<Param<Tensor<2>>, String> {
+        if let Some(half) = self.half(name, Some(rows)) {
+            return half;
+        }
         let out = self.wants.get(name).map_or(0, |w| w.dims[1]);
         if out == rows as u64 {
             return self.matrix(name);

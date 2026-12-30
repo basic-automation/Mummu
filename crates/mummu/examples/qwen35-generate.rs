@@ -94,7 +94,7 @@ async fn run(
     device: &burn::tensor::Device,
 ) {
     let t0 = Instant::now();
-    let loaded = mummu::onboard::onboard_gguf(path, device, mummu::onboard::Options { quant: policy }).expect("model loads").graph;
+    let loaded = mummu::onboard::onboard_gguf(path, device, mummu::onboard::Options { quant: policy, ..Default::default() }).expect("model loads").graph;
     eprintln!(
         "[qwen35-generate] loaded in {:.1}s",
         t0.elapsed().as_secs_f32()

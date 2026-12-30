@@ -430,16 +430,35 @@ impl VisionTower {
         let pos = weight_2d(&f, "v.position_embd.weight", positions, h, device)?;
 
         let own = layers_header(&f, &cfg);
-        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of_tower(&own)?, device, crate::onboard::Options::default())?;
+        // The layers' matrices stay in the file's half precision where it
+        // has one, widened only for each product: they are most of the
+        // tower, and widening them at load doubled it on the card.
+        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of_tower(&own)?, device, crate::onboard::Options { keep_half: true, ..Default::default() })?;
         let merged = h * cfg.merge * cfg.merge;
         let projection = |n: &str, out: usize| -> Result<burn::nn::Linear, String> {
             // In the file's own form where a kernel runs it, else as floats.
             let name = format!("mm.{n}.weight");
             let own = f.tensor(&name).and_then(|t| crate::nn::kquant::Kind::of(t.dtype)).filter(|_| kquant::supported(device));
             let blocks = own.zip(f.tensor_blocks(&name).map_err(|e| e.to_string())?).and_then(|(kind, b)| kquant::KQuantWeight::new(kind, out, merged, b));
-            let weight = match blocks {
-                Some(w) => kquant::param(w, device, &crate::auto::file_id(&f.path)),
-                None => burn::module::Param::from_tensor(weight_2d(&f, &name, out, merged, device)?.swap_dims(0, 1)),
+            // Half precision kept as the layers keep it; the patch kernel
+            // and the position table stay floats (small, and the patch
+            // kernels are summed).
+            let half = f.tensor(&name).and_then(|t| match t.dtype {
+                crate::gguf::GgmlType::F16 => Some(burn::tensor::DType::F16),
+                crate::gguf::GgmlType::BF16 => Some(burn::tensor::DType::BF16),
+                _ => None,
+            });
+            let weight = match (blocks, half) {
+                (Some(w), _) => kquant::param(w, device, &crate::auto::file_id(&f.path)),
+                (None, Some(dtype)) => {
+                    let raw = f.read_tensor_raw(&name).map_err(|e| format!("{name}: {e:?}"))?;
+                    if raw.len() != out * merged * 2 {
+                        return Err(format!("{name}: {} bytes for {out}x{merged} half values", raw.len()));
+                    }
+                    let data = TensorData::from_bytes_vec(raw, [out, merged], dtype);
+                    burn::module::Param::from_tensor(Tensor::<2>::from_data(data, (device, dtype)).swap_dims(0, 1))
+                }
+                (None, None) => burn::module::Param::from_tensor(weight_2d(&f, &name, out, merged, device)?.swap_dims(0, 1)),
             };
             Ok(burn::nn::Linear { weight, bias: Some(burn::module::Param::from_tensor(vector(&f, &format!("mm.{n}.bias"), out, device)?)) })
         };
@@ -449,8 +468,9 @@ impl VisionTower {
 
     /// Bytes [`Self::load`] puts on `device` for the mmproj at `path`, from
     /// its header alone: what to keep free for a tower that is not there yet.
-    /// Blocks a native kernel runs keep their size; everything else becomes
-    /// floats of the device's own width, twice its size for an F16 file.
+    /// Blocks a native kernel runs keep their size, half-precision matrices
+    /// keep theirs; the rest (biases, norms, the patch kernel, the position
+    /// table) becomes floats of the device's own width.
     ///
     /// # Errors
     ///
@@ -461,12 +481,15 @@ impl VisionTower {
         let f = GgufFile::open(path).map_err(|e| format!("open mmproj {}: {e:?}", path.display()))?;
         let layers = layers_header(&f, &VisionConfig::from_gguf(&f)?);
         let own = f.tensors.iter().filter_map(|t| match t.name.as_str() {
-            "mm.0.weight" | "mm.2.weight" => Some(native_bytes(t, device).unwrap_or_else(|| float_bytes(t, device))),
+            "mm.0.weight" | "mm.2.weight" => Some(native_bytes(t, device).unwrap_or_else(|| match t.dtype {
+                crate::gguf::GgmlType::F16 | crate::gguf::GgmlType::BF16 => t.element_count() * 2,
+                _ => float_bytes(t, device),
+            })),
             "mm.0.bias" | "mm.2.bias" => Some(float_bytes(t, device)),
             n if n.starts_with("v.patch_embd.") || n.starts_with("v.position_embd.") => Some(float_bytes(t, device)),
             _ => None,
         });
-        Ok(layers.tensors.iter().map(|t| device_bytes(t, device)).chain(own).sum())
+        Ok(layers.tensors.iter().map(|t| device_bytes(t, device, true)).chain(own).sum())
     }
 
     /// Bilinearly resample the learned `[g, g]` position grid to `[gh, gw]`.
@@ -1078,7 +1101,7 @@ mod tests {
             let floats = |n: usize| 4 * n as u64;
             let mut held = floats(tower.patch_w.dims().iter().product()) + floats(tower.patch_b.dims()[0]) + floats(tower.pos.dims().iter().product());
             for l in [&tower.projector.up, &tower.projector.down] {
-                let w = kquant::site(&l.weight.id).map_or_else(|| floats(l.weight.val().dims().iter().product()), |s| s.device_bytes());
+                let w = kquant::site(&l.weight.id).map_or_else(|| l.weight.val().dims().iter().product::<usize>() as u64 * l.weight.val().dtype().size() as u64, |s| s.device_bytes());
                 held += w + floats(l.bias.as_ref().unwrap().val().dims()[0]);
             }
             held += rehome::parts(&tower.layers).iter().map(|p| rehome::bytes(&tower.layers, p, &device)).sum::<u64>();
@@ -1086,8 +1109,18 @@ mod tests {
             let second = floats(4 * 4 * 3 * 64);
             let reserved = VisionTower::device_bytes(&path, &device).unwrap();
             assert_eq!(reserved, held + second, "{name}");
-            assert!(stored > 0 && (kind != 1 || reserved == 2 * stored), "{name}: f16 values become f32: {reserved} of {stored}");
-            assert!(kind != 1 || reserved > stored, "{name}: the file's own size was the original under-reserve");
+            // An f16 tower's matrices stay f16: what is held is the file's
+            // size plus only the small tensors widened to floats (patch,
+            // position, biases, norms), nowhere near twice the file.
+            assert!(stored > 0 && (kind != 1 || (stored < reserved && reserved * 2 < 3 * stored)), "{name}: f16 matrices kept half: {reserved} of {stored}");
+            if kind == 1 {
+                assert_eq!(tower.projector.up.weight.val().dtype(), burn::tensor::DType::F16, "projector kept half");
+                // And it still answers: patches in, merged tokens out.
+                let patches = Tensor::<2>::zeros([16, 48], &device);
+                let out = tower.forward(patches, 4, 4, &device).unwrap();
+                assert_eq!(out.dims(), [4, 32]);
+                assert!(out.into_data().convert::<f32>().try_into_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
