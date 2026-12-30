@@ -41,10 +41,14 @@ use std::sync::Arc;
 
 use super::kquant::{KQuantWeight, Kind};
 
-/// Is `device` the CUDA card? The tile, framed and attention kernels are
+/// Does `device` hold native k-quant sites on the accelerator?
+///
+/// CUDA only, for faults in the pinned CubeCL rather than in the kernel:
+/// on a Radeon its `plane_sum` sums two workgroup rows, and on cubecl-cpu
+/// it does not compile. `docs/upstream-cubecl.md` holds the reports to
+/// file upstream; revisit this gate when they are fixed./// Is `device` the CUDA card? The tile, framed and attention kernels are
 /// its alone (register-level `mma`, plane shapes a phone GPU need not
-/// have), so their gates ask this, not [`blocks_supported`].
-#[must_use]
+/// have), so their gates ask this, not [`blocks_supported`].#[must_use]
 pub fn supported(device: &Device) -> bool {
     cfg!(feature = "cuda") && format!("{device:?}").contains("Cuda")
 }
@@ -2644,5 +2648,22 @@ mod layout_tests {
             }
             println!("{kind:?}: {:.1} GB/s on one thread", b.len() as f64 / best / 1e9);
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::supported;
+    use burn::tensor::Device;
+
+    /// The CUDA-only gate (`docs/upstream-cubecl.md`): no other device is
+    /// offered the native k-quant sites until the upstream faults are
+    /// fixed, whatever features the build carries.
+    #[test]
+    fn only_cuda_is_supported() {
+        assert!(!supported(&Device::flex()));
+        assert!(!supported(&Device::rocm(0)));
+        assert!(!supported(&Device::wgpu(burn::tensor::DeviceKind::default())));
+        assert_eq!(supported(&Device::cuda(0)), cfg!(feature = "cuda"));
     }
 }
