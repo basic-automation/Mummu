@@ -603,6 +603,12 @@ pub(super) enum Exec<'a> {
         /// A QSA indexer's kept-cell mask for the next attention node,
         /// `[k, 1, 1, len]` (replaces the step's causal mask).
         sparse: Option<Tensor<4>>,
+        /// Fixed mask buffers by indexer node, where the step is recorded
+        /// in parts past the dense limit: the indexer writes its row into
+        /// its buffer in place and the recorded attention behind it reads
+        /// that buffer, so a sparse mask no longer clears the recordings.
+        /// Empty where no recording reads a mask (the batch step).
+        masks: &'a [(usize, std::sync::Arc<std::sync::Mutex<Tensor<4>>>)],
         /// Indexer keys a recorded piece leaves for the host to keep, by
         /// node: the key write is recorded and selection is not this
         /// step's (attention is dense). `None`: indexers select as usual.
@@ -1673,7 +1679,7 @@ impl Graph {
                             // recordings are remade without this form.
                             keys.push((ni, crate::nn::linear(&indexer.k_proj, x.clone())));
                         }
-                        Exec::Static { st, positions, steps, sparse, .. } => {
+                        Exec::Static { st, positions, steps, sparse, masks, .. } => {
                             let pos = host_ints(*positions);
                             let len = steps.steps.first().map_or(0, |s| s.len);
                             let k = pos.len();
@@ -1691,10 +1697,20 @@ impl Graph {
                                     }
                                 }
                             }
-                            *sparse = any.then(|| {
-                                let dtype = crate::backend::float_dtype(nd);
-                                Tensor::<1>::from_data(TensorData::new(rows, [k * len]), (nd, dtype)).reshape([k, 1, 1, len])
-                            });
+                            let dtype = crate::backend::float_dtype(nd);
+                            let made = || Tensor::<1>::from_data(TensorData::new(rows, [k * len]), (nd, dtype)).reshape([k, 1, 1, len]);
+                            *sparse = match masks.iter().find(|(node, _)| *node == ni) {
+                                // The recorded attention behind this indexer
+                                // reads this buffer: write the row where it
+                                // stands, dense rows too, so a rewind below
+                                // the dense limit still answers exactly.
+                                Some((_, buf)) => {
+                                    let mut buf = crate::capture::lock(buf);
+                                    crate::nn::static_kv::overwrite(&mut buf, made());
+                                    Some(buf.clone())
+                                }
+                                None => any.then(made),
+                            };
                         }
                     }
                     x

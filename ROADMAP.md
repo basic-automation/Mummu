@@ -12078,17 +12078,27 @@
     first claim was 4 to 10). Done 2026-12-29 in the recorded-in-parts step Qwen4 runs: while
     attention is dense an indexer node is its key write alone and records with its neighbours, the
     host keeping the written key after the replay; once its cached keys reach the selecting rows
-    the step runs op by op once and the recordings are remade with the indexer and the attention
-    behind it left out, as before. A per-layer embedding node whose table is at home is split: the
+    the step runs op by op once and the recordings are remade with the indexer left out, writing
+    its mask row into the fixed buffer the recorded attention behind it reads (the mask item
+    below). A per-layer embedding node whose table is at home is split: the
     row is looked up where the table lives at the start of the token into a fixed buffer, and the
     rest of the node records. Tests written, not run; the 1 to 3 ms is still a guess until timed
-    on the card at release testing, and past the dense range the stops remain until the mask item
-    below.
+    on the card at release testing, and past the dense range the indexer's host scoring is the
+    stop that remains.
   - [ ] **Apart from that, the mask on the card for long contexts.** Up to 2,051 positions the
     indexer selects nothing and attention is dense. Beyond that, one sparse mask clears the
     recordings and indexers and attention run one operation at a time. This needs its own test: the
     mask equals the host's at every position, also after a rewind and a slot move, and a quality
     check on text well past 2,051 tokens, because the 4x512 check never leaves the dense range.
+    2026-12-29: the attention half is done — past the dense limit each indexer writes its mask
+    row into a fixed buffer on the card and the attention behind it records over that buffer, so
+    one sparse mask no longer clears the recordings and attention no longer runs one operation
+    at a time; a rewind below the limit writes the causal row into the same buffer. The indexer
+    itself still scores on the host (its plain piece is the stop that remains, with the two
+    items above). Tests written, not run: the plan keeps sparse attention out of plain pieces,
+    and the mask equals the host's at every position after a slot move and rewinds into and
+    below the sparse range. Still owed at release testing: those tests on a card, the timing,
+    and the quality check on text well past 2,051 tokens.
 - [ ] **Fuse what the card does between the stops.** Worth 0 until a trace of a recorded Qwen4 token
   shows card time well above the 6 ms that reading 2.77 GB of trunk weights at 450 to 480 GB/s must
   take.
