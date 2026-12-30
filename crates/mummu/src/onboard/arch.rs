@@ -197,7 +197,18 @@ pub fn facts(arch: &str) -> Facts {
             normed_values: true,
             ..d
         },
-        "gemma3n" => Facts { unsupported: Some("several residuals side by side, low-rank paths past its layers and gates that keep the largest activations only"), space_before: false, ..d },
+        "gemma3n" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            space_before: false,
+            windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
+            plain_scores: true,
+            normed_values: true,
+            rms_eps: Some(1e-6),
+            theta: 1_000_000.0,
+            ..d
+        },
         // Every fourth layer runs without rotary positions; the header
         // does not say so.
         "smollm3" => Facts { no_rope: NoRope::Every(4), ..d },
