@@ -327,7 +327,12 @@ impl State {
         }
         for (i, (of, _)) in self.parts.iter().enumerate() {
             if *of == Of::Mtp {
-                rows[i].calls = drafting;
+                // The drafting part runs with its row, as often as that was
+                // seen to; with no row of its own, at drafting's rate.
+                rows[i].calls = match self.links.get(i).and_then(|l| l.row).and_then(|r| r.checked_sub(self.parts.len())) {
+                    Some(l) if most > 0.0 => (self.usage.tokens.get(l).copied().unwrap_or(0.0) / most).min(1.0),
+                    _ => drafting,
+                };
             }
         }
         rows
@@ -790,6 +795,8 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
                 .collect();
             let unit_bytes = rehome::bytes(h, p, device);
             let class = levels.first().map_or_else(|| class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), |l| l.class);
+            // Charged every token, a drafting part also added milliseconds
+            // no token paid to the plan's predicted time.
             Row { unit_bytes, sizes: Vec::new(), units: 1, k: 1, class, calls: if *of == Of::Mtp { 0.0 } else { 1.0 }, uses: None, levels }
         })
         .collect()
@@ -817,7 +824,18 @@ fn time_row(r: &ExpertLayer, hidden: usize, device: &Device, steps: bool, cold: 
             Tensor::<3>::from_data(TensorData::new(v, [1, 1, hidden]), (device, crate::backend::float_dtype(device)))
         })
         .collect();
-    let made: Vec<Option<Tensor<3>>> = (0..STEPS).map(|i| super::pieces::made_for(r, 1, i, device).map(|m| m.unsqueeze_dim(0))).collect();
+    // A choice for each, made ahead: a row is priced for its experts alone,
+    // its router and shared expert with the trunk part they move with.
+    // Timing them here too charged both twice in the predicted token time.
+    let _alone = super::run::ExpertsOnly::here();
+    let made: Vec<Option<Tensor<3>>> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| match r.way().router() {
+            Some(router) => Some(crate::nn::route_rows(&router.linear, &router.gate, x.clone().flatten(0, 1), r.way().n_experts, r.pool.top_k(r.way().top_k)).unsqueeze_dim(0)),
+            None => super::pieces::made_for(r, 1, i, device).map(|m| m.unsqueeze_dim(0)),
+        })
+        .collect();
     let pass = || {
         let t = std::time::Instant::now();
         let mut y = xs[0].clone().zeros_like();

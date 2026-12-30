@@ -830,7 +830,11 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
 /// `x`, `r`'s input, routed: as `route` says, the choice made for it, when
 /// `r` follows another layer. `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
 fn sent(r: &ExpertLayer, x: Tensor<2>, route: Option<Tensor<2>>, table: Option<&Tensor<2, Int>>) -> Sent {
-    let choice = r.way().choice(&r.pool, route.as_ref()).expect("checked by `kinds`");
+    // Priced alone, the choice is given: the router is the trunk part's.
+    let choice = match (&route, super::run::experts_only()) {
+        (Some(route), true) => crate::nn::Choice::Made(route),
+        _ => r.way().choice(&r.pool, route.as_ref()).expect("checked by `kinds`"),
+    };
     let (k, route) = (choice.k(), choice.on_card(&x));
     let here = table.map(|table| {
         // One launch where the card takes it; the chain below elsewhere.
@@ -877,8 +881,16 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     }
     let r = Arc::new(r.clone());
     let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
-    // A choice for each, where another layer would have made it.
-    let made: Vec<Option<Tensor<2>>> = (0..xs.len()).map(|i| made_for(&r, 1, i, &device)).collect();
+    // A choice for each, made ahead: a row is priced for its experts alone,
+    // its router with the trunk part ([`super::run::ExpertsOnly`]).
+    let made: Vec<Option<Tensor<2>>> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| match r.way().router() {
+            Some(router) => Some(crate::nn::route_rows(&router.linear, &router.gate, x.clone(), r.way().n_experts, r.pool.top_k(r.way().top_k))),
+            None => made_for(&r, 1, i, &device),
+        })
+        .collect();
     let after = |x: &Tensor<2>, y: Tensor<2>| x.clone().add(y.cast(x.dtype()).mul_scalar(1e-12f32));
     let n = xs.len() as f64;
     let median = |mut pass: Box<dyn FnMut() + '_>| {
