@@ -110,11 +110,11 @@ pub struct Admission<'a> {
     /// Decides which ids may be emitted, and when the value is complete
     /// (see [`crate::constrain`]).
     pub constraint: Option<Box<dyn Constraint>>,
-    /// The request that brought it went away: the prefill stops before its
-    /// next chunk, and the admission ends [`Finish::Cancelled`] (see
+    /// The request that brought it went away: the prefill stops at the next
+    /// node of its walk, and the admission ends [`Finish::Cancelled`] (see
     /// [`Batcher::admit`]). The prefill runs on the thread that steps the
-    /// batch, so every chunk spent on a prompt nobody waits for is a chunk
-    /// every live sequence waits through.
+    /// batch, so every stretch spent on a prompt nobody waits for is a
+    /// stretch every live sequence waits through.
     pub cancel: Option<&'a Cancel>,
     /// States kept between requests: the prompt's prefill resumes from the
     /// longest prefix one covers, and leaves its own behind.
@@ -157,6 +157,18 @@ pub fn context<M: StaticDecode>(model: &M) -> usize {
 #[must_use]
 pub fn fits<M: StaticDecode>(model: &M, prompt_len: usize, max_tokens: usize) -> bool {
     prompt_len.saturating_add(max_tokens) <= context(model)
+}
+
+/// Tokens of an admission's prompt handed over at once: a lone request
+/// takes the whole prompt where the model allows a span that wide
+/// (`span`, [`crate::models::CausalLm::lone_prompt_span`]), never narrower
+/// than its piece; beside live sequences, and without such a span, the
+/// piece. A saved point where prompts part cuts whatever this returns.
+fn prefill_span(alone: bool, span: Option<usize>, piece: usize, prompt_len: usize) -> usize {
+    match (alone, span) {
+        (true, Some(span)) => span.max(piece).min(prompt_len.max(1)),
+        _ => piece,
+    }
 }
 
 /// See the module docs.
@@ -283,7 +295,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
     /// into the next slot and pick its first token. The events are that
     /// token and/or why it stopped at once (it is then not in the batch) —
     /// [`Finish::Cancelled`] alone when its [`Admission::cancel`] was raised
-    /// before the prefill finished, which then stops before its next chunk.
+    /// before the prefill finished, which then stops at the next node of its walk.
     ///
     /// # Errors
     ///
@@ -336,28 +348,50 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         let mut done = resumed.as_ref().map_or(0, |r| r.at);
         let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
         let mut recorder = reuse.map(|r| r.recorder(prompt_len, prefill_chunk_len(), &cache));
-        // In the widest pieces the model takes, alone or joining others:
-        // admission is charged for that piece beside the live state
-        // (`place::prompt_bytes`), and the prefill runs whole on this
-        // thread either way, so narrower pieces would only add forwards.
-        let chunk = crate::reuse::prompt_piece(model, recorder.as_ref());
+        // Alone, the whole prompt at once where the model takes a span that
+        // wide ([`crate::models::CausalLm::lone_prompt_span`]: a split graph walks it a
+        // layer at a time in its own pieces, so lent experts go up once a
+        // layer, not once a piece), else in the widest pieces it takes —
+        // alone or joining others: admission is charged for that piece
+        // beside the live state (`place::prompt_bytes`), and the prefill
+        // runs whole on this thread either way, so narrower pieces would
+        // only add forwards. A saved point where prompts part still cuts
+        // the span (`Recorder::stop`).
+        let alone = self.seqs.is_empty();
+        let piece = crate::reuse::prompt_piece(model, recorder.as_ref());
+        let chunk = prefill_span(alone, alone.then(|| model.lone_prompt_span(&self.device)).flatten(), piece, prompt_len);
         let mut logits = None;
-        while done < prompt_len {
-            if abandoned() {
-                return Ok(self.cancelled());
+        let mut prefill = || {
+            while done < prompt_len {
+                if abandoned() {
+                    return false;
+                }
+                let end = done.saturating_add(chunk).min(prompt_len);
+                let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
+                if end == prompt_len {
+                    logits = Some(model.forward(&prompt_ids[done..end], done, &mut cache, &self.device));
+                } else {
+                    model.forward_advance(&prompt_ids[done..end], done, &mut cache, &self.device);
+                }
+                done = end;
+                if let Some(r) = recorder.as_mut() {
+                    r.at(done, prompt_len, &cache);
+                }
             }
-            let end = done.saturating_add(chunk).min(prompt_len);
-            let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
-            if end == prompt_len {
-                logits =
-                    Some(model.forward(&prompt_ids[done..end], done, &mut cache, &self.device));
-            } else {
-                model.forward_advance(&prompt_ids[done..end], done, &mut cache, &self.device);
-            }
-            done = end;
-            if let Some(r) = recorder.as_mut() {
-                r.at(done, prompt_len, &cache);
-            }
+            true
+        };
+        // A stopped request ends at the next node of the walk, not at the
+        // end of the span it was handed: the cancel rides the checkpoint
+        // every node already asks.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match cancel {
+            Some(c) => crate::init::stoppable(Some(c.stop_flag()), &mut prefill),
+            None => prefill(),
+        }));
+        match ran {
+            Ok(true) => {}
+            Ok(false) => return Ok(self.cancelled()),
+            Err(p) if p.is::<crate::init::Cancelled>() && abandoned() => return Ok(self.cancelled()),
+            Err(p) => std::panic::resume_unwind(p),
         }
         if let (Some(store), Some(r)) = (reuse, recorder) {
             store.keep(prompt_ids, r.points());
@@ -1038,6 +1072,18 @@ mod tests {
     fn gpu_a_failed_allocation_costs_no_token() {
         use crate::onboard::toys::Toy;
         a_failed_allocation_costs_no_token_on(&crate::backend::cuda_device(), vec![Toy::plain(), Toy::delta(), Toy::mixture()], &[StepMode::Static, StepMode::Captured]);
+    }
+
+    /// A lone request's whole prompt goes over at once where the model
+    /// allows the span; beside live sequences, or without the span, the
+    /// piece stands, and a span never narrows it.
+    #[test]
+    fn a_lone_prompt_goes_over_whole_where_the_model_allows() {
+        assert_eq!(prefill_span(true, Some(8192), 1024, 4096), 4096, "the whole prompt");
+        assert_eq!(prefill_span(true, Some(2048), 1024, 4096), 2048, "the span the card has room for");
+        assert_eq!(prefill_span(true, Some(512), 1024, 4096), 1024, "never narrower than the piece");
+        assert_eq!(prefill_span(true, None, 1024, 4096), 1024, "no span, the piece");
+        assert_eq!(prefill_span(false, Some(8192), 1024, 4096), 1024, "beside live sequences, the piece");
     }
 
     /// A bug is not taken for a full card, and a device that failed for good
