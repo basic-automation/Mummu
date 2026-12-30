@@ -2438,6 +2438,17 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     ph
 }
 
+/// Whether a token table of `need` device bytes goes on the card, given
+/// the driver's free bytes (`None`: nothing reports the card, so no).
+/// Freed-but-held pool pages are not in `driver_free` and must not be
+/// added back: see [`token_table`].
+const fn table_on_card(need: u64, driver_free: Option<u64>) -> bool {
+    match driver_free {
+        Some(free) => need <= free,
+        None => false,
+    }
+}
+
 /// The token table `w` as the value (`shape`, `[vocab, width]`) of param
 /// `id`, for a graph loaded on `device`: every loader's one rule for where a
 /// table goes. The file's blocks on `device`, or on the host when an
@@ -2447,7 +2458,12 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
 /// other weight.
 #[must_use]
 pub fn token_table<const D: usize>(id: ParamId, w: KQuantWeight, device: &Device, group: &str, shape: impl Into<burn::tensor::Shape>) -> Tensor<D> {
-    let room = || crate::vram::available_on(device).is_some_and(|free| super::kquant_gpu::device_bytes(&w) <= free);
+    // Driver free, not `vram::available_on`: the table is a new persistent
+    // allocation, exact-size from the driver, and the pool's freed-but-held
+    // pages cannot serve it — counting them as room is the pool-slack OOM
+    // (ROADMAP M-043). `available_on`'s idle credit is for transient work
+    // reusing the pages it freed.
+    let room = || table_on_card(super::kquant_gpu::device_bytes(&w), crate::vram::memory().map(|m| m.free));
     let home = if crate::backend::is_flex(device) || room() { device.clone() } else { crate::backend::cpu_device() };
     // Its own group: the precision knob over the projections never makes a
     // float copy of the vocabulary.
@@ -3230,6 +3246,21 @@ pub(crate) mod tests {
         assert_eq!(blocks.prefetch_range(0..0), 0, "an empty range advises nothing");
         drop(blocks);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The pool-slack case (M-043): a table that fits only once the pool's
+    /// freed-but-held pages are counted as free stays on the host — those
+    /// pages cannot serve its exact-size persistent allocation. Only the
+    /// driver's free bytes are room, and no reading is no room.
+    #[test]
+    fn a_token_table_does_not_spend_freed_but_held_pages() {
+        let gib = 1 << 30;
+        // 7.7 GiB held of which 4.4 live, 4.3 GiB driver-free beside it:
+        // a 5 GiB table fits the in-use arithmetic, not the card.
+        assert!(!table_on_card(5 * gib, Some(43 * gib / 10)));
+        assert!(table_on_card(4 * gib, Some(43 * gib / 10)));
+        assert!(table_on_card(43 * gib / 10, Some(43 * gib / 10)), "exactly the free bytes fit");
+        assert!(!table_on_card(1, None), "no reading, no room");
     }
 
     pub(crate) fn lcg(seed: &mut u64) -> u8 {
