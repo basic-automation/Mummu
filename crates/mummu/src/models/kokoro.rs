@@ -115,8 +115,14 @@ pub struct Kokoro {
     /// Output stage ([`crate::audio::post`]) on: loudness and limiter.
     post: bool,
     /// Whether [`crate::auto::tune`] finished or is deferred to
-    /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]).
+    /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]). Picks
+    /// timed on a busy machine are deferred too, though they serve as they
+    /// are: they are gone over again in a quiet moment.
     tuned: crate::auto::Tuned,
+    /// Where it was loaded from, to queue that redo.
+    path: std::path::PathBuf,
+    /// When [`Self::poll_tune`] last looked for a quiet moment.
+    looked: Option<std::time::Instant>,
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
@@ -212,6 +218,8 @@ impl Kokoro {
             id: crate::auto::file_id(&file),
             post: true,
             tuned: crate::auto::Tuned::Done,
+            path: pth.into(),
+            looked: None,
         };
         let cpu = crate::backend::is_flex(device);
         if cpu && !crate::auto::in_background() {
@@ -223,29 +231,71 @@ impl Kokoro {
             crate::auto::tune_one(tune)
         };
         m.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+        if cpu && m.busy_picks() {
+            m.tuned = crate::auto::Tuned::Deferred;
+        }
         Ok(m)
+    }
+
+    /// Its picks were timed on a busy machine and auto is on: they serve,
+    /// and are gone over again while idle.
+    fn busy_picks(&self) -> bool {
+        !std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") && crate::auto::busy_picks(&self.weights_id())
     }
 
     /// When this model was loaded while [`crate::init`] was still tuning
     /// its weights (it runs on safe defaults meanwhile) and that tune has
     /// now finished, switch to the tuned settings (all from the cache, no
-    /// sample runs) and return `true`. Cheap otherwise: call it between
-    /// utterances.
+    /// sample runs) and return `true`. Picks timed on a busy machine join
+    /// the same list: in a quiet moment between utterances this queues
+    /// their redo in the background (looking once a minute, as a served
+    /// graph's idle races do), and switches when it lands. Cheap
+    /// otherwise: call it between utterances.
     ///
     /// # Errors
     /// Applying the cached tune fails.
     pub fn poll_tune(&mut self) -> Res<bool> {
-        if self.tuned == crate::auto::Tuned::Done || !crate::auto::tune_ready(&self.weights_id()) {
+        if self.tuned == crate::auto::Tuned::Done {
             return Ok(false);
         }
         let cpu = crate::backend::is_flex(&self.device);
-        let tuned = {
-            let mut tuner = Tuner::<_, 3>(self);
-            let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
-            crate::auto::tune_one(tune)
-        };
-        self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
-        Ok(self.tuned == crate::auto::Tuned::Done)
+        let id = self.weights_id();
+        if crate::auto::tune_ready(&id) {
+            crate::auto::tune_seen(&id);
+            let tuned = {
+                let mut tuner = Tuner::<_, 3>(self);
+                let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
+                crate::auto::tune_one(tune)
+            };
+            self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+            if cpu && self.busy_picks() {
+                // Timed busy again: still to be gone over, in a quieter one.
+                self.tuned = crate::auto::Tuned::Deferred;
+            }
+            return Ok(true);
+        }
+        if !cpu || crate::auto::background_pending(&id) || !self.busy_picks() {
+            // A redo another copy of these weights landed is taken up even
+            // though its landing was seen there.
+            if cpu && !crate::auto::background_pending(&id) && crate::auto::tune_cached(&id) && !self.busy_picks() {
+                let tuned = {
+                    let mut tuner = Tuner::<_, 3>(self);
+                    let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
+                    crate::auto::tune_one(tune)
+                };
+                self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+                return Ok(self.tuned == crate::auto::Tuned::Done);
+            }
+            return Ok(false);
+        }
+        if self.looked.is_some_and(|t| t.elapsed().as_secs() < 60) {
+            return Ok(false);
+        }
+        self.looked = Some(std::time::Instant::now());
+        if crate::auto::quiet_now() {
+            crate::init::behind(crate::init::InitModel::Kokoro(self.path.clone()));
+        }
+        Ok(false)
     }
 
     /// Is this model on its tuned settings (not [`crate::init`]'s

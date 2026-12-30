@@ -238,12 +238,23 @@ impl InitModel {
         }
     }
 
-    /// The persisted entries a finished tune leaves.
+    /// The persisted entries a finished tune leaves. The voice's are not
+    /// finished while its picks were timed on a busy machine: no server
+    /// idles it, so this queue is its idle list, as [`crate::auto::KnobTuning`]
+    /// is a served graph's. A language model's busy picks stay the server's.
     fn tuned(&self, id: &str) -> bool {
         match self {
-            Self::Kokoro(_) => crate::auto::tune_cached(id) && !crate::auto::borrowed(id),
+            Self::Kokoro(_) => crate::auto::tune_cached(id) && !crate::auto::borrowed(id) && !crate::auto::busy_picks(id),
             Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")) && !crate::auto::borrowed(&format!("graph-{id}")),
         }
+    }
+
+    /// All that is left to do is go over picks a busy machine timed: worth
+    /// queueing only once this one is quiet, or the redo is timed busy too
+    /// and every start pays for another. [`crate::models::kokoro::Kokoro::poll_tune`]
+    /// looks again between utterances.
+    fn busy_only(&self, id: &str) -> bool {
+        matches!(self, Self::Kokoro(_)) && crate::auto::tune_cached(id) && !crate::auto::borrowed(id) && crate::auto::busy_picks(id)
     }
 
     /// What a copy of it takes in memory while it is tuned: a state dict's
@@ -344,7 +355,7 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
     let mut queued: Vec<Job> = Vec::new();
     for m in models {
         let id = m.weights_id();
-        if !m.tuned(&id) && !off {
+        if !m.tuned(&id) && !off && !(m.busy_only(&id) && !crate::auto::quiet_now()) {
             let stop = crate::auto::background_queue(&id);
             queued.push(Job { id, stop, need: m.bytes(), tune: Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool)) });
         }
@@ -559,6 +570,23 @@ mod tests {
         assert_eq!(super::leaving(|| 7), 7);
         let e = std::panic::catch_unwind(|| super::interruptible(|| false, || super::leaving(|| panic!("its own")))).unwrap_err();
         assert_eq!(e.downcast_ref::<&str>(), Some(&"its own"));
+    }
+
+    /// A voice tune timed on a busy machine is not finished: it joins the
+    /// background queue again, where a quiet tune is final. (Whether the
+    /// queue takes it now is the machine's load; that it is owed is this.)
+    #[test]
+    fn a_busy_voice_tune_is_owed_a_redo() {
+        let id = "init-test-busy-voice";
+        let fp = crate::persist::cpu_fingerprint();
+        crate::persist::write(&format!("calib-{id}-{fp}"), "x");
+        crate::persist::write(&format!("threads-v2-{id}-{fp}"), "4 normal");
+        let m = super::InitModel::Kokoro("nowhere.gguf".into());
+        for (busy, owed) in [(true, true), (false, false)] {
+            let c = serde_json::json!({ "state": null, "picks": [], "busy": busy, "loss": 0.0 });
+            crate::persist::write(&format!("{}-{id}-{fp}", crate::auto::KNOBS_KEY), &c.to_string());
+            assert_eq!((m.tuned(id), m.busy_only(id)), (!owed, owed), "busy {busy}");
+        }
     }
 
     /// One constructor reads the kind from the file: a converted Kokoro
