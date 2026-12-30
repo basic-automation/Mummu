@@ -10378,6 +10378,10 @@
   vector of signed integers is a logical shift. Not reported. Also known there: kq_gemv_kernel gives
   wrong sums on the Radeon (each output is the sum of two rows) and does not compile on cubecl-cpu,
   so Mummu enables it on CUDA only.
+  29 December 2026: the three reports are written ready to file in `docs/upstream-cubecl.md`
+  (signed vector shift; Radeon `plane_sum` across two rows; cubecl-cpu compile failure, whose
+  error text still has to be captured), and the CUDA-only gate in `kquant_gpu::supported` now
+  points there. Nothing is filed yet, so the item stays open until the issues exist upstream.
 - [ ] **Delete the packed Q4 kernels once nothing but tests uses them.** Suggested 28 December after
   host-twin-gemv left auto; wait for the quiet timing of expert-size Q4 weights above.
 - [x] **A general Winograd path for size-3 convolutions.** Rejected first for 8-bit (error grows;
