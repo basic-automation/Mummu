@@ -60,6 +60,12 @@ use crate::{ChatMessage, Listening, OutputFormat, engine, json_response, parse_j
 
 /// Both spellings of every route. See the module comment.
 pub fn router() -> Router {
+    surface_router().merge(visibility_router())
+}
+
+/// The OpenAI-compatible routes alone — what `MUMMU_OPENAI=off` removes
+/// (roadmap M-299). Both spellings of every route.
+pub fn surface_router() -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/chat/completions", post(chat_completions))
@@ -71,11 +77,13 @@ pub fn router() -> Router {
         // llama.cpp, Open WebUI's external reranker) posts.
         .route("/v1/rerank", post(crate::retrieval::rerank_endpoint))
         .route("/rerank", post(crate::retrieval::rerank_endpoint))
-        // Per-request visibility (see `crate::trace`). Rides this router
-        // onto both listeners, so it answers on whichever port a client
-        // already reaches.
-        .route("/api/requests", get(requests))
-        .route("/api/stats", get(stats))
+}
+
+/// Per-request visibility (see `crate::trace`). Not part of the OpenAI
+/// surface: it rides both listeners so it answers on whichever port a
+/// client already reaches, and `MUMMU_OPENAI=off` leaves it up.
+pub fn visibility_router() -> Router {
+    Router::new().route("/api/requests", get(requests)).route("/api/stats", get(stats))
 }
 
 // ---------------------------------------------------------------------------

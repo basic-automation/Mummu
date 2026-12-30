@@ -54,6 +54,7 @@ install, no firewall rule as long as the bind stays on loopback.
 | ----------------------- | ------------------ | -------------------------------------------------------- |
 | `MUMMU_APP_ADDR`        | `127.0.0.1:8095`   | native API + chat UI bind address                        |
 | `MUMMU_APP_OLLAMA_ADDR` | `127.0.0.1:11435`  | ollama shim bind; `off` / `disabled` / `0` / empty = ollama protocol off (OpenAI `/v1/...` stays on the app port) |
+| `MUMMU_APP_OPENAI` | on | `off` / `disabled` / `0` / empty = OpenAI `/v1/...` off on both ports; native API and shim stay |
 | `MUMMU_MODELS_DIR`      | `./models`         | model cache root (registry layout)                       |
 | `MUMMU_BACKEND`         | unset (auto)       | `cuda` \| `wgpu`/`gpu` \| `cpu`                          |
 | `MUMMU_FORCE_CPU`       | unset              | `1` pins the CPU backend (wins over all)                 |

@@ -10,6 +10,8 @@
 //! Configuration (env): `MUMMU_ADDR` (default `0.0.0.0:8095`),
 //! `MUMMU_OLLAMA_ADDR` (default `0.0.0.0:11435`; `off` disables the
 //! ollama shim only — the OpenAI `/v1/...` routes stay on `MUMMU_ADDR`),
+//! `MUMMU_OPENAI` (`off` removes `/v1/...` from both listeners, leaving
+//! the native API and the shim up — each surface switches off alone),
 //! `MUMMU_MODELS_DIR` (default `./models`).
 //!
 //! # The supervisor
@@ -208,6 +210,7 @@ async fn serve() -> ExitCode {
 
     let addr = std::env::var("MUMMU_ADDR").unwrap_or_else(|_| mummu_serve::DEFAULT_ADDR.into());
     let shim_addr = std::env::var("MUMMU_OLLAMA_ADDR").unwrap_or_else(|_| mummu_serve::DEFAULT_OLLAMA_ADDR.into());
+    let openai = !mummu_serve::openai_disabled(&std::env::var("MUMMU_OPENAI").unwrap_or_else(|_| "on".into()));
 
     let root = mummu_serve::prepare_models_root().expect("models dir must be creatable");
     // This binary runs under a supervisor — its own, above, and in production
@@ -220,7 +223,7 @@ async fn serve() -> ExitCode {
     mummu_serve::recovery::supervised(&root);
     mummu_serve::log_device_policy(&root);
 
-    match mummu_serve::serve(&addr, Some(&shim_addr)).await {
+    match mummu_serve::serve_with(&addr, Some(&shim_addr), openai).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("[mummu-serve] {e}");

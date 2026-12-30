@@ -29,6 +29,7 @@
 //! |-------------------------|------------------|----------------------------------|
 //! | `MUMMU_APP_ADDR`        | `127.0.0.1:8095` | native API + UI bind address     |
 //! | `MUMMU_APP_OLLAMA_ADDR` | `127.0.0.1:11435`| ollama shim bind (`off` disables)|
+//! | `MUMMU_APP_OPENAI`      | on               | `off` removes `/v1/...` everywhere |
 //! | `MUMMU_MODELS_DIR`      | `./models`       | model store                      |
 //!
 //! `MUMMU_ADDR` / `MUMMU_OLLAMA_ADDR` are honored as fallbacks so a host that
@@ -170,9 +171,10 @@ fn start(app: &AppHandle, server: &Arc<Server>) -> Result<(), Box<dyn std::error
         }
     };
 
+    let openai = !mummu_serve::openai_disabled(&env_addr("MUMMU_APP_OPENAI", "MUMMU_OPENAI", "on"));
     let (tx, rx) = oneshot::channel::<()>();
     let task = tauri::async_runtime::spawn(async move {
-        mummu_serve::serve_on(api, shim, async move {
+        mummu_serve::serve_on_with(api, shim, openai, async move {
             // A dropped sender means the app is tearing down without a
             // clean `stop()`; treat it as a stop request either way.
             let _ = rx.await;

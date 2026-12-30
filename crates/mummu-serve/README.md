@@ -73,6 +73,7 @@ Every option is optional; `temperature: 0` is exact greedy. Roles are
 | ------------------ | -------------- | ------------------------------------------- |
 | `MUMMU_ADDR`       | `0.0.0.0:8095` | listen address (native API, UI, OpenAI `/v1/...`) |
 | `MUMMU_OLLAMA_ADDR` | `0.0.0.0:11435` | ollama shim listen address; `off` disables the shim only |
+| `MUMMU_OPENAI` | on | `off` removes the OpenAI `/v1/...` routes from both listeners; native API and shim stay |
 | `MUMMU_MODELS_DIR` | `./models`     | model cache root (registry layout)          |
 | `MUMMU_BACKEND`    | unset (auto)   | `cuda` \| `wgpu` \| `cpu`; auto = wgpu probe |
 | `MUMMU_FORCE_CPU`  | unset          | `1` forces the CPU backend (wins over all)  |

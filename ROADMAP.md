@@ -6726,11 +6726,16 @@
 
 #### Reported results and corrections behind the merges
 
-- [ ] **Switching off the Ollama-style address of the server also removes the OpenAI-style one.**
+- [x] **Switching off the Ollama-style address of the server also removes the OpenAI-style one.**
   Found on 24 December while #212 was tested. Until it is fixed that address has to stay on. A
   related idea is to serve the OpenAI routes on the main port too (merge `openai::router()` in the
   server's `lib.rs`; `/api/requests` and `/api/stats` would come along). Done means each surface can
-  be switched off alone, with a test.
+  be switched off alone, with a test. *(2026-12-29, M-299: the reported fault was fixed by M-517 —
+  the OpenAI routes are merged into the native router, so `MUMMU_OLLAMA_ADDR=off` removes only the
+  ollama protocol. The remaining half of "each surface alone" landed here: `MUMMU_OPENAI=off`
+  (`MUMMU_APP_OPENAI` in the app) removes `/v1/...` and its unprefixed aliases from both listeners
+  and leaves the native API, the ollama shim and `/api/requests` + `/api/stats` up. Test written,
+  not run, per the buildout rule.)*
 - [x] **What #212 (any supported model in the folder) left out.** Loose GGUF files directly in the
   models root, GGUF rerankers, `pytorch_model.bin` (all refused with a reason at that time); models
   of the built-in list still took their template, tools and thinking from the architecture name;
