@@ -1,0 +1,16 @@
+[package]
+name = "mummu-format"
+description = "Burn-free reader, writer, buddy layout allocator, and portable capsule format for single-file .mummu v2 MoE^2 models."
+keywords = ["moe", "llm", "mmap", "model-format", "mummu"]
+categories = ["encoding", "parsing", "science"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

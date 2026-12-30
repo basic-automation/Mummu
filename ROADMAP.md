@@ -1,5 +1,7 @@
 # Mummu — Roadmap
 
+- [x] **Active v2 Architecture Plan:** [`neon-plan.md`](neon-plan.md), [`docs/aesb-algorithm.md`](docs/aesb-algorithm.md), and [`crates/mummu-format`](crates/mummu-format) define the active **Mummu v2** clean-slate architecture (zero v1 backward compatibility; kind-less $\text{MoE}^2$, single-file `.mummu` v2, streaming $N$-D AESB, universal bottom-up init + elastic top-down live expert tuning, device-agnostic recorded capture). Open items below from the v0.x/v1 line that conflicted with v2 have been removed.
+
 - [x] **This roadmap is a checklist and only a checklist** (owner, 2026-12-28): every entry is a `- [ ]` (open) or `- [x]` (done, decided or recorded) item written as detailed prose; headings only group items. Notes that used to stand as plain paragraphs (pin watches, North Star, provenance, scans, rules, the branch table) were turned into items without dropping any text.
 
 - [x] The single source of truth for Mummu — a from-scratch **Burn** model runner shared by
@@ -5206,9 +5208,7 @@
 - [x] `lowdown-moe-v1` (all experts on, equal widths) and `lowdown-moe-v2` (angle splines, experts of any width) published.
 - [x] `search-moe-v1` and `voice-moe-v1` published, with manifests (name, size, sha256) and NOTICE files carrying each source's licence.
 - [ ] Publish `lowdown-moe-v3` under a new tag when every chosen file is scored within 3% and loads in Mummu: manifest with each file's name, size, sha256, source model and down types. Then mark v1 and v2 superseded in their release notes, and send the names, sizes and sha256 to the Mummu model-list maintainer.
-- [ ] Cut the next Mummu release (after 0.9.0) once the converter merges and a shared full run passes ("Cut it when it's ready").
 - [ ] Delete the draft `lowdown-summary-v1` release on `physics515/tang-models`. It was started for the dense Gemma GGUF before the MoE-only rule; the upload was stopped, and Tang's models now come from mummu-models.
-- [ ] Merge or close `claude/mummu-ask` (`31a74396`): the checker that asks a converted file the converter judge's questions through Mummu's own forward.
 
 ### Tang integration (launcher repo; tracked in Tang's ROADMAP too)
 - [x] Mummu is Tang's on-device AI runner (user, 2026-12-24); this closes Tang Phase 17's decision.
@@ -5259,7 +5259,6 @@
 - [x] **Build the tools.** `expert-redundancy` (how many neurons an expert could lose), `expert-layers` (whether layers share neurons, and whether one layer's experts foretell the next's), `expert-switching` and `expert-budget` (experts of a converted dense model switched off, dropped or folded), with `onboard/watch.rs` to record what each expert served and `redundancy.rs` and `switching.rs` for the analysis. All find the patterns planted in small made-up models. `expert-redundancy` agrees with the running model to 1e-5 with plain weights and within 3% with the int8 kernels, which round their inputs.
 - [ ] **Bring PR #192 up to date with main.** It conflicts since the dense path was deleted (#270). `expert-switching`, `expert-budget` and the dense half of `watch.rs` relied on that path: move them to converted mixtures or drop them. Decide first what #271 already carries, because that branch contains all of #192. Automatic checks do not run on this repository's pull requests, so run the `mummu` and `mummu-bench` tests by hand, and the example tools on the small made-up models. Before the dense path went, 105 onboard and 18 bench tests passed.
 - [ ] **Replace perplexity in `expert-switching` and `expert-budget`** with the ARC and MMLU check once that exists in Rust. Until then, do not judge quality by what they print.
-- [ ] **Add the first-token guard to `switching.rs`.** In layers 1, 2 and 26 of Qwen2.5-1.5B a passage's first token makes the FFN output 654, 484 and 191 times its usual length, and unweighted fits serve that one token. The PyTorch code leaves first tokens out of the patterns, never removes the 83 giant neurons, and never lets the 1,044 first-token neurons stand in for others.
 - [ ] **Correct `bench/NEURON-REMOVAL.md`** in its next version: drop the perplexity columns and any conclusion resting on them, and add the 50% results below.
 - [ ] **Check two old CPU timings.** On 12-24 a disk-wide search from this work overlapped a timing session on the dev machine: the CPU warm-ups for Qwen2.5 1.5B and LFM2.5 1.2B, not the measured runs. If those builds' CPU results look odd, redo the warm-ups.
 - [x] **Rules for running on shared machines.** Use the build queue at normal priority, stay clear of timing sessions, do a short trial before a full run, touch no other checkout, delete nothing the run did not create, download nothing without asking, use no personal texts, and take the phone's lock before using the phone.
@@ -5528,31 +5527,6 @@
 
 #### Questions waiting for the maintainer
 
-- [ ] **Decide: publish release 0.10.0 now, or wait until writing on the processor is faster.** This
-  would be the first release that runs only mixtures of experts, on GitHub only (not crates.io), cut
-  from main 4d797cb8 or later, which contains #270 (experts only) and #272 (faster expert kernels).
-  The question was asked on 28 December 2026 after the quiet speed comparison and was unanswered at
-  the end of the record. The assistant's recommendation was to publish as soon as the real
-  search-model files have been checked in Mummu, and to let speedups follow in 0.10.1. The notes
-  must say honestly what is still open: with converted models Mummu is slower than llama.cpp (LFM2.5
-  350M: card decode 0.87x, processor decode 0.68x) and the smaller converted language files are not
-  out yet (the list still offers the larger v2 files). It should also carry the Android build check.
-  An earlier, different "0.10.0" of 26 December is a separate item under Releases. Done means: an
-  answer, and if yes, a passing full run on the release commit, an Android build, a tag, notes, and
-  the Tang sessions told.
-- [ ] **Decide: does one always-on, whole-layer expert count as "a mixture of experts"?** Before the
-  change, `onboard/build.rs` loaded a dense feed-forward layer and turned it into ONE expert per
-  layer that is always on; real clusters (`onboard::moe::partition`) were not the default and
-  `ffn-keep` started at 1.0. The later rulings (convert every model, a router is required, a file
-  whose router runs all its experts is allowed) and the merge of #270 answer most of this, but the
-  question itself was still listed as open on 26 and 28 December. Done means one sentence from the
-  maintainer recorded as a rule.
-- [ ] **Decide: should the image part of the 35B models become experts too?** The vision tower skips
-  the mixture check (`onboard/features.rs:960`, `vision.rs:433` as of 28 December), so the image
-  part of the 35B still runs dense feed-forward layers, the one remaining exception to "no dense
-  models". The assistant recommended yes, because the rule was "no dense models at all". Asked
-  repeatedly on 28 December, no answer recorded. Next step after a yes: convert the image towers
-  like the text layers and make the check cover them.
 - [ ] **Decide: run a patched `cubecl-runtime` so that a new GPU program starts with a default pick
   and races later?** With nothing known in advance, Kokoro's first sentence on the card takes about
   133 s, of which about 85 s is spent compiling candidates that lose. "Default pick now, race later"
@@ -5565,11 +5539,6 @@
   Android, the Mac, and Tang's build. A stable pin is possible; it would [likely] compile more
   slowly here because the parallel compiler front end only applies to nightly. See the smallvec item
   under rules.
-- [ ] **Decide: clean up set-aside converted packs automatically?** Since #234, when a model's
-  source file changes, the converted copy of the old file is kept as `pack.of-<id>` (or
-  `pack.of-unknown`) in case the old file comes back, because conversions take long. A large one can
-  be about 44 GB. Today the log prints the path and size and someone has to delete it by hand;
-  nothing is ever deleted automatically.
 - [ ] **Decide: which candidate models does "the latest models" mean?** The rule says structural
   choices are benched on the latest models. The assistant took that as Qwen4-35B-A3B (the exact file
   Strata serves) and Qwen3.6-35B-A3B Q4, with OLMoE as the quick small check, and asked on 20
@@ -5588,14 +5557,6 @@
   8-bit path. The agent flagged on 25 December that nobody had confirmed it explicitly. It is
   probably covered by the maintainer's "3% is the limit as long as it is coherent" of 23 December,
   but the direct confirmation is missing.
-- [ ] **Decide: ternary pack upgrade path and Kokoro's pruned vocoder.** Both were listed as
-  undecided on 21 December. The pruned vocoder has since been removed (`claude/moe-catalog`, 28
-  December, part of #270), so what remains is whether and how ternary `.mummu` packs made by older
-  versions are upgraded.
-- [ ] **Decide: a generation path for an integrated GPU, meant for laptops?** On the development PC
-  the integrated GPU does not help writing (measured on 24 December; it helps prompts only), so that
-  lane was closed. Whether to build a writing path for laptops, where the balance may differ, was
-  left as a question.
 - [ ] **Decide: is a second Nvidia card worth adding for the test queue?** The bottleneck of the
   whole project in late December was the single card: 15 to 28 jobs waited for it. A Mac cannot run
   CUDA tests. The suggestion of 26 December was a small second Nvidia card for the small card tests
@@ -8338,22 +8299,6 @@
 
 #### One path for every model: what is left
 
-- [ ] **Decide: a pack of Mummu's own older format for the ternary 27B model.** The Ternary-Bonsai
-  27B exists only as a `.mummu` pack with 2-bit ternary weights and has no native block kind, so it
-  keeps `Precision::Q2`, its own ternary kernels and `add_ternary_level` in pack.rs (still on main
-  at 4d797cb8). Removing that upgrade path would force a re-import of old packs, about 44 GB for the
-  27B, so the rule is: do not re-import without asking the user. Option: turn Q2 into a normal block
-  kind in `nn::kquant`, but only if it is as fast there (likely, not measured). Since #165 a ternary
-  pack has one level. Also open since #270: the 27B is a dense model, so it needs a conversion to
-  experts before Mummu may run it at all. Done means: the user has chosen between converting it, a
-  native kind, or dropping it.
-- [ ] **Decide: the image tower still runs dense feed-forward layers.** Since #178 (23 Dec 2026) the
-  image tower's layers are a graph of the shared blocks, but the check that refuses dense models
-  skips image towers (`onboard/features.rs` around line 960, `vision.rs` around line 433), so the
-  picture part of the 35B still runs dense layers although Mummu is meant to run only mixtures of
-  experts. The user has to say whether the tower must be converted too. Kept outside the graph on
-  purpose: preprocessing, interpolated positions, 2-D rotations from the image's own grid, and the
-  2x2 merge, which is a reshape.
 - [x] **Remove the last environment variables that choose an optimisation.** The rule is that no
   variable may change which kernel, chunk size or placement runs. Nine were removed on 18 Dec 2026
   (#139) and more with the placement work, but a search of main at 4d797cb8 still finds

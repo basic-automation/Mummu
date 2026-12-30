@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
 	"crates/mummu-num",
+	"crates/mummu-format",
 	"crates/mummu",
 	"crates/mummu-app",
 	"crates/mummu-mix",
@@ -103,6 +104,7 @@ burn-flex = "0.22.0-pre.3"
 # docs): the one thing every crate shares, the dependency-free schedulers
 # included.
 mummu-num = { version = "0.10.0", path = "crates/mummu-num" }
+mummu-format = { version = "0.10.0", path = "crates/mummu-format" }
 mummu-mix = { version = "0.10.0", path = "crates/mummu-mix" }
 mummu-schedule = { version = "0.10.0", path = "crates/mummu-schedule" }
 # Direct handle on burn-store (the same crate burn's `store` feature pulls) to
