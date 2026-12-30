@@ -12786,7 +12786,19 @@
   the needed ones, 21 comparing them, 4 loading and speaking.
   - [ ] **Answer with default picks, race later.** Expected about 27 s instead of 133 s. Not
     possible in Mummu alone: CubeCL compiles every option before it answers, and no setting turns
-    that off. Default picks cost 22 to 29% of speed until the race has run.
+    that off. Default picks cost 22 to 29% of speed until the race has run. Checked against the
+    pinned CubeCL 0.11.0-pre.3 sources on 29 December 2026, and the claim stands with the
+    mechanism named: `check_tune` tunes inline on a miss and the schedule's first pass compiles
+    every candidate; `Pending` (answer now, race running elsewhere) is only returned while
+    another thread tunes the same key; no config defers or disables the race. The one exit that
+    exists, the bounds short circuit, is off by Mummu's own choice: bounds compute allocates the
+    memory probe's two buffers at every tune, which errors on a full card, so `configure_runtime`
+    leaves the level at `Full`. Mummu's own races already answer first (untuned served models
+    answer exact, saved tunes missing a race defer it, Kokoro on the processor defers to the
+    background), and on the card `auto::tune` does nothing, so the 133 s is CubeCL's alone. The
+    upstream ask — deferred autotune, and not allocating probe buffers for a cached throughput
+    value — is ready to file in `docs/upstream-cubecl-autotune.md`. Still open: filing it, the
+    patched-copy decision below, and timing a first sentence on a fresh card once either lands.
   - [ ] **Decide: Mummu's own patched copy of CubeCL for this?** For it: every unknown card answers
     much sooner. Against it: the copy must follow every CubeCL update, and each app that builds
     Mummu in must carry it. The advice given was to wait and to suggest the change upstream. The
