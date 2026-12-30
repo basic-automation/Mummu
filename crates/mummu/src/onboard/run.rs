@@ -1006,7 +1006,16 @@ impl Graph {
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
         let host = crate::backend::is_flex(device);
-        let n = if host { self.host.micro_batch() } else { self.host.device_batch() };
+        // A split graph is not re-cut here: its span walks a layer at a time
+        // in the placement's pieces ([`Graph::run_pieces`]), and cutting it
+        // at a raced batch size would lend the same experts once a cut.
+        let n = if host {
+            self.host.micro_batch()
+        } else if super::place::split(self) {
+            usize::MAX
+        } else {
+            self.host.device_batch()
+        };
         if ids.len() <= n || crate::models::AllRows::active() || !(host || self.advances_in_pieces()) {
             return self.run(ids, past, cache, device, until);
         }
@@ -1083,11 +1092,12 @@ impl Graph {
             let stream = crate::home::current_stream();
             // And what may stop it, asked at every node.
             let ask = crate::init::asked();
+            let stop = crate::init::stop();
             let on = |p: &rayon::ThreadPool, team: bool| {
                 p.install(|| {
                     let _rows = crate::models::AllRows::carry(all);
                     let _best = crate::models::BestOnly::carry(best);
-                    let run = || crate::init::asking(ask, || crate::home::on_stream(stream, f));
+                    let run = || crate::init::stoppable(stop, || crate::init::asking(ask, || crate::home::on_stream(stream, f)));
                     if team { crate::flex::team::scoped(run) } else { run() }
                 })
             };
@@ -2320,6 +2330,23 @@ impl CausalLm for Graph {
     fn prompt_piece(&self) -> usize {
         let usual = crate::decode::prefill_chunk_len();
         super::place::piece(self).map_or(usual, |p| p.max(usual))
+    }
+
+    /// A split graph walks a span a layer at a time ([`Graph::run_layers`]),
+    /// in pieces of the placement's own size: the piece keeps its meaning
+    /// and the reserve its size, and experts lent to the card go up once a
+    /// layer for the span instead of once a piece. What bounds the span is
+    /// the lanes' rows waiting between layers, priced at eight f32 rows a
+    /// token against half the card's free memory — the same half
+    /// [`Graph::prefill_chunk`] sizes pieces by. A graph whole on the card
+    /// keeps its raced piece: nothing is lent, so nothing is saved.
+    fn lone_prompt_span(&self, device: &Device) -> Option<usize> {
+        if !super::place::split(self) {
+            return None;
+        }
+        let free = crate::vram::available_on(device)? / 2;
+        let span = usize::try_from(free / (32 * self.hidden.max(1)) as u64).unwrap_or(usize::MAX);
+        Some(span.max(self.prompt_piece()))
     }
 
     /// The trunk rows the [`Block::Tap`] recorded, when this graph drafts

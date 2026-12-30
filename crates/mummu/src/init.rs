@@ -172,8 +172,16 @@ pub(crate) fn not_cancelled(p: Box<dyn std::any::Any + Send>) -> Box<dyn std::an
     p
 }
 
-/// Run `f` with `stop` as this thread's.
-fn stoppable<T>(stop: Option<Stop>, f: impl FnOnce() -> T) -> T {
+/// What may stop this thread's stretch, for a pool thread that goes on
+/// with it ([`stoppable`]).
+pub(crate) fn stop() -> Option<Stop> {
+    STOP.with_borrow(Clone::clone)
+}
+
+/// Run `f` with `stop` as this thread's: a graph's walk asks it before
+/// every node ([`checkpoint`]), so a stretch handed over whole — a lone
+/// request's prompt — still ends early once it is raised.
+pub(crate) fn stoppable<T>(stop: Option<Stop>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Stop>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -515,6 +523,31 @@ mod tests {
         assert!(!first() && super::tuning_first(first) && !first());
         assert!(std::panic::catch_unwind(|| super::tuning_first(|| panic!("load"))).is_err());
         assert!(!first());
+    }
+
+    /// A stretch handed over whole — a lone request's prompt — still ends
+    /// early: its flag, raised on the way, unwinds at the next checkpoint,
+    /// and nothing asks afterwards.
+    #[test]
+    fn a_whole_stretch_ends_at_its_next_checkpoint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut nodes = 0;
+        let raised = std::sync::Arc::clone(&flag);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::stoppable(Some(flag), || {
+                for _ in 0..10 {
+                    super::checkpoint();
+                    nodes += 1;
+                    if nodes == 3 {
+                        raised.store(true, Ordering::Relaxed);
+                    }
+                }
+            })
+        }));
+        assert!(out.is_err_and(|p| p.is::<super::Cancelled>()), "the checkpoint unwinds");
+        assert_eq!(nodes, 3, "it ends where it was raised, not at the end");
+        assert!(!super::stopped(), "nothing asks afterwards");
     }
 
     #[test]

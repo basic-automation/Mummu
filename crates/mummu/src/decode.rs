@@ -792,8 +792,8 @@ pub fn prefill_chunk_len() -> usize {
 ///
 /// Raised once — its client hung up — from anywhere ([`Self::cancel`]: any
 /// thread, a `Drop`), and read wherever a generation can stop: before every
-/// forward of [`generate_loop`] (through [`Cancellable`]) and between the
-/// prefill chunks of a batch admission
+/// forward of [`generate_loop`] (through [`Cancellable`]) and at every node
+/// of a batch admission's prefill
 /// ([`crate::batch::Admission::cancel`]). A caller waiting on something else
 /// in the meantime awaits [`Self::cancelled`] beside it.
 ///
@@ -805,7 +805,7 @@ pub struct Cancel(Arc<Raised>);
 
 #[derive(Debug, Default)]
 struct Raised {
-    flag: AtomicBool,
+    flag: Arc<AtomicBool>,
     waiters: tokio::sync::Notify,
 }
 
@@ -820,6 +820,13 @@ impl Cancel {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.flag.load(Ordering::SeqCst)
+    }
+
+    /// The flag itself, for a stretch that asks it at its own checkpoints
+    /// ([`crate::init::stoppable`]): a prompt handed over whole still ends
+    /// at the next node once this is raised.
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.flag)
     }
 
     /// Resolves once it is raised — at once, if it already was.

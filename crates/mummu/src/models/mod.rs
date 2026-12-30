@@ -86,6 +86,20 @@ pub trait CausalLm {
         crate::decode::prefill_chunk_len()
     }
 
+    /// The span a driver may hand over at once for a request that is alone,
+    /// wider than [`Self::prompt_piece`]: `None` keeps the piece. A model
+    /// earns a wider span by cutting the span into pieces itself (so the
+    /// piece keeps its meaning for memory) while walking it in an order
+    /// that pays once for the whole span — a split graph reads a prompt a
+    /// layer at a time, so experts lent to the card go up once a layer for
+    /// the span, not once a piece. The span is bounded by what the card
+    /// has room for beside the weights; a saved point where prompts part
+    /// still cuts it, and a stopped request still ends at the next node
+    /// ([`crate::init::checkpoint`]).
+    fn lone_prompt_span(&self, _device: &Device) -> Option<usize> {
+        None
+    }
+
     /// [`Self::forward`] with logits for **every** position of `new_ids`:
     /// `[new_ids.len(), vocab]`, row `i` predicting the token after
     /// `new_ids[i]`. What speculative decoding verifies a draft window with
