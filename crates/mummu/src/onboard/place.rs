@@ -3051,7 +3051,7 @@ mod tests {
                 // A token for a while, then another: other experts are asked.
                 let t = Tensor::<2, burn::tensor::Int>::from_data(TensorData::new(vec![i / 24 * 7 % 30], [1, 1]), (&card, int));
                 let p = Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(vec![3 + i], [1]), (&card, int));
-                out.push(g.step_static(&t, &p, &mut st, 512).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back"));
+                out.push(g.step_static(&t, &p, &[], &mut st, 512).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back"));
                 sets.insert((0..pool.num_layers()).map(|l| pool.bank(l).map_or(Vec::new(), |b| b.experts())).collect::<Vec<_>>());
             }
             (out, sets.len(), st.kept.cuts())

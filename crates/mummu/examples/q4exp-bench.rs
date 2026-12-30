@@ -79,7 +79,7 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
                     let one = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(t[i]).unwrap()], [1, 1]), (dev, int));
                     let pos = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(i).unwrap()], [1]), (dev, int));
                     let st = &mut states[arm - 1];
-                    let mut step = || g.forward_static(&one, &pos, st, CTX);
+                    let mut step = || g.forward_static(&one, &pos, &[(t[i], i)], st, CTX);
                     nll(if arm == 2 { mummu::nn::framed_gpu::without(step) } else { step() }, t[i + 1])
                 } else {
                     nll(g.forward(&t[i..=i], i, &mut cache, dev), t[i + 1])

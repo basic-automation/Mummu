@@ -596,8 +596,9 @@ fn static_step_matches_the_dynamic_decode_per_slot() {
         let tokens = Tensor::<2, Int>::from_data(TensorData::new(ids, [2, 1]), (&device, int));
         let positions = Tensor::<1, Int>::from_data(TensorData::new(pos, [2]), (&device, int));
         let len = crate::nn::static_kv::bucket(max_pos, 64);
+        let host: Vec<(u32, usize)> = (0..2).map(|s| (forced[s][step], prompts[s].len() + step)).collect();
         let got = m
-            .forward_static(&tokens, &positions, &mut state, len)
+            .forward_static(&tokens, &positions, &host, &mut state, len)
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();

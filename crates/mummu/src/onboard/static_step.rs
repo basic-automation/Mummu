@@ -450,6 +450,7 @@ impl Graph {
         &self,
         tokens: &Tensor<2, Int>,
         positions: &Tensor<1, Int>,
+        host: &[(u32, usize)],
         st: &mut GraphStatic,
         len: usize,
     ) -> Tensor<2> {
@@ -458,7 +459,7 @@ impl Graph {
         // ends it: 48 calls, a few tokens. Recorded, it would be cut at every
         // row the race is about and never call it.
         let racing = tokens.dims()[0] == 1 && route_open(self, &tokens.device());
-        if !racing && let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
+        if !racing && let Some(y) = super::pieces::step(self, tokens, positions, host, st, len) {
             return y;
         }
         let steps = StaticSteps {
@@ -474,7 +475,7 @@ impl Graph {
         let device = tokens.device();
         // No fixed mask buffers: this walk is not recorded, so an indexer's
         // mask is made fresh for the attention behind it.
-        let mut cx = Exec::Static { tokens, positions, steps: &steps, st, sparse: None, masks: &[], keys: None, rows: &[] };
+        let mut cx = Exec::Static { tokens, positions, host, steps: &steps, st, sparse: None, masks: &[], keys: None, rows: &[] };
         self.walk(&mut cx, &device, &Until::Logits).expect("a causal-LM graph ends in a Head")
     }
 
@@ -561,8 +562,8 @@ impl StaticDecode for Graph {
     fn trained_context(&self) -> Option<usize> {
         self.max_positions
     }
-    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, st: &mut GraphStatic, len: usize) -> Tensor<2> {
-        self.step_static(tokens, positions, st, len)
+    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, host: &[(u32, usize)], st: &mut GraphStatic, len: usize) -> Tensor<2> {
+        self.step_static(tokens, positions, host, st, len)
     }
     fn seed_static(&self, st: &mut GraphStatic, slot: usize, cache: &Self::Cache) {
         self.seed_static_states(st, slot, &cache.states);
@@ -1143,7 +1144,7 @@ fn static_loss(g: &Graph, prompt: &[u32], text: &[u32], device: &Device, stop: &
         let tokens = Tensor::<2, Int>::from_data(burn::tensor::TensorData::new(vec![crate::capture::index(id)], [1, 1]), (device, int));
         let positions = Tensor::<1, Int>::from_data(burn::tensor::TensorData::new(vec![crate::capture::index(past)], [1]), (device, int));
         let len = crate::nn::static_kv::bucket(past, max_ctx);
-        stat.extend(rows(g.forward_static(&tokens, &positions, &mut st, len))?);
+        stat.extend(rows(g.forward_static(&tokens, &positions, &[(id, past)], &mut st, len))?);
     }
     Ok(crate::auto::logits_ppl_loss(&stat, &dynamic, vocab))
 }

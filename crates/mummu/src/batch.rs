@@ -586,7 +586,10 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             still
         };
         if !captured {
-            return model.forward_static(&lock(&tokens), &lock(&positions), &mut lock(&state), len);
+            // The same values on the host: the step's per-slot nodes read
+            // them there, not back from the card.
+            let host: Vec<(u32, usize)> = (0..tier).map(|i| self.seqs.get(i).map_or((0, 0), |s| (s.next, s.pos))).collect();
+            return model.forward_static(&lock(&tokens), &lock(&positions), &host, &mut lock(&state), len);
         }
         // Graphs held: one per tier, for tier 1 — a request alone, the common
         // case — and one wider tier, the last one used. Every graph keeps its
@@ -611,7 +614,9 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 Arc::clone(&positions),
             );
             let record: Step<'static> = Box::new(move || {
-                cell.get().forward_static(&lock(&tk), &lock(&ps), &mut lock(&st), len)
+                // No host copy inside a recording (see
+                // `StaticDecode::forward_static`).
+                cell.get().forward_static(&lock(&tk), &lock(&ps), &[], &mut lock(&st), len)
             });
             let started = std::time::Instant::now();
             let reserved = || self.device.memory_pool_usage().map_or(0, |u| u.bytes_reserved);

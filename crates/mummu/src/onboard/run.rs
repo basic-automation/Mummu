@@ -598,6 +598,11 @@ pub(super) enum Exec<'a> {
     Static {
         tokens: &'a Tensor<2, Int>,
         positions: &'a Tensor<1, Int>,
+        /// The host's copy of the two, per slot `(token, position)`: what a
+        /// per-slot node reads instead of reading the tensors back. Empty
+        /// when the caller has no copy at hand (a recording's closure,
+        /// whose buffers move as it runs); those nodes read back then.
+        host: &'a [(u32, usize)],
         steps: &'a super::static_step::StaticSteps,
         st: &'a mut super::static_step::GraphStatic,
         /// A QSA indexer's kept-cell mask for the next attention node,
@@ -631,6 +636,25 @@ fn host_ints<const D: usize>(t: &Tensor<D, Int>) -> Vec<usize> {
         .into_iter()
         .map(|v| usize::try_from(v).expect("non-negative"))
         .collect()
+}
+
+/// A static step's positions per slot: the caller's host copy when it gave
+/// one ([`Exec::Static`]'s `host`), else read back from the tensor — a
+/// read-back waits for everything queued before it, and the host wrote
+/// these values just before the step.
+fn step_positions(host: &[(u32, usize)], positions: &Tensor<1, Int>) -> Vec<usize> {
+    debug_assert!(host.is_empty() || host.len() == positions.dims()[0], "a host copy per slot, or none");
+    if host.is_empty() { host_ints(positions) } else { host.iter().map(|&(_, p)| p).collect() }
+}
+
+/// A static step's token ids per slot, as [`step_positions`].
+fn step_tokens(host: &[(u32, usize)], tokens: &Tensor<2, Int>) -> Vec<u32> {
+    debug_assert!(host.is_empty() || host.len() == tokens.dims()[0], "a host copy per slot, or none");
+    if host.is_empty() {
+        host_ints(tokens).into_iter().map(|id| u32::try_from(id).expect("token id fits u32")).collect()
+    } else {
+        host.iter().map(|&(id, _)| id).collect()
+    }
 }
 
 /// Run `f` on each slot's row of `x` (`[k, 1, d]`) with its index, and
@@ -1379,14 +1403,19 @@ impl Graph {
                             lh.as_ref(),
                         )
                     }
-                    (AttnKind::Causal, Exec::Static { st, positions, .. }) if rope.is_none() => {
+                    (AttnKind::Causal, Exec::Static { st, positions: _positions, host: _host, .. }) if rope.is_none() => {
                         // Unrotated causal attention keeps a per-slot cache.
-                        let pos = host_ints(*positions);
+                        // The position only checks the cache's length, so it
+                        // is read (from the host copy where there is one)
+                        // under debug assertions alone.
+                        #[cfg(debug_assertions)]
+                        let pos = step_positions(_host, _positions);
                         per_slot(arg(0), |s, xs| {
                             let NodeState::Kv(kv) = st.slot_state(*state, s) else { unreachable!("per-slot KV") };
                             if pos[s] == 0 {
                                 *kv = None;
                             }
+                            #[cfg(debug_assertions)]
                             debug_assert_eq!(kv.as_ref().map_or(0, |e| e.k.dims()[2]), pos[s]);
                             attn.forward_unrotated(xs, *shape, None, kv, None)
                         })
@@ -1657,11 +1686,11 @@ impl Graph {
                         }
                         y
                     }
-                    Exec::Static { st, tokens, .. } => {
-                        let ids = host_ints(*tokens);
+                    Exec::Static { st, tokens, host, .. } => {
+                        let ids = step_tokens(host, tokens);
                         per_slot(arg(0), |s, xs| {
                             let NodeState::Ple(ps) = st.slot_state(p.state, s) else { unreachable!("per-slot PLE") };
-                            let id = [u32::try_from(ids[s]).expect("token id fits u32")];
+                            let id = [ids[s]];
                             let emb = p.input.table.embed_tensor(&p.input.hash, &ps.history, &id, nd).unwrap_or_else(|err| panic!("PLE rows: {err}"));
                             let conv = ps.conv.get_or_insert_with(|| p.block.new_state(1));
                             let y = p.block.forward(xs, emb, conv);
@@ -1688,7 +1717,7 @@ impl Graph {
                             keys.push((ni, crate::nn::linear(&indexer.k_proj, x.clone())));
                         }
                         Exec::Static { st, positions, steps, sparse, masks, .. } => {
-                            let pos = host_ints(*positions);
+                            let pos = step_positions(host, positions);
                             let len = steps.steps.first().map_or(0, |s| s.len);
                             let k = pos.len();
                             let mut rows = vec![crate::nn::qsa::DROPPED; k * len];
@@ -2804,5 +2833,28 @@ mod layer_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod step_input_tests {
+    use super::{step_positions, step_tokens};
+    use burn::tensor::{Int, Tensor, TensorData};
+
+    /// A per-slot node reads the step's token and position from the host
+    /// copy the caller gave, not back from the card: the tensors here hold
+    /// other values on purpose, and the copy still wins. With no copy the
+    /// tensors are read back, as before.
+    #[test]
+    fn a_step_reads_its_input_from_the_host_copy() {
+        let device = crate::backend::cpu_device();
+        let int = crate::backend::int_dtype(&device);
+        let tokens = Tensor::<2, Int>::from_data(TensorData::new(vec![9i32, 8], [2, 1]), (&device, int));
+        let positions = Tensor::<1, Int>::from_data(TensorData::new(vec![90i32, 80], [2]), (&device, int));
+        let host = [(3u32, 30usize), (4, 40)];
+        assert_eq!(step_tokens(&host, &tokens), [3, 4]);
+        assert_eq!(step_positions(&host, &positions), [30, 40]);
+        assert_eq!(step_tokens(&[], &tokens), [9, 8]);
+        assert_eq!(step_positions(&[], &positions), [90, 80]);
     }
 }
