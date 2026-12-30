@@ -10548,7 +10548,12 @@
   time. If any model is more than 3% slower, the change comes out.
 - [ ] **Threads for steps that check 6 to 9 guessed words.** tune_draft_steps times 2, 3 and 5 rows
   only, while guesses reach 9. On LFM2.5 the larger team also won at 9; worth doing only if another
-  model's picks differ there.
+  model's picks differ there. (2026-12-29: the wide steps, six rows and more, now have their own
+  pool, team and ways, raced apart from the short ones at 6, 7 and 9 rows and saved beside the
+  short pick; a tune from before keeps its short pick and races only the wide band when idle.
+  Still open for the measurement itself: whether another model's wide pick differs from its short
+  one, and what the second race costs a tune, are release testing — if the picks never differ, the
+  bands can be merged back.)
 - [ ] **Overlap work between steps.** Ideas from 14 December not taken up on the processor: start
   the next step while sampling, prefetch, and join requests in the server. Choosing a token is cheap
   (0.09 ms over 248,000 scores), so the gain is likely small; measure before building.

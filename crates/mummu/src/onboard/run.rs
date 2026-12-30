@@ -1036,10 +1036,12 @@ impl Graph {
     fn on_pool<R: Send>(&self, rows: usize, device: &Device, f: impl FnOnce() -> R + Send) -> R {
         let held = |slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>| slot.read().ok().and_then(|p| p.clone());
         // One row decodes a token, a few verify a draft; both have a choice of
-        // their own. More are a prompt.
+        // their own, and a wide draft step (six rows and more) another.
+        // More are a prompt.
         let own = match rows {
             0 | 1 => None,
-            r if r <= crate::spec::MAX_WINDOW + 1 => held(&self.draft_pool),
+            r if r <= 5 => held(&self.draft_pool),
+            r if r <= crate::spec::MAX_WINDOW + 1 => held(&self.wide_draft_pool).or_else(|| held(&self.draft_pool)),
             _ => held(&self.prefill_pool),
         };
         let pool = own.or_else(|| held(&self.pool));
@@ -1067,7 +1069,13 @@ impl Graph {
             let (ways, team) = match rows {
                 _ if !crate::backend::is_flex(device) => (None, false),
                 1 => (self.host.ways(), self.host.team()),
-                r if (2..=crate::spec::MAX_WINDOW + 1).contains(&r) => (self.host.draft_ways(), self.host.draft_team()),
+                r if (2..=5).contains(&r) => (self.host.draft_ways(), self.host.draft_team()),
+                r if (6..=crate::spec::MAX_WINDOW + 1).contains(&r) => match self.host.wide_draft_ways() {
+                    // Until the wide steps are raced themselves they run as
+                    // the short ones do, on the pool chosen above.
+                    None if held(&self.wide_draft_pool).is_none() => (self.host.draft_ways(), self.host.draft_team()),
+                    ways => (ways, self.host.wide_draft_team()),
+                },
                 _ => (None, false),
             };
             return match ways {
