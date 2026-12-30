@@ -15076,9 +15076,13 @@
   also exceeds 2 dB on four of five sentences and transcribes word for word. The sound files were
   kept in the round folders. The gain is small (LSTMs are about 1 % of the time), so this is low
   priority.
-- [ ] **Harmonics of the sound source differ from PyTorch.** 68 dB signal to noise against 147 dB
+- [x] **Harmonics of the sound source differ from PyTorch.** 68 dB signal to noise against 147 dB
   with a fused multiply-add in the upsampling (`audio::source::harmonics`, 28 December). Not
-  audible, not urgent; the fix is one operation and a test at a higher limit.
+  audible, not urgent; the fix is one operation and a test at a higher limit. Done 2026-12-29 with
+  the excitation fix above: the phase interpolation is `lambda.mul_add(b, (1.0 - lambda) * a)`
+  (`audio::source::upsampled`), pinned by a test at phase-sized values where the fused and unfused
+  forms part. The 147 dB figure is the item's measurement, to be confirmed against PyTorch at
+  release testing.
 - [x] **Tried, not kept: untrained skipping inside Kokoro's vocoder (11 December,
   `claude/unify-vocmoe`, commits cc78532 to 786d35f; 580 tests).** Distance by auto (1 passes) /
   decibels / speed, three runs in turn at load 11 to 23: 8-bit baseline 0.23 / 0.46; frame gate 2 %
