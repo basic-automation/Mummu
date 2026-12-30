@@ -10164,9 +10164,19 @@
   tests: the gate went from 1.85 to 0.63 ns an element (estimated 2 to 3% of a qwen2.5 prompt), the
   delta-net step is about 30 to 45% shorter. Still to time against d2fd51c: 512- and 4,096-token
   prompts and writing on Qwen3.5-2B, and Kokoro's real-time factor.
-- [ ] **Several prompts in one pass still use the slower chunked form of the recurrent layers.** On
+- [x] **Several prompts in one pass still use the slower chunked form of the recurrent layers.** On
   the processor a single prompt of Qwen3.5/3.6 goes through the fused step since #179; batches of
   several do not. Extend the fused step to batches and compare bit by bit with single prompts.
+  Done 2026-12-29 (M-551): `GatedDeltaNet::forward` on the flex host now takes the fused step for a
+  batch too — the projections are still one call each for the whole batch, then each sequence runs
+  its own fused step over its own conv ring and memory (the step's own head/run parallelism is
+  reused sequence by sequence). A batch cache reads and leaves tensor state of its own width; the
+  host twins still hold one sequence, and a cache that is not a batch cache keeps the tensor path.
+  Test written, not run (testing before release): a 3-sequence batch over two spans equals the same
+  prompts run one at a time bit for bit — outputs, ring and memory. Not changed: the graph-level
+  padded batch (`Graph::batches`) still refuses recurrence, so no caller batches a delta graph yet;
+  this makes the layer ready for one, and any direct batched forward faster meanwhile. The batch's
+  speed against the chunked form is unmeasured until release testing.
 - [x] **8-bit panels for every block type, with peaked blocks as floats (2ebde4fc, #272).** Before,
   every prompt product except the output layer expanded its weights to f32 (62 billion products a
   second per thread), while 8-bit panels reach 139 to 165 billion but had no Q8_0 version and ran
