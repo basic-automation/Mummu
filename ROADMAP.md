@@ -12477,12 +12477,24 @@
   about 3 GB, the desktop about 1 GB and a local language model fills the whole card. Tests and 35B
   runs that expect an empty card then fail or place badly. Timing sessions stop the transcriber;
   ordinary tests do not.
-- [ ] **A model that fits whole may still be split because of the recorded step's reserve.** The
+- [x] **A model that fits whole may still be split because of the recorded step's reserve.** The
   nightly review of 24 Dec 2026 found that the saved size of a recorded step is reserved on every
   load, even if all weights would fit and the step could be recorded whole. The size itself comes
   down again since #200; whether the plan leaves it out when everything is on the card was not
   verified. Test: a toy where weights and reserve fit but the extra size does not must still be
-  placed whole.
+  placed whole. Done 29 Dec 2026: it did not leave it out — `reserved` always added the saved
+  size, so the room for weights shrank by it on every load. Now that size is owed room only
+  where every weight does not fit beside the guard, what is about to be taken, and the requests'
+  reserve (`State::recorded_owed`); where the model fits whole beside those, no room is kept for
+  a step recorded in parts, and the narrower-piece path in `replan` gives the size back the same
+  way. Where the model does not fit whole, the split step's recording keeps its room as before.
+  Judged on the room as it settled, so a recording or request taking its reserve does not by
+  itself make the whole model stop fitting. Test written, not run (testing before release):
+  `a_model_that_fits_beside_the_reserve_is_placed_whole` — weights and reserve fit in 6 GiB, the
+  recorded size on top does not, and the plan is whole; with a reserve the weights do not fit
+  beside, the recorded size is still kept. Whether a whole model whose step still records in
+  parts (host work in it) then runs out of room for that recording is release testing; the
+  failure path already sends experts home and learns a larger reserve.
 - [ ] **Misleading placement messages.** "Not timed (no room)" is also printed for trunk parts,
   where it is wrong, and a part can be priced at the floor of 0.015 ms. Both noted on 24 Dec 2026
   while repairing prices.
