@@ -12,11 +12,20 @@
 //!
 //! - a routed layer with experts at home: the piece before it ends in the
 //!   router and its top-k; the host queues the read of route and input,
-//!   starts the residents' and always-on experts' recorded launch behind
-//!   that copy, waits only for the copy, computes the others meanwhile and
-//!   writes their sum where the next piece adds it
-//!   ([`crate::nn::early_read::EarlyFloats`]). One transfer each way, the
-//!   second only when an expert was at home;
+//!   starts the residents' and always-on experts' recorded launch behind that copy, waits only
+//!   for the copy, computes the others meanwhile and writes their sum where
+//!   the next piece adds it ([`crate::nn::early_read::EarlyFloats`]). One
+//!   transfer each way, the second only when an expert was at home. The
+//!   read and the residents are queued before anything else the host owes
+//!   that piece, and the sum stands behind a flag ([`SumFlag`]) that every
+//!   way out of the host's part releases: the next piece is queued only
+//!   over a sum that was written, and no expert changes places while the
+//!   step's pieces are being queued
+//!   ([`crate::nn::residency::QueuedPieces`]). Queueing the next pieces
+//!   themselves ahead, the card waiting on that flag, needs a flag the
+//!   card can wait on, which pinned CubeCL does not expose (ROADMAP
+//!   stage b); until then stream order behind the sum's upload is the
+//!   gate, and the host queues the next piece as soon as the sum is;
 //! - a sparse-attention indexer while attention is dense: its key write
 //!   is recorded with its neighbours and the host keeps the key after the
 //!   replay. Once its rows select, the recordings are remade with the
@@ -32,7 +41,7 @@
 //! placement, one top-k and one route verdict.
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
@@ -149,6 +158,88 @@ struct Split {
     /// The share from home, `[1, hidden]`, read by the next piece.
     home: Arc<Mutex<Tensor<2>>>,
     home_is_zero: bool,
+    /// Whether this token's share from home was written ([`SumFlag`]):
+    /// put back to pending before the routing piece replays, written by
+    /// the host's part, checked before the piece behind it replays.
+    flag: SumFlag,
+}
+
+/// The host's sum for one split layer, as a flag: pending while the host
+/// owes it, written once the sum is queued where the next piece adds it,
+/// failed where the host left without writing it. This is the flag stage
+/// b would have the card wait on; pinned CubeCL exposes neither its
+/// stream nor a buffer over outside memory, so today the waiter is the
+/// host queueing the next piece, and stream order behind the upload
+/// does the card's part. What the flag already buys is the contract: a
+/// waiter is released however the host leaves — written, an error, a
+/// panic — and never waits on a sum that is not coming, and the next
+/// piece refuses a sum that was never written instead of adding the
+/// last token's.
+#[derive(Clone, Default)]
+struct SumFlag(Arc<(Mutex<SumState>, Condvar)>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SumState {
+    #[default]
+    Pending,
+    Written,
+    Failed,
+}
+
+/// The host's part of a split layer, owing its flag a release: written
+/// says the sum landed; dropped any other way — an error return, a
+/// panic unwinding through the host's experts — the flag fails and every
+/// waiter is released with that, so a host failure ends in an error,
+/// not a hang.
+#[must_use]
+struct SumGuard(SumFlag);
+
+impl SumFlag {
+    /// A new token owes this sum again.
+    fn reset(&self) {
+        *lock(&self.0.0) = SumState::Pending;
+    }
+
+    fn release(&self, state: SumState) {
+        *lock(&self.0.0) = state;
+        self.0.1.notify_all();
+    }
+
+    fn state(&self) -> SumState {
+        *lock(&self.0.0)
+    }
+
+    /// Wait for the host to leave, however it leaves. The waiter side of
+    /// the flag: today's next piece is queued by the host itself and
+    /// checks [`Self::state`] instead of waiting, so only the tests wait
+    /// until a piece can be queued ahead of the sum.
+    #[allow(dead_code)]
+    fn wait(&self) -> SumState {
+        let mut state = lock(&self.0.0);
+        while *state == SumState::Pending {
+            state = self.0.1.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *state
+    }
+
+    fn guard(&self) -> SumGuard {
+        SumGuard(self.clone())
+    }
+}
+
+impl SumGuard {
+    /// The sum is queued where the next piece adds it.
+    fn written(self) {
+        self.0.release(SumState::Written);
+    }
+}
+
+impl Drop for SumGuard {
+    fn drop(&mut self) {
+        if self.0.state() == SumState::Pending {
+            self.0.release(SumState::Failed);
+        }
+    }
 }
 
 /// The graph and state a recording's closure runs over: set while a step
@@ -538,6 +629,19 @@ enum Ran {
 
 impl Parts {
     fn run(&mut self, g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, host: &[(u32, usize)], len: usize, device: &Device) -> Ran {
+        // No expert changes places while this step's pieces are being
+        // queued against the pools' banks: a route already made on the
+        // card and the host's share of it must name the same residents.
+        // `follow` exchanges between steps, before this is held.
+        let _queued: Vec<crate::nn::residency::QueuedGuard> = {
+            let mut pools: Vec<Arc<crate::nn::ExpertPool>> = Vec::new();
+            for r in routed_rows(g) {
+                if pools.iter().all(|pool| !Arc::ptr_eq(pool, &r.pool)) {
+                    pools.push(Arc::clone(&r.pool));
+                }
+            }
+            pools.iter().map(|pool| pool.queueing_pieces()).collect()
+        };
         refresh(&mut lock(&self.tokens), [0..1, 0..1], tokens);
         refresh(&mut lock(&self.positions), [0..1], positions);
         // The per-layer rows depend on the token alone: look them up where
@@ -596,12 +700,24 @@ impl Parts {
         let masks = self.masks.clone();
         let mut logits = None;
         for i in 0..self.pieces.len() {
+            // The piece behind a split layer adds the host's sum: queue it
+            // only over a sum this token's host part wrote. Pending means
+            // that part never ran, failed that it left without writing;
+            // either is an error here, not a wait and not last token's sum.
+            if matches!(self.pieces[i], Piece::Recorded { from: Some(_), .. }) {
+                let Some(Part::Recorded { split: Some(behind), .. }) = self.parts.get(i - 1) else { unreachable!("a split layer ends the piece before") };
+                let sum = behind.flag.state();
+                assert!(sum == SumState::Written, "the piece behind a split layer would add a sum the host never wrote ({sum:?})");
+            }
             if i == self.parts.len() {
                 let part = self.make(g, i, &steps, host, device);
                 self.parts.push(part);
             }
             match &mut self.parts[i] {
                 Part::Recorded { step, split } => {
+                    if let Some(s) = split.as_mut() {
+                        s.flag.reset();
+                    }
                     // SAFETY: as above; the pieces' inputs are outputs of
                     // earlier recordings and buffers `self` owns, the
                     // weights live in `g` and its pool's banks, which
@@ -611,6 +727,15 @@ impl Parts {
                         unsafe { step.replay() }
                     };
                     logits = left.logits.clone();
+                    // Queue the split layer's read and residents first,
+                    // before anything else the host owes this piece: the
+                    // card then goes routing, copy, residents while the
+                    // host does the bookkeeping below, instead of idling
+                    // behind it, and the copy is in flight while it runs.
+                    let started = match (split.as_mut(), &left.routed) {
+                        (Some(s), Some(sent)) => Some((g.nodes[s.node].block.routed().expect("a split node routes"), s.start(sent))),
+                        _ => None,
+                    };
                     // The indexer keys this piece wrote, kept for the rows
                     // that will select among them. A copy each: the
                     // recording's buffer is overwritten by the next replay.
@@ -624,9 +749,8 @@ impl Parts {
                             }
                         });
                     }
-                    if let (Some(s), Some(sent)) = (split.as_mut(), &left.routed) {
-                        let r = g.nodes[s.node].block.routed().expect("a split node routes");
-                        s.middle(r, sent, device);
+                    if let (Some(s), Some((r, started))) = (split.as_mut(), started) {
+                        s.finish(r, started, device);
                     }
                 }
                 Part::Plain { nodes, reads, writes } => {
@@ -879,6 +1003,9 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     if !there {
         return None;
     }
+    // The pieces below are queued against the pool's bank as a step's
+    // are: no exchange under them while the row is timed.
+    let _queued = r.pool.queueing_pieces();
     let r = Arc::new(r.clone());
     let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
     // A choice for each, made ahead: a row is priced for its experts alone,
@@ -1007,12 +1134,25 @@ impl Split {
         // Only where residents replay is there a wait to move the read
         // ahead of; without them the plain read is the same transfer.
         let read = here.is_some().then(|| crate::nn::early_read::EarlyFloats::of(&[&sent.route, &sent.x], device)).flatten();
-        Self { node, here, always_here, read, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
+        Self { node, here, always_here, read, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true, flag: SumFlag::default() }
     }
 
     /// The host's part of a split layer, between the piece that routed and
-    /// the one that adds both sums.
+    /// the one that adds both sums, in one go ([`time_row`]).
     fn middle(&mut self, r: &ExpertLayer, sent: &Sent, device: &Device) {
+        let started = self.start(sent);
+        self.finish(r, started, device);
+    }
+
+    /// Queue what the card can do before the host's sum exists: the read
+    /// of route and input, and the residents behind it. Split from
+    /// [`Self::finish`] so the caller queues these ahead of any other
+    /// bookkeeping it owes the piece, which then runs beside them.
+    fn start(&mut self, sent: &Sent) -> Started {
+        // Owed from here: leaving without a sum, however it happens,
+        // fails the flag and releases its waiters.
+        self.flag.reset();
+        let guard = self.flag.guard();
         // Queue the read first where it can be queued: the copy then sits
         // between the routing piece and the residents in stream order, the
         // card never idles waiting for the host to wake and launch them,
@@ -1038,6 +1178,16 @@ impl Split {
             // it that no bank was replaced since ([`identity`], [`time_row`]).
             unsafe { h.replay() };
         }
+        Started { queued, read_now, guard }
+    }
+
+    /// The rest of the host's part: wait for the route, compute the
+    /// experts at home and write their sum where the next piece adds it,
+    /// releasing the flag. Leaving any other way — the read failing, the
+    /// experts panicking — drops the guard, which fails the flag and
+    /// releases its waiters instead of hanging them.
+    fn finish(&mut self, r: &ExpertLayer, started: Started, device: &Device) {
+        let Started { queued, read_now, guard } = started;
         let (route, x) = match (queued, read_now) {
             (Some(queued), _) => {
                 let mut rows = queued.wait().expect("the route and its input read back").into_iter();
@@ -1048,6 +1198,8 @@ impl Split {
         };
         let home = r.pool.run_away(r.layer, &x, &route);
         if home.is_none() && self.home_is_zero {
+            // Nothing to write: the buffer already holds this sum.
+            guard.written();
             return;
         }
         let _s = crate::prof::scope("moe.send");
@@ -1055,7 +1207,18 @@ impl Split {
         let w = x.len();
         let y = home.unwrap_or_else(|| vec![0.0; w]);
         overwrite(&mut lock(&self.home), Tensor::<2>::from_data(TensorData::new(y, [1, w]), (device, burn::tensor::DType::F32)));
+        // The upload is queued; stream order puts the next piece behind
+        // it, and the flag says the sum it adds is this token's.
+        guard.written();
     }
+}
+
+/// A split layer's host part, started: its read queued or read, its
+/// residents replayed, its sum still owed behind the guard.
+struct Started {
+    queued: Option<crate::nn::early_read::QueuedFloats>,
+    read_now: Option<(Vec<f32>, Vec<f32>)>,
+    guard: SumGuard,
 }
 
 /// Does nothing but keep the match in [`Graph::recordable`] honest about
@@ -1099,6 +1262,53 @@ mod tests {
             }
             assert_eq!(seen, (0..9).collect::<Vec<_>>(), "{ks:?}");
         }
+    }
+
+    /// A sum's flag releases its waiters however the host leaves: the sum
+    /// written, the guard dropped, an error return, a panic. A host that
+    /// fails before writing ends in that error, never in a waiter hanging
+    /// on a sum that is not coming.
+    #[test]
+    fn a_sum_flag_is_released_however_the_host_leaves() {
+        // Written.
+        let flag = SumFlag::default();
+        flag.reset();
+        let waiter = std::thread::spawn({
+            let flag = flag.clone();
+            move || flag.wait()
+        });
+        flag.guard().written();
+        assert_eq!(waiter.join().expect("the waiter"), SumState::Written);
+        assert_eq!(flag.wait(), SumState::Written, "a late waiter is released too");
+        // Dropped without writing.
+        flag.reset();
+        assert_eq!(flag.state(), SumState::Pending, "a new token owes the sum again");
+        let waiter = std::thread::spawn({
+            let flag = flag.clone();
+            move || flag.wait()
+        });
+        drop(flag.guard());
+        assert_eq!(waiter.join().expect("the waiter"), SumState::Failed);
+        // An error path out of the host's part.
+        flag.reset();
+        let host = |flag: &SumFlag| -> Result<(), String> {
+            let _guard = flag.guard();
+            Err("the experts at home failed".into())
+        };
+        assert!(host(&flag).is_err());
+        assert_eq!(flag.wait(), SumState::Failed);
+        // A panic through it.
+        flag.reset();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = flag.guard();
+            panic!("a host expert panicked");
+        }));
+        assert!(failed.is_err());
+        assert_eq!(flag.wait(), SumState::Failed);
+        // And the next token can still write its sum.
+        flag.reset();
+        flag.guard().written();
+        assert_eq!(flag.state(), SumState::Written);
     }
 
     /// Past the dense limit the indexer stays with the host but the
