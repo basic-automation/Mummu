@@ -1480,6 +1480,106 @@ mod tests {
         assert_eq!(parts(g, 2), cut - 1, "the whole row is recorded with its neighbours");
     }
 
+    /// The proof a cheaper stop has to keep (ROADMAP, "Make each stop at a
+    /// split layer cheap"): the step recorded in pieces, cut at both routed
+    /// layers, answers with the same logits whoever is resident — none of
+    /// the experts missing, some, all — and after the residents change
+    /// places under the same recordings, as it does unrecorded with every
+    /// expert at home. Routed on the host throughout, so even a whole row
+    /// is cut and the host's middle runs at every layer; only who computes
+    /// each expert changes. The host rounds its activations to 8 bits where
+    /// the card does not, so alike is within a tenth of the peak, not bit
+    /// for bit: a dropped or doubled expert is of the peak's own size.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_split_toys_logits_do_not_depend_on_who_is_resident() {
+        use crate::capture::StaticDecode as _;
+        use crate::models::CausalLm as _;
+        use burn::tensor::TensorData;
+        // Test-only process switches, held so a parallel test's flip never
+        // lands mid-compare (the order other tests take them in).
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hook = crate::nn::moe::experts_only_lock();
+        let device = crate::backend::cuda_device();
+        let path = super::super::toys::Toy::routed().endless().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads");
+        let g = &mut stored.graph;
+        g.static_on.store(true, Ordering::Relaxed);
+        let pool = pool(g);
+        assert_eq!(pool.num_layers(), 2, "the routed toy's rows");
+        pool.set_device_routed(false);
+        let (prompt, decode) = ([3u32, 14, 15], [9u32, 2, 6, 11, 5, 17, 23, 4]);
+        let read = |y: Tensor<2>| y.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
+        // Unrecorded, every expert at home: what the cut has to answer.
+        for l in 0..pool.num_layers() {
+            pool.set_resident(l, &[], &device).expect("room for a toy");
+        }
+        let plain: Vec<Vec<f32>> = {
+            let mut cache = g.new_cache();
+            let _ = g.forward(&prompt, 0, &mut cache, &device);
+            decode.iter().enumerate().map(|(i, &id)| read(g.forward(&[id], prompt.len() + i, &mut cache, &device))).collect()
+        };
+        let alike = |what: &str, got: &[Vec<f32>]| {
+            assert_eq!(got.len(), plain.len(), "{what}");
+            for (step, (a, b)) in got.iter().zip(&plain).enumerate() {
+                let peak = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(peak > 0.0 && worst <= 0.1 * peak, "{what}, step {step}: apart by {worst} (peak {peak})");
+            }
+        };
+        // One recorded run of the script, seeded from the prompt as it runs
+        // under whoever is resident now. The state is the caller's, so a
+        // run after an exchange replays the recordings made before it.
+        let int = crate::backend::int_dtype(&device);
+        let script = |g: &Graph, st: &mut GraphStatic| -> Vec<Vec<f32>> {
+            let mut cache = g.new_cache();
+            let _ = g.forward(&prompt, 0, &mut cache, &device);
+            g.seed_static(st, 0, &cache);
+            decode
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(id).expect("small")], [1, 1]), (&device, int));
+                    let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).expect("small")], [1]), (&device, int));
+                    read(g.step_static(&t, &p, &[], st, 128))
+                })
+                .collect()
+        };
+        let middles = |st: &GraphStatic| {
+            st.kept.parts.last().map_or(0, |(_, p)| p.parts.iter().filter(|part| matches!(part, Part::Recorded { split: Some(_), .. })).count())
+        };
+        // Some missing last, so the exchange below follows it with nothing
+        // moved in between.
+        let mut some = None;
+        for (what, on) in [("none missing", &[0u16, 1, 2, 3][..]), ("all missing", &[]), ("some missing", &[0, 2])] {
+            for l in 0..pool.num_layers() {
+                pool.set_resident(l, on, &device).expect("room for a toy");
+                assert_eq!(pool.bank(l).map_or_else(Vec::new, |b| b.experts()), on, "{what}, row {l}");
+            }
+            assert_eq!(kinds(g, &device, false).iter().filter(|k| **k == Split).count(), pool.num_layers(), "{what}: every routed layer is cut");
+            let mut st = g.static_state(1, 128, &device);
+            alike(what, &script(g, &mut st));
+            assert_eq!(middles(&st), pool.num_layers(), "{what}: recorded in pieces, a middle a layer");
+            if what == "some missing" {
+                some = Some(st);
+            }
+        }
+        // The residents change places between steps: no recording is lost
+        // (the bank's table is rewritten in place), and the same pieces
+        // answer with the new residents and the ones that left at home.
+        let mut st = some.expect("the some-missing run");
+        let (moves, was) = (pool.moves(), identity(g));
+        for l in 0..pool.num_layers() {
+            assert!(pool.exchange(l, &[1, 3]).is_some(), "row {l} exchanges in place");
+            assert_eq!(pool.bank(l).expect("a bank").experts(), [1u16, 3], "row {l}");
+        }
+        assert_eq!(pool.moves(), moves, "an exchange loses no recording");
+        assert!(identity(g) == was, "the recordings still apply");
+        alike("after an exchange", &script(g, &mut st));
+        assert_eq!(middles(&st), pool.num_layers(), "after an exchange: the same pieces");
+    }
+
     /// What is made next reads a recording's outputs before its first replay
     /// (a split layer's residents their experts' ids). The closure gives
     /// another value at every call, so what a warm-up left in the buffer does
