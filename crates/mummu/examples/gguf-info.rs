@@ -30,9 +30,7 @@ fn check(path: &str) -> String {
             Mixer::DeltaNet => "deltanet".into(),
         };
         let ffn = match l.ffn {
-            FeedForward::Unrouted { .. } => "no router".into(),
-            FeedForward::Tower { .. } => "image tower".into(),
-            FeedForward::Routed { experts, top_k, shared, .. } => format!("top {top_k} of {experts}, shared {}", shared.is_some()),
+            FeedForward::Routed { experts, top_k, .. } => format!("top {top_k} of {experts}"),
         };
         let kind = format!("{mixer} + {ffn}{}", if l.ngram.is_some() { " + ngram" } else { "" });
         match kinds.iter_mut().find(|(k, _)| *k == kind) {

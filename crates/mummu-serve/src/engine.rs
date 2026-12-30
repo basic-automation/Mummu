@@ -568,11 +568,6 @@ fn load_any(
     device: &Device,
     backend: BackendChoice,
 ) -> Result<(Stored, Tokenizer, mummu::auto::Races, placement::Background), String> {
-    // The bounded-exact host lm_head (SPEC P4.3/P4.4) is not serve's to
-    // switch on: whether its bound prunes this model's head or walks
-    // nearly every row is auto's per-model race
-    // (`host-head-bounded`), run by the tune below and persisted with
-    // the other picks. Untuned, the dense head runs.
     let dir = spec.dir(models_root);
     let mut eot = None;
     let (mut lm, tokenizer, weights) = match &spec.format {
@@ -2031,14 +2026,6 @@ fn device_failure_or_resume(
     message
 }
 
-/// Head width for a constrained request. The bounded head only guarantees
-/// the top k logits are exact; a constraint that rejects the argmax then
-/// walks the rest in descending order, so too narrow a k would have it
-/// settle on a token whose rank is an artefact of pruning rather than a real
-/// runner-up. Greedy's k = 1 is far too narrow for that; this is the window
-/// the fallback searches.
-const CONSTRAINED_HEAD_K: usize = 256;
-
 /// Decoded token bytes of the model loaded from these files, built once and
 /// shared.
 ///
@@ -2069,22 +2056,6 @@ fn token_bytes_for(source: &SourceId, model: &str, tok: &Tokenizer) -> Arc<mummu
     );
     *slot = Some((source.clone(), Arc::clone(&table)));
     table
-}
-
-/// How many candidates the bounded head must keep for one request.
-///
-/// Greedy reads only the argmax (`k = 1`, where the norm bound prunes
-/// hardest — the first live run measured `k = 1024` evaluating ~91% of the
-/// vocab), sampling reads its `top_k`, and a constrained decode needs a
-/// window wide enough for the grammar to find an admissible token.
-/// Overlapping requests combine via `fetch_max`, and the drop falls back to
-/// the safe default width.
-fn head_k_for(req: &GenerationRequest<'_>) -> usize {
-    match &req.format {
-        Some(_) => CONSTRAINED_HEAD_K,
-        None if req.opts.temperature == 0.0 && !req.opts.adjusts_logits() => 1,
-        None => req.opts.top_k,
-    }
 }
 
 /// The rendered prompt's tokens. The tokenizer adds its own specials in
@@ -2405,9 +2376,6 @@ async fn generate_on(
     // it goes with it. `think` passes it through untouched. What the filter
     // still holds when the model stops goes out in `conclude`.
     let mut thinking = (!req.think).then(crate::think::Filter::default);
-    // Tell the bounded head how many candidates THIS request's sampler will
-    // consult; the guard must outlive the decode, so it is bound here.
-    let _head_k = mummu::flex::head::RequestTopK::set(head_k_for(req));
     // The grammar, if one was asked for. Held here so it outlives the
     // borrow the decode loop takes on it.
     let mut constraint: Option<Box<dyn mummu::constrain::Constraint>> =

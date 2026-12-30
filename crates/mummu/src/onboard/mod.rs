@@ -60,7 +60,7 @@ pub mod run;
 pub mod watch;
 pub mod weights;
 
-pub(crate) use mixture::{check_hits, check_pack, named_pack};
+pub(crate) use mixture::check_hits;
 pub(crate) use ir::Block;
 pub use ir::Graph;
 pub use run::{GraphCache, NodeState, PleState};
@@ -98,118 +98,89 @@ impl Default for Options {
     }
 }
 
-/// Load the language model of a GGUF (a split set by its first shard),
-/// whatever its architecture: its features are read off the header
-/// ([`features`]) and built into a graph ([`build`]).
+/// Direct GGUF runtime loading has been removed (Phase 1, zero backward
+/// compatibility). Convert models to `.mummu` v2 single-file format first.
 ///
 /// # Errors
-/// A file that does not read, a header no features match (the message names
-/// the tensor or key), or a weight that does not load.
-pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboarded, String> {
-    crate::backend::configure_runtime();
-    let f = GgufFile::open_sharded(path).map_err(|e| e.to_string())?;
-    let x = features::Features::of(&f)?;
-    let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
-    let graph = placed(&f, &x, &crate::auto::file_id(path), device, opts)?;
-    Ok(Onboarded { graph, tokenizer })
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn onboard_gguf(path: &Path, _device: &Device, _opts: Options) -> Result<Onboarded, String> {
+    Err(format!(
+        "direct GGUF runtime loading of '{}' is removed; convert the model to `.mummu` v2 single-file format first",
+        path.display()
+    ))
 }
 
-/// The model `x` describes, placed like a chat model whatever it is for:
-/// loaded at home on the host, then [`place::place`] decides what of it an
-/// accelerator holds — trunk parts and expert rows alike — and can move it
-/// later ([`place::limit`], [`place::after_request`]). A retrieval trunk, a
-/// checkpoint directory and each half of an encoder-decoder go through
-/// here too (scheduler stage 4), so none of them is whole on one device by
-/// construction. `id` is the weights' ([`crate::auto::file_id`]), what the
-/// placement's saved rates are keyed by. A graph placement cannot move
-/// (a positional table, a conv stack) loads whole on `device`, as before.
-fn placed(f: &GgufFile, x: &features::Features, id: &str, device: &Device, opts: Options) -> Result<Graph, String> {
-    // Loading maps the file; what goes to an accelerator is decided once the
-    // whole graph is known ([`place`]).
-    let host = crate::backend::cpu_device();
-    let later = !crate::backend::is_flex(device) && crate::nn::kquant::supported(device);
-    let mut graph = load(f, x, if later { &host } else { device }, opts)?;
-    if later && let Err(e) = place::place(&mut graph, id, device) {
-        eprintln!("[mummu] placement: {e}; the whole model is loaded on the accelerator");
-        graph = load(f, x, device, opts)?;
-    }
-    Ok(graph)
-}
-
-/// The weights' id of a checkpoint directory: its first safetensors shard,
-/// or its `config.json` when it has none — the retrieval tune's rule, so a
-/// model's placement and its tune are keyed by the same weights.
-fn id_of_dir(dir: &Path) -> String {
-    let first = std::fs::read_dir(dir)
-        .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "safetensors")).min())
-        .unwrap_or_else(|| dir.join("config.json"));
-    crate::auto::file_id(&first)
-}
-
-/// Load the language model of a Hugging Face checkpoint directory
-/// (`config.json` and safetensors, sharded or not), by the same path.
+/// Direct safetensors / PyTorch checkpoint directory runtime loading has been
+/// removed (Phase 1, zero backward compatibility). Source-format readers remain
+/// available strictly to `crate::convert::*` importers.
 ///
 /// # Errors
-/// As [`hf::open`], then as [`onboard_gguf`].
-pub fn onboard_dir(dir: &Path, device: &Device) -> Result<Graph, ImportError> {
-    let f = hf::open(dir, true)?;
-    let in_dir = |reason| ImportError::Parse { file: dir.to_path_buf(), reason };
-    let x = features::Features::of(&f).map_err(in_dir)?;
-    placed(&f, &x, &id_of_dir(dir), device, Options::default()).map_err(in_dir)
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn onboard_dir(dir: &Path, _device: &Device) -> Result<Graph, ImportError> {
+    Err(ImportError::Parse {
+        file: dir.to_path_buf(),
+        reason: "direct safetensors/PyTorch directory runtime loading is removed; convert the model to `.mummu` v2 single-file format first".into(),
+    })
 }
 
-/// [`onboard_dir`] up to the final norm: an encoder whose hidden states are
-/// pooled ([`pool`]).
+/// Direct safetensors / PyTorch checkpoint directory trunk runtime loading has
+/// been removed; convert to `.mummu` v2 first.
 ///
 /// # Errors
-/// As [`onboard_dir`].
-pub fn onboard_trunk(dir: &Path, device: &Device) -> Result<Graph, ImportError> {
-    trunk_of(&hf::open(dir, false)?, &id_of_dir(dir), device).map_err(|reason| ImportError::Parse { file: dir.to_path_buf(), reason })
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn onboard_trunk(dir: &Path, _device: &Device) -> Result<Graph, ImportError> {
+    Err(ImportError::Parse {
+        file: dir.to_path_buf(),
+        reason: "direct safetensors/PyTorch directory runtime loading is removed; convert the model to `.mummu` v2 single-file format first".into(),
+    })
 }
 
-/// The trunk in an open file, placed as [`placed`] places any graph; `id`
-/// is the weights' ([`crate::auto::file_id`] of the file it came from).
-pub(crate) fn trunk_of(f: &GgufFile, id: &str, device: &Device) -> Result<Graph, String> {
-    placed(f, &features::Features::of(f)?.headless(), id, device, Options::default())
-}
-
-/// The encoder and the decoder of a checkpoint directory that holds both.
+/// Direct GGUF trunk runtime loading has been removed; convert to `.mummu` v2
+/// first.
 ///
 /// # Errors
-/// As [`onboard_dir`], or a checkpoint of one half.
-pub fn onboard_pair(dir: &Path, device: &Device) -> Result<(Graph, Graph), ImportError> {
-    let f = hf::open(dir, false)?;
-    pair_of(&f, &id_of_dir(dir), device).map_err(|reason| ImportError::Parse { file: dir.to_path_buf(), reason })
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub(crate) fn trunk_of(f: &GgufFile, _id: &str, _device: &Device) -> Result<Graph, String> {
+    Err(format!(
+        "direct GGUF runtime loading of '{}' is removed; convert the model to `.mummu` v2 single-file format first",
+        f.path.display()
+    ))
 }
 
-/// The encoder and the decoder of a GGUF that holds both, its tensors named
-/// as [`hf::open`] names a checkpoint's (`enc.blk.0.…`, `dec.token_embd.weight`)
-/// and its keys `{arch}.encoder.…` and `{arch}.decoder.…` ([`parts`]).
+/// Direct safetensors / PyTorch encoder-decoder runtime loading has been
+/// removed; convert to `.mummu` v2 first.
 ///
 /// # Errors
-/// A file that does not read, then as [`onboard_pair`].
-pub fn onboard_pair_gguf(path: &Path, device: &Device) -> Result<(Graph, Graph), String> {
-    crate::backend::configure_runtime();
-    pair_of(&GgufFile::open_sharded(path).map_err(|e| e.to_string())?, &crate::auto::file_id(path), device)
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn onboard_pair(dir: &Path, _device: &Device) -> Result<(Graph, Graph), ImportError> {
+    Err(ImportError::Parse {
+        file: dir.to_path_buf(),
+        reason: "direct safetensors/PyTorch encoder-decoder runtime loading is removed; convert the model to `.mummu` v2 single-file format first".into(),
+    })
 }
 
-/// Both halves of `f`, each held to the one check and placed like any
-/// model; the second half is placed against the room the first left.
-fn pair_of(f: &GgufFile, id: &str, device: &Device) -> Result<(Graph, Graph), String> {
-    let part = |h: parts::Half, half: &str| -> Result<Graph, String> {
-        let f = parts::half(f, h)?;
-        placed(&f, &features::Features::of(&f)?, &format!("{id}-{half}"), device, Options::default())
-    };
-    Ok((part(parts::Half::Encoder, "enc")?, part(parts::Half::Decoder, "dec")?))
-}
-
-/// A language model from a GGUF or a checkpoint directory.
+/// Direct GGUF encoder-decoder runtime loading has been removed; convert to
+/// `.mummu` v2 first.
 ///
 /// # Errors
-/// As [`onboard_gguf`] or [`onboard_dir`].
-pub fn open(path: &Path, device: &Device) -> Result<Graph, String> {
-    if path.is_dir() { onboard_dir(path, device).map_err(|e| e.to_string()) } else { Ok(onboard_gguf(path, device, Options::default())?.graph) }
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn onboard_pair_gguf(path: &Path, _device: &Device) -> Result<(Graph, Graph), String> {
+    Err(format!(
+        "direct GGUF runtime loading of '{}' is removed; convert the model to `.mummu` v2 single-file format first",
+        path.display()
+    ))
+}
+
+/// Direct GGUF / checkpoint directory runtime loading has been removed;
+/// convert to `.mummu` v2 first.
+///
+/// # Errors
+/// Always returns an error directing callers to convert to `.mummu` v2.
+pub fn open(path: &Path, _device: &Device) -> Result<Graph, String> {
+    Err(format!(
+        "direct runtime loading of '{}' is removed; convert the model to `.mummu` v2 single-file format first",
+        path.display()
+    ))
 }
 
 /// The model `x` describes, over the weights of `f`.

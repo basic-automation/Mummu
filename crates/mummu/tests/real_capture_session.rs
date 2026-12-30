@@ -63,7 +63,6 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     let dev = mummu::backend::cuda_device();
     let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
     let pool = mummu::onboard::moe::pool(&g).expect("OLMoE routes");
-    pool.set_device_routed(true);
     assert!(g.static_capturable(&dev), "every expert on the card, routed there");
     let prompt: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
     let (want, margin) = ordinary(&g, &prompt, 48, &dev);

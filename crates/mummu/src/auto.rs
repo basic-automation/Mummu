@@ -1990,18 +1990,6 @@ pub const LM_SAMPLE_TEXT: &str = "The water cycle describes how water moves betw
 /// prompt's: one disagreement is the 98 % bar).
 pub const LM_SAMPLE_STEPS: usize = 49;
 
-/// Keep-fractions the FFN router knob steps through (setting 0 exact).
-pub const FFN_KEEP_STEPS: [f32; 7] = [1.0, 0.97, 0.94, 0.9, 0.85, 0.8, 0.7];
-
-/// The shared FFN-router knob over `pool`.
-#[must_use]
-pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len(), raced_inside: false },
-        Box::new(move |s| pool.set_keep_fraction(FFN_KEEP_STEPS[s.min(FFN_KEEP_STEPS.len() - 1)])),
-    )
-}
-
 /// The setting auto chose (and cached on this machine) for knob `knob` of
 /// the weights tuned under `id` (`None`: not tuned here yet, or the knob's
 /// settings have changed meaning since, so the pick is not this knob's).
@@ -3880,64 +3868,12 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
     // own: a graph in both places is offered the switches of both.
     let cpu = crate::backend::cpu_device();
     let sides = if crate::onboard::place::split(graph) && !crate::backend::is_flex(device) { vec![&cpu, device] } else { vec![device] };
-    let mut knobs: Vec<(Knob, Box<dyn Fn(usize)>)> = crate::nn::kquant::precision_knob(id)
+    let knobs: Vec<(Knob, Box<dyn Fn(usize)>)> = crate::nn::kquant::precision_knob(id)
         .into_iter()
         .chain(crate::nn::precision::precision_knob(&floats))
         .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
         .chain(sides.into_iter().flat_map(|side| crate::flex::switches::host_knobs(&graph.host, side, has_gdn)))
-        .chain(graph.two_pass_head_fits().then(|| crate::flex::switches::two_pass_head_knob(&graph.host)))
-        .chain(graph.bounded_head_fits().then(|| crate::flex::switches::bounded_head_knob(&graph.host)))
         .collect();
-    let routed = graph.nodes.iter().find_map(|n| n.block.routed().map(|r| (Arc::clone(&r.pool), r.way().top_k)));
-    if let Some((pool, k)) = routed {
-        knobs.extend(pool_knobs(&pool, Some(k), device));
-    }
-    knobs
-}
-
-/// Where a routed pool on an accelerator routes the layers whose experts are
-/// all there: where its own race over its first calls says (setting 0, also
-/// what a model without saved picks runs), or on the device in one grouped
-/// launch. Setting 0 once meant the host: a split model that nothing had tuned
-/// then routed there against its own race, and its step was cut at every row
-/// that is wholly on the card.
-#[must_use]
-pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "moe-device-route".into(), settings: 2, raced_inside: false },
-        Box::new(move |s| if s == 1 { pool.set_device_routed(true) } else { pool.race_device_routed() }),
-    )
-}
-
-/// Every auto knob a shared expert pool gets — the same set for every
-/// model, offered by what the pool can do:
-///
-/// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
-///   accelerator, where the routing runs;
-/// - a speech model's sequence layers, with more than one expert each: the
-///   keep-fraction (lossy);
-///
-/// Every lossy setting is judged by the model's own sample through the
-/// standard judge ([`Output::acceptable`]); nothing bypasses it.
-#[must_use]
-pub fn pool_knobs(
-    pool: &Arc<crate::nn::ExpertPool>,
-    top_k: Option<usize>,
-    device: &burn::tensor::Device,
-) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    let mut knobs = Vec::new();
-    match top_k {
-        Some(k) => {
-            if !crate::backend::is_flex(device) {
-                knobs.push(moe_route_knob(Arc::clone(pool)));
-            }
-            knobs.push(moe_top_k_knob(Arc::clone(pool), k));
-        }
-        None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => {
-            knobs.push(ffn_router_knob(Arc::clone(pool)));
-        }
-        None => {}
-    }
     knobs
 }
 
@@ -3947,45 +3883,6 @@ pub fn pool_knobs(
 #[must_use]
 pub fn accelerator(device: &burn::tensor::Device) -> Option<burn::tensor::Device> {
     (crate::backend::is_flex(device) && crate::backend::use_gpu() && !crate::home::card_is_taken()).then(crate::backend::gpu_device)
-}
-
-/// [`pool_knobs`] for a model whose layers each have their own pool (a
-/// model whose every layer is a pool of its own): the same knob set, each
-/// knob setting every pool that offers it at once (one knob per name, not
-/// one per layer).
-#[must_use]
-pub fn joint_pool_knobs(
-    pools: &[Arc<crate::nn::ExpertPool>],
-) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    let mut joint: Vec<(Knob, Vec<(usize, Box<dyn Fn(usize)>)>)> = Vec::new();
-    for pool in pools {
-        for (k, f) in pool_knobs(pool, None, &crate::backend::cpu_device()) {
-            match joint.iter_mut().find(|(j, _)| j.name == k.name) {
-                Some((j, fs)) => {
-                    j.settings = j.settings.max(k.settings);
-                    fs.push((k.settings, f));
-                }
-                None => joint.push((k.clone(), vec![(k.settings, f)])),
-            }
-        }
-    }
-    joint
-        .into_iter()
-        .map(|(k, fs)| {
-            let set: Box<dyn Fn(usize)> = Box::new(move |s| fs.iter().for_each(|(n, f)| f(s.min(n - 1))));
-            (k, set)
-        })
-        .collect()
-}
-
-/// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.
-#[must_use]
-pub fn moe_top_k_knob(pool: Arc<crate::nn::ExpertPool>, k: usize) -> (Knob, Box<dyn Fn(usize)>) {
-    let k = k.max(1);
-    (
-        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1), raced_inside: false },
-        Box::new(move |s| pool.set_top_k_cap(if s == 0 { 0 } else { (k - s).max(1) })),
-    )
 }
 
 /// A content id for a weights file: its length plus a hash of its first and
@@ -5912,33 +5809,6 @@ mod knob_tests {
         assert!(!pool_priority_normal(0.080, 0.100));
     }
 
-    /// The two-pass output layer is timed as a request for the best token
-    /// runs it and judged on the one pass's logits, which is what every
-    /// other choice made with it on is judged on too.
-    #[test]
-    fn a_two_pass_head_is_timed_and_never_judged_by() {
-        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let device = crate::backend::cpu_device();
-        let mut toy = crate::onboard::toys::Toy::plain();
-        (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
-        let stored = crate::disk::Stored::open_gguf(&toy.file(true), &device).unwrap();
-        let g = &stored.graph;
-        let sample = Arc::new(LmSample::new(vec![3, 1, 4], 4));
-        let m = LmKnobs::new(g, "two-pass-toy".into(), sample, device.clone(), Vec::new(), (Ledger::of("two-pass-toy", &device), ledger::KNOBS));
-        let same = |a: &Output, b: &Output| a.ppl_loss(b).is_none_or(|l| l == (0.0, 0.0)) && a.distance(b) == 0.0;
-        let base = m.run_sample().unwrap();
-        crate::flex::switches::two_pass_head_knob(&g.host).1(1);
-        assert!(same(&crate::flex::switches::judged(|| m.run_sample()).unwrap(), &base));
-        // Another test may be judging, which all of the process sees.
-        use crate::flex::switches::judging;
-        let timed = (0..100).find_map(|_| {
-            let free = !judging();
-            let out = m.run_sample().unwrap();
-            (free && !judging()).then_some(out)
-        });
-        assert!(timed.is_none_or(|t| !same(&t, &base)), "the race times two passes");
-    }
-
     #[test]
     fn graph_knobs_offer_the_host_switches_on_the_host_only() {
         let cpu = crate::backend::cpu_device();
@@ -5961,37 +5831,6 @@ mod knob_tests {
         let host = of(&crate::backend::cpu_device());
         let card = [crate::flex::switches::half_prefill_knob(&p)].map(|(k, _)| k.name);
         assert!(card.iter().all(|k| !host.contains(k)), "one name for two switches would share a pick");
-    }
-
-    /// Where experts live is the placement's to decide: no pool knob moves
-    /// them, whether the pool's units are on one device or on several.
-    #[test]
-    fn no_pool_knob_moves_experts() {
-        use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
-        let dev = crate::backend::cpu_device();
-        let pool = |second: usize| {
-            let unit = |device| {
-                let w = |d| burn::module::Param::from_tensor(burn::tensor::Tensor::<2>::zeros(d, &dev));
-                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]), act: crate::nn::Activation::Silu };
-                let tier = crate::tier::Tier { device, precision: crate::pack::Precision::F32 };
-                Arc::new(DeviceExpert::new(weights, dev.clone(), tier, 64)) as Arc<dyn ExpertExec>
-            };
-            Arc::new(ExpertPool::new(vec![vec![unit(0), unit(second)]]))
-        };
-        let names = |p: &Arc<ExpertPool>| pool_knobs(p, Some(2), &dev).into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
-        assert_eq!(names(&pool(0)), ["moe-top-k-2"]);
-        assert_eq!(names(&pool(1)), ["moe-top-k-2"]);
-    }
-
-    #[test]
-    fn top_k_knob_spans_k_down_to_half() {
-        let pool = Arc::new(crate::nn::ExpertPool::new(vec![vec![]]));
-        let (k, f) = moe_top_k_knob(Arc::clone(&pool), 8);
-        assert_eq!(k.settings, 5);
-        f(4);
-        assert_eq!(pool.top_k(8), 4);
-        f(0);
-        assert_eq!(pool.top_k(8), 8);
     }
 }
 

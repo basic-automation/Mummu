@@ -5,7 +5,7 @@ use std::path::Path;
 
 use burn::tensor::{Device, Tensor};
 
-use super::features::{Features, FeedForward, Mixer, Output, QkNorm, Want};
+use super::features::{Features, FeedForward, Mixer, Output, QkNorm};
 use super::toys::{Toy, write};
 use super::{Graph, Options, onboard_dir, onboard_gguf, onboard_trunk};
 use crate::gguf::GgufFile;
@@ -49,18 +49,13 @@ fn near(what: &str, a: &[f32], b: &[f32]) {
 
 /// A toy's tensors as its file would hold them, for a test to change.
 fn stored(t: &Toy) -> Vec<(String, Vec<u64>, Vec<f32>)> {
-    let made = t.weights(&host());
-    let one = |w: Want| {
-        let (dims, v) = made.stored(&w.name).unwrap();
-        (w.name, dims, v)
-    };
-    t.x.tensors().into_iter().map(one).collect()
+    t.stored_tensors(&host())
 }
 
 /// What `Features` says, but for the rotation (which does not compare).
 fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
-        (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
+        (x.hidden, x.vocab, x.eps, x.rope.clone(), x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.altup, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
         (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.types, x.emb_normed, x.table, x.passes, x.given),
         (x.local.clone(), x.caps, x.expert_widths.clone()),
@@ -101,10 +96,8 @@ fn the_toys_answer_as_the_family_loaders_did() {
     }
 }
 
-const GOLDEN: [(&str, [f32; 4]); 3] = [
+const GOLDEN: [(&str, [f32; 4]); 1] = [
     ("routed", [0.64715, -0.8965158, -0.18515041, 0.8640534]),
-    ("delta_routed_draft", [0.18610352, -0.06232834, 0.22401455, 1.2696408]),
-    ("streams", [0.041870117, -0.41637328, 0.9506291, -0.68346107]),
 ];
 
 /// The last hidden states of an encoder, the logits of a decoder over some
@@ -380,7 +373,7 @@ fn settings_no_block_honours_are_refused() {
     assert!(e.contains("longrope"), "{e}");
     let streams = Toy::streams();
     let e = refused(streams.header().kv_f32(&format!("{}.residual_scale", streams.arch), 0.5), stored(&streams));
-    assert!(e.contains("residual streams"), "{e}");
+    assert!(e.contains("residual_scale"), "{e}");
     let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
     assert!(e.contains("128"), "{e}");
     load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
@@ -423,29 +416,18 @@ fn queries_scaled_by_position_are_not_capped_at_the_trained_context() {
     load(&path);
 }
 
-/// The constants a header puts on the table, the parts and the logits,
-/// against the same constants multiplied into the weights where that says the
-/// same: a table twice as large, and a head half as large.
+/// Attention score scaling matches scaling query weights; legacy runtime
+/// scalar flags (`embedding_scale`, `logit_scale`, `residual_scale`) are refused.
 #[test]
 fn scales_are_the_constants_they_say() {
     let _path = steady();
     let t = Toy::plain();
     let k = |s: &str| format!("{}.{s}", t.arch);
-    let times = |field: &str, by: f32| {
-        let mut all = stored(&t);
-        all.iter_mut().filter(|(n, ..)| n.ends_with(field)).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= by));
-        logits(&load(&write(t.header(), all, false)))
-    };
+    for key in ["embedding_scale", "logit_scale", "residual_scale"] {
+        let e = refused(t.header().kv_f32(&k(key), 2.0), stored(&t));
+        assert!(e.contains(key), "{key}: {e}");
+    }
     let says = |key: &str, v: f32| logits(&load(&write(t.header().kv_f32(&k(key), v), stored(&t), false)));
-    near("table", &times("token_embd.weight", 2.0), &says("embedding_scale", 2.0));
-    let mut all = stored(&t);
-    all.iter_mut().filter(|(n, ..)| n == "output.weight").for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.25));
-    near("logits", &logits(&load(&write(t.header(), all, false))), &says("logit_scale", 4.0));
-    // A part's output is linear in the last matrix of each.
-    let mut all = stored(&t);
-    let last = |n: &str| n.ends_with("attn_output.weight") || n.ends_with("ffn_down_exps.weight");
-    all.iter_mut().filter(|(n, ..)| last(n)).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.5));
-    near("parts", &logits(&load(&write(t.header(), all, false))), &says("residual_scale", 0.5));
     // Scores are linear in the queries: 1/sqrt(32) is what they had.
     let mut all = stored(&t);
     all.iter_mut().filter(|(n, ..)| n.contains("attn_q.")).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.5));
@@ -789,9 +771,8 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
     for (says, act) in [("gelu", crate::nn::Activation::Gelu), ("gelu_pytorch_tanh", crate::nn::Activation::GeluTanh)] {
         let mut want = t.clone();
         for l in &mut want.x.layers {
-            if let FeedForward::Routed { act: a, .. } = &mut l.ffn {
-                *a = act;
-            }
+            let FeedForward::Routed { act: a, .. } = &mut l.ffn;
+            *a = act;
         }
         let g = onboard_dir(&checkpoint(&t, &config(&t, &format!(r#", "hidden_act": "{says}""#))), &host()).unwrap();
         let y = values(g.forward(&IDS, 0, &mut g.new_cache(), &host()));
@@ -870,7 +851,7 @@ fn an_old_header_without_its_rotation_has_the_architectures() {
 fn a_layers_kind_follows_from_its_tensors() {
     let of = |t: Toy| Features::of(&GgufFile::open(&t.file(false)).unwrap()).unwrap();
     let x = of(Toy::mixture());
-    assert!(matches!(x.layers[0], super::features::Layer { mixer: Mixer::ShortConv { kernel: 3 }, ffn: FeedForward::Routed { shared: Some(_), .. }, .. }));
+    assert!(matches!(x.layers[0], super::features::Layer { mixer: Mixer::ShortConv { kernel: 3 }, ffn: FeedForward::Routed { .. }, .. }));
     assert_eq!(x.layers[1].mixer, Mixer::DeltaNet);
     let Mixer::Attention(gated) = x.layers[2].mixer else { panic!("attention") };
     assert!(gated.output_gate && gated.qk_norm == Some(QkNorm::Head) && !gated.bias);
@@ -1015,7 +996,7 @@ impl<'a> ByHand<'a> {
     /// is added plainly, the down bias once. With every expert on, the dense
     /// part they were split from, units nowhere cut.
     fn ungated(&self, l: usize, x: &[f64]) -> Vec<f64> {
-        let FeedForward::Routed { act, top_k, ungated: Some(u), shared, .. } = self.t.x.layers[l].ffn else { panic!("experts without a gate") };
+        let FeedForward::Routed { act, top_k, ungated: Some(u), .. } = self.t.x.layers[l].ffn else { panic!("experts without a gate") };
         let b = |f: &str| format!("blk.{l}.{f}");
         let mut scores = self.times(&b("ffn_gate_inp.weight"), x);
         if u.router_bias {
@@ -1036,20 +1017,12 @@ impl<'a> ByHand<'a> {
         if u.down_bias {
             out.iter_mut().zip(&self.of[&b("ffn_down.bias")]).for_each(|(o, b)| *o += b);
         }
-        // The one every token runs, added plainly.
-        if shared.is_some() {
-            let mut mid = self.times(&b("ffn_up_shexp.weight"), x);
-            for (j, m) in mid.iter_mut().enumerate() {
-                *m = bend(act, *m + if u.shared_bias { self.of[&b("ffn_up_shexp.bias")][j] } else { 0.0 });
-            }
-            out.iter_mut().zip(self.times(&b("ffn_down_shexp.weight"), &mid)).for_each(|(o, v)| *o += v);
-        }
         out
     }
 
     /// Layer `l`'s feed-forward part: the two of four experts with the best
-    /// scores, by their shares of the two, and one every token runs. A layer
-    /// without a router takes the scores of the last one before it that has.
+    /// scores, by their shares of the two. A layer without a router takes the
+    /// scores of the last one before it that has.
     fn routed(&self, l: usize, x: &[f64]) -> Vec<f64> {
         if matches!(self.t.x.layers[l].ffn, FeedForward::Routed { ungated: Some(_), .. }) {
             return self.ungated(l, x);
@@ -1061,7 +1034,7 @@ impl<'a> ByHand<'a> {
         let leader = (0..=l).rev().find(|&l| self.of.contains_key(&own(l))).unwrap();
         let at = *self.read.borrow_mut().entry(l).and_modify(|n| *n += 1).or_insert(0);
         let scores = self.scores.borrow()[&leader][at].clone();
-        let FeedForward::Routed { act, shared, .. } = self.t.x.layers[l].ffn else { panic!("a routed layer") };
+        let FeedForward::Routed { act, .. } = self.t.x.layers[l].ffn;
         let bent = |g: f64| bend(act, g);
         let mut best: Vec<usize> = (0..scores.len()).collect();
         best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
@@ -1077,12 +1050,6 @@ impl<'a> ByHand<'a> {
             let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| bent(g) * u).collect();
             out.iter_mut().zip(of("down", &mid)).for_each(|(o, v)| *o += scores[e].exp() / sum * v);
         }
-        if let Some(s) = shared {
-            let by = if s.gated { 1.0 / (1.0 + (-self.times(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), x)[0]).exp()) } else { 1.0 };
-            let of = |p: &str, x: &[f64]| self.times(&format!("blk.{l}.ffn_{p}_shexp.weight"), x);
-            let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| bent(g) * u).collect();
-            out.iter_mut().zip(of("down", &mid)).for_each(|(o, v)| *o += by * v);
-        }
         out
     }
 
@@ -1092,7 +1059,7 @@ impl<'a> ByHand<'a> {
         const D: usize = 32;
         let hidden = super::toys::HIDDEN;
         let table = &self.of["token_embd.weight"];
-        let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| table[i as usize * hidden..][..hidden].iter().map(|v| v * (hidden as f64).sqrt()).collect()).collect();
+        let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| table[i as usize * hidden..][..hidden].to_vec()).collect();
         for l in 0..self.t.x.layers.len() {
             let b = |f: &str| format!("blk.{l}.{f}.weight");
             // Of three the third sees everything, at the slower base; of two
@@ -1148,7 +1115,7 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
     let gelu = |g: f64| 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh());
     let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-6).sqrt();
     let row = |name: &str, i: u32, w: usize, by: f64| -> Vec<f64> { m.of[name][i as usize * w..][..w].iter().map(|v| v * by).collect() };
-    let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| row("token_embd.weight", i, hidden, (hidden as f64).sqrt())).collect();
+    let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| row("token_embd.weight", i, hidden, 1.0)).collect();
     // `own[l][token]`: a table's row and a projection of the token, halves of
     // one variance.
     let layers = 6;
@@ -1201,14 +1168,13 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
                 let sum: f64 = scores.iter().map(|s| (s - top).exp()).sum();
                 out.extend((0..d).map(|i| seen.iter().zip(&scores).map(|(&j, s)| (s - top).exp() / sum * kept[from][j].1[i]).sum::<f64>()));
             }
-            let mut add = |x: &mut Vec<f64>, a: Vec<f64>| x.iter_mut().zip(&a).for_each(|(x, a)| *x += a);
+            let add = |x: &mut Vec<f64>, a: Vec<f64>| x.iter_mut().zip(&a).for_each(|(x, a)| *x += a);
             let x = &mut xs[at];
             add(x, m.normed(&b("post_attention_norm"), &m.times(&b("attn_output"), &out)));
             let y = m.normed(&b("ffn_norm"), x);
             add(x, m.normed(&b("post_ffw_norm"), &m.routed(l, &y)));
             let gate: Vec<f64> = m.times(&b("inp_gate"), x).into_iter().zip(&own[l][at]).map(|(g, r)| gelu(g) * r).collect();
             add(x, m.normed(&b("post_norm"), &m.times(&b("proj"), &gate)));
-            x.iter_mut().for_each(|v| *v *= m.of[&b("layer_output_scale")][0]);
         }
     }
     xs.iter().map(|x| m.times("token_embd.weight", &m.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
@@ -1333,8 +1299,7 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
     }
     let last = m.t.x.out_norm.unwrap();
     let head = if m.of.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-    let scale = f64::from(m.t.x.scales.logits);
-    xs.iter().map(|x| m.times(head, &m.normed(last, x)).into_iter().map(|v| v / scale).collect()).collect()
+    xs.iter().map(|x| m.times(head, &m.normed(last, x))).collect()
 }
 
 /// `t`'s logits at every position of `ids`, by hand.
@@ -1549,20 +1514,6 @@ fn shared_choices_are_what_the_numbers_say_in_blocks_and_packs() {
         }
         assert!(by_floats > 0);
         holds(&format!("{} in blocks, as floats", t.name), &g, &ids, &want, &host(), 5e-4);
-        // A pack takes the table of rows a layer for a matrix: no such model
-        // runs from one, whatever its experts are.
-        if t.x.layer_rows.is_some() {
-            continue;
-        }
-        let path = t.file(false);
-        let trunk = crate::disk::trunk_layers(&GgufFile::open(&path).unwrap()).unwrap();
-        let dir = path.parent().unwrap().join("pack");
-        crate::pack::import_gguf(&path, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, trunk), |_, _, _| {}).expect("import");
-        let want = by_hand(&t, &ids);
-        for (level, within) in [(crate::pack::Precision::F32, 2e-4), (crate::pack::Precision::Q8, 0.25)] {
-            let g = crate::disk::Stored::read_pack(&dir, &host(), &|_| level).unwrap_or_else(|e| panic!("{}: {e}", t.name));
-            holds(&format!("{} packed at {level:?}", t.name), &g.graph, &ids, &want, &host(), within);
-        }
     }
 }
 
@@ -1643,7 +1594,7 @@ fn a_layer_without_a_router_needs_one_to_follow() {
     let f = GgufFile::open(&path).unwrap();
     for change in [|e: &mut usize, _: &mut usize| *e = 8, |_: &mut usize, k: &mut usize| *k = 1] {
         let mut x = Features::of(&f).unwrap();
-        let FeedForward::Routed { experts, top_k, .. } = &mut x.layers[1].ffn else { panic!("routed") };
+        let FeedForward::Routed { experts, top_k, .. } = &mut x.layers[1].ffn;
         change(experts, top_k);
         let e = super::mixture::check(&x, &f).unwrap_err();
         assert!(e.contains("by the choice of blk.0"), "{e}");
@@ -1662,7 +1613,7 @@ fn the_experts_gate_is_the_headers_or_the_familys() {
     let _path = steady();
     let act_of = |header: crate::gguf::tests::TestGguf, t: &Toy| {
         let x = Features::of(&GgufFile::open(&write(header, stored(t), false)).unwrap()).unwrap();
-        x.layers.iter().map(|l| if let FeedForward::Routed { act, .. } = l.ffn { act } else { panic!("routed") }).collect::<Vec<_>>()
+        x.layers.iter().map(|l| { let FeedForward::Routed { act, .. } = l.ffn; act }).collect::<Vec<_>>()
     };
     // Its header is silent, its family has GELU.
     let quiet = Toy::converted();
@@ -1871,16 +1822,6 @@ fn a_converted_model_is_what_its_converter_says() {
             told(&format!("{on}, token by token"), exact, &one);
         }
     }
-    // The same model as a `.mummu` pack beside it (`MUMMU_SPLIT_PACK`), where
-    // each expert keeps its own width.
-    if let Some(dir) = std::env::var_os("MUMMU_SPLIT_PACK") {
-        let s = crate::disk::Stored::read_pack(std::path::Path::new(&dir), &host(), &|_| crate::pack::Precision::F32).expect("the pack opens");
-        let g = &s.graph;
-        let _all = crate::models::AllRows::enter();
-        let whole = values(g.forward(&ids, 0, &mut g.new_cache(), &host()));
-        let vocab = whole.len() / ids.len();
-        told("pack, processor, one prompt", true, &whole.chunks(vocab).map(<[f32]>::to_vec).collect::<Vec<_>>());
-    }
     println!("the kernels add at most {added:.2e}, mean {added_mean:.2e}");
     // (Token by token LFM2.5 was 0.12 off while a row with one value 13,854
     // times its block's median was rounded as others.)
@@ -1924,8 +1865,6 @@ fn a_dense_model_is_refused_at_every_way_in() {
         not_split(&super::open(&path, &host()).err().expect("refused"));
         not_split(&crate::disk::Stored::open_gguf(&path, &host()).err().expect("refused"));
         not_split(&Features::of(&GgufFile::open(&path).unwrap()).err().expect("refused"));
-        // Only a header that says its rows are given is a tower's.
-        assert!(Features::of_tower(&GgufFile::open(&path).unwrap()).is_err(), "{}", t.name);
     }
     let t = Toy::plain().dense();
     let hf = |n: &str| {
@@ -1946,9 +1885,8 @@ fn a_dense_model_is_refused_at_every_way_in() {
 /// `t` with `experts` of which a router picks `top_k`, in every layer.
 fn picking(mut t: Toy, experts: usize, top_k: usize) -> Toy {
     for l in t.x.layers.iter_mut().chain(&mut t.x.draft) {
-        if let FeedForward::Routed { experts: e, top_k: k, .. } = &mut l.ffn {
-            (*e, *k) = (experts, top_k);
-        }
+        let FeedForward::Routed { experts: e, top_k: k, .. } = &mut l.ffn;
+        (*e, *k) = (experts, top_k);
     }
     t
 }
@@ -1957,39 +1895,27 @@ fn picking(mut t: Toy, experts: usize, top_k: usize) -> Toy {
 /// ones, among them, last, or the draft layer.
 #[test]
 fn one_layer_without_a_router_refuses_the_model() {
-    let whole = FeedForward::Unrouted { width: 128 };
     for l in 0..4 {
         let mut t = Toy::routed();
         t.x.layers = vec![t.x.layers[0]; 4];
-        t.x.layers[l].ffn = whole;
+        let t = t.dense_layer(l);
         let e = refused(t.header(), stored(&t));
         not_split(&e);
         assert!(e.contains(&format!("blk.{l}'s")), "{e}");
     }
-    let mut t = Toy::delta_draft();
-    t.x.draft.as_mut().unwrap().ffn = whole;
+    let t = Toy::delta_draft();
+    let draft_idx = t.x.layers.len();
+    let t = t.dense_layer(draft_idx);
     not_split(&refused(t.header(), stored(&t)));
 }
 
-/// No limit on how many experts a router runs: half, more, all of them, or
-/// an always-on expert wider than what it picks all load (tuning turns
-/// experts off for the hardware; untuned, every expert runs).
+/// No limit on how many experts a router runs: half, more, or all of them
+/// all load (tuning turns experts off for the hardware; untuned, every
+/// expert runs).
 #[test]
 fn a_router_may_run_any_number_of_its_experts() {
     for (experts, top_k) in [(4, 4), (4, 3), (5, 3), (5, 2)] {
         load(&picking(Toy::routed(), experts, top_k).file(false));
-    }
-    let shared = |t: &Toy, wide: usize| {
-        let mut t = t.clone();
-        for l in t.x.layers.iter_mut().chain(&mut t.x.draft) {
-            if let FeedForward::Routed { shared: Some(s), .. } = &mut l.ffn {
-                s.width = wide;
-            }
-        }
-        t
-    };
-    for t in [Toy::delta_routed_draft(), Toy::mixture()] {
-        load(&shared(&t, 96).file(false));
     }
 }
 
@@ -2030,11 +1956,6 @@ fn a_router_that_cannot_choose_is_refused() {
     not_split(&crate::disk::Stored::open_gguf(&path, &host()).err().expect("refused"));
     let hf = checkpoint_of(&t, one(), &config(&t, ""));
     not_split(&onboard_dir(&hf, &host()).err().expect("refused").to_string());
-    let trunk = crate::disk::trunk_layers(&GgufFile::open(&path).unwrap()).unwrap();
-    let dir = path.parent().unwrap().join("pack");
-    crate::pack::import_gguf(&path, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, trunk), |_, _, _| {}).expect("import");
-    not_split(&crate::disk::Stored::open_pack(&dir, "a pack", &host()).err().expect("refused"));
-    not_split(&crate::disk::Stored::read_pack(&dir, &host(), &|_| crate::pack::Precision::F32).err().expect("refused"));
     // A bias: the second best a whole score ahead of the third, or not.
     let t = Toy::biased();
     let with = |b: [f32; 4]| rewritten(&t, "exp_probs_b.bias", |v, _| v.copy_from_slice(&b));
@@ -2176,7 +2097,7 @@ fn ungated_layer(d: &Device, within: f64) {
                 top_k,
                 by: By::Router(Router {
                     linear: crate::nn::linear_from(tensor(&router, [hidden, e]), Some(crate::import::device_tensor(router_bias.clone(), [e], d))),
-                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false, off: Vec::new() }, scale: None, per_expert: None, eps: 0.0,
+                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false, off: Vec::new() },
                 }),
             },
         };
@@ -2303,33 +2224,9 @@ fn experts_without_a_gate_are_held_to_their_widths() {
             assert!(pool.home(l, e).act().is_none() && pool.home(l, e).kquant_sites().is_none(), "blk.{l} expert {e}");
         }
         assert!(pool.bias(l).is_some(), "blk.{l}'s down bias");
-        assert_eq!(pool.plain_always(l).len(), 1, "blk.{l}'s expert every token runs");
+        assert!(pool.plain_always(l).is_empty(), "no always-on part");
         assert!(!pool.has_always(l), "no gated one beside it");
     }
-}
-
-/// More than one shared expert a layer: the header's count divides the
-/// part, the pool holds them all, and a count the units do not make up is
-/// refused by name.
-#[test]
-fn several_shared_experts_are_read_by_the_headers_count() {
-    let _path = steady();
-    let t = Toy::shared_many(2);
-    let path = t.file(false);
-    let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(told(&x), told(&t.x), "the count is read back");
-    let g = load(&path);
-    let pool = super::moe::pool(&g).expect("a pool");
-    for l in 0..2 {
-        assert_eq!(pool.plain_always(l).len(), 3, "blk.{l}'s three shared experts");
-    }
-    near("from the file and built", &answers(&t.graph(&host()), false), &answers(&g, false));
-    // A count of five over 24 units: refused, naming it.
-    let header = keys_of(&t).iter().fold(crate::gguf::tests::TestGguf::new(), |h, (key, v)| {
-        if key.ends_with("expert_shared_count") { h.kv_u32(key, 5) } else { h.kv_value(key, v) }
-    });
-    let e = refused(header, stored(&t));
-    assert!(e.contains("expert_shared_count 5"), "{e}");
 }
 
 /// A Whisper GGUF holds both halves under the names a checkpoint's are read
@@ -2345,10 +2242,9 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
                 width: 32,
                 experts: 4,
                 top_k: 4,
-                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false, scaled: false }),
+                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
                 act: crate::nn::Activation::Gelu,
-                shared: Some(super::features::SharedExpert { width: 8, count: 1, gated: false }),
-                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }), beside: None,
+                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false }),
             };
         }
         t.x.expert_widths = vec![vec![4, 12, 8, 8], vec![16, 4, 8, 4]];
@@ -2547,10 +2443,9 @@ fn uneven_encoder(top_k: usize) -> Toy {
             width: w.iter().sum(),
             experts: 4,
             top_k,
-            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false, scaled: false }),
+            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
             act: crate::nn::Activation::Gelu,
-            shared: Some(super::features::SharedExpert { width: 12, count: 1, gated: false }),
-            ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }), beside: None,
+            ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true }),
         };
     }
     t.x.expert_widths = widths;

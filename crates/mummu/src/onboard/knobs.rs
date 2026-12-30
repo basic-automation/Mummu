@@ -282,21 +282,12 @@ pub trait Sampled<const N: usize> {
     fn graphs_mut(&mut self) -> [&mut Graph; N];
 }
 
-/// `0` as [`crate::auto::tune`] turns it: the settings of its graphs' blocks,
-/// then the shared pool knobs over every layer's pool.
+/// `0` as [`crate::auto::tune`] turns it: the settings of its graphs' blocks.
 pub struct Tuner<'a, M, const N: usize>(pub &'a mut M);
 
-/// One knob of a [`Tuner`].
-enum Which<'a> {
-    Own(Setting<'a>),
-    Pools(Knob, Box<dyn Fn(usize)>),
-}
-
 impl<M: Sampled<N>, const N: usize> Tuner<'_, M, N> {
-    fn all(&self) -> Vec<Which<'_>> {
-        let graphs = self.0.graphs();
-        let own = settings(&graphs).into_iter().map(Which::Own);
-        own.chain(crate::auto::joint_pool_knobs(&pools(&graphs)).into_iter().map(|(k, f)| Which::Pools(k, f))).collect()
+    fn all(&self) -> Vec<Setting<'_>> {
+        settings(&self.0.graphs())
     }
 }
 
@@ -322,35 +313,20 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
     }
 
     fn knobs(&self) -> Vec<Knob> {
-        let knob = |k: Which<'_>| match k {
-            Which::Own(s) => Knob { name: s.name.into(), settings: s.count, raced_inside: false },
-            Which::Pools(k, _) => k,
-        };
-        self.all().into_iter().map(knob).collect()
+        self.all()
+            .into_iter()
+            .map(|s| Knob { name: s.name.into(), settings: s.count, raced_inside: false })
+            .collect()
     }
 
     fn set_knob(&mut self, knob: usize, setting: usize) {
-        match self.all().get(knob) {
-            Some(Which::Own(s)) => (s.set)(setting),
-            Some(Which::Pools(_, f)) => f(setting),
-            None => {}
+        if let Some(s) = self.all().get(knob) {
+            (s.set)(setting);
         }
-    }
-
-    fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
-        // A pool setting drops experts; the convs' are built for it.
-        if setting > 0 && matches!(self.all().get(knob), Some(Which::Pools(..))) {
-            stacks(&self.0.graphs()).flat_map(|s| &s.stacks).for_each(ResStack::build_experts);
-        }
-        Ok(())
     }
 
     fn describe_knob(&self, knob: usize, setting: usize) -> String {
-        match self.all().get(knob) {
-            Some(Which::Own(s)) => (s.describe)(setting),
-            Some(Which::Pools(k, _)) => format!("{} {setting}", k.name),
-            None => String::new(),
-        }
+        self.all().get(knob).map_or_else(String::new, |s| (s.describe)(setting))
     }
 
     fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {

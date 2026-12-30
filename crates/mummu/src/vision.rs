@@ -433,7 +433,7 @@ impl VisionTower {
         // The layers' matrices stay in the file's half precision where it
         // has one, widened only for each product: they are most of the
         // tower, and widening them at load doubled it on the card.
-        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of_tower(&own)?, device, crate::onboard::Options { keep_half: true, ..Default::default() })?;
+        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of(&own)?, device, crate::onboard::Options { keep_half: true, ..Default::default() })?;
         let merged = h * cfg.merge * cfg.merge;
         let projection = |n: &str, out: usize| -> Result<burn::nn::Linear, String> {
             // In the file's own form where a kernel runs it, else as floats.
@@ -1085,42 +1085,18 @@ mod tests {
         (f.build_with_payload(&payload), size)
     }
 
-    /// What is kept free for a tower is what its load then holds, whichever
-    /// form its file is in.
+    /// Dense vision towers without routed experts are refused at load time.
     #[test]
-    fn the_reserve_of_a_tower_is_what_it_loads_as() {
-        use crate::onboard::rehome;
+    fn dense_vision_tower_is_refused() {
         let device = crate::backend::cpu_device();
         let dir = std::env::temp_dir().join(format!("mummu-tower-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (kind, name) in [(1u32, "f16"), (8, "q8")] {
             let path = dir.join(format!("{name}.gguf"));
-            let (bytes, stored) = mmproj(kind);
+            let (bytes, _) = mmproj(kind);
             std::fs::write(&path, bytes).unwrap();
-            let tower = VisionTower::load(&path, &device).unwrap();
-            let floats = |n: usize| 4 * n as u64;
-            let mut held = floats(tower.patch_w.dims().iter().product()) + floats(tower.patch_b.dims()[0]) + floats(tower.pos.dims().iter().product());
-            for l in [&tower.projector.up, &tower.projector.down] {
-                let w = kquant::site(&l.weight.id).map_or_else(|| l.weight.val().dims().iter().product::<usize>() as u64 * l.weight.val().dtype().size() as u64, |s| s.device_bytes());
-                held += w + floats(l.bias.as_ref().unwrap().val().dims()[0]);
-            }
-            held += rehome::parts(&tower.layers).iter().map(|p| rehome::bytes(&tower.layers, p, &device)).sum::<u64>();
-            // The second patch kernel is there until it is added to the first.
-            let second = floats(4 * 4 * 3 * 64);
-            let reserved = VisionTower::device_bytes(&path, &device).unwrap();
-            assert_eq!(reserved, held + second, "{name}");
-            // An f16 tower's matrices stay f16: what is held is the file's
-            // size plus only the small tensors widened to floats (patch,
-            // position, biases, norms), nowhere near twice the file.
-            assert!(stored > 0 && (kind != 1 || (stored < reserved && reserved * 2 < 3 * stored)), "{name}: f16 matrices kept half: {reserved} of {stored}");
-            if kind == 1 {
-                assert_eq!(tower.projector.up.weight.val().dtype(), burn::tensor::DType::F16, "projector kept half");
-                // And it still answers: patches in, merged tokens out.
-                let patches = Tensor::<2>::zeros([16, 48], &device);
-                let out = tower.forward(patches, 4, 4, &device).unwrap();
-                assert_eq!(out.dims(), [4, 32]);
-                assert!(out.into_data().convert::<f32>().try_into_vec::<f32>().unwrap().iter().all(|v| v.is_finite()));
-            }
+            let err = VisionTower::load(&path, &device).err().expect("dense vision tower must be refused");
+            assert!(err.contains("is a dense model"), "{name}: {err}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

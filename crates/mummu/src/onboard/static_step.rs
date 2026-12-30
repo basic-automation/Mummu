@@ -321,14 +321,6 @@ impl Graph {
         Some((r.pool.top_k(r.way().top_k), r.way().n_experts))
     }
 
-    /// Whether a one-sequence step reads its logits through the bounded
-    /// host head.
-    #[must_use]
-    pub fn static_bounded_head(&self) -> bool {
-        self.host.bounded_head()
-            && self.nodes.iter().any(|n| matches!(&n.block, Block::Head(super::ir::Head::Linear(l)) if crate::backend::is_flex(&l.weight.val().device())))
-    }
-
     /// Per graph state: a short conv's `(d, K-1)` window, `(0, 0)` else.
     fn conv_dims(&self) -> Vec<(usize, usize)> {
         let mut out = vec![(0, 0); self.state.len()];
@@ -455,11 +447,7 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
-        // While the route race is open the step runs op by op, which is what
-        // ends it: 48 calls, a few tokens. Recorded, it would be cut at every
-        // row the race is about and never call it.
-        let racing = tokens.dims()[0] == 1 && route_open(self, &tokens.device());
-        if !racing && let Some(y) = super::pieces::step(self, tokens, positions, host, st, len) {
+        if let Some(y) = super::pieces::step(self, tokens, positions, host, st, len) {
             return y;
         }
         let steps = StaticSteps {
@@ -547,9 +535,6 @@ impl StaticDecode for Graph {
     fn static_in_parts(&self, device: &Device) -> bool {
         self.static_on.load(Ordering::Relaxed) && super::pieces::applies(self, device)
     }
-    fn static_bounded_head(&self) -> bool {
-        Graph::static_bounded_head(self)
-    }
     fn decode_session(&self) -> Option<&crate::capture::SessionSlot> {
         Some(&self.decode_session)
     }
@@ -619,12 +604,6 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
     }
 }
 
-/// Is it still being raced where a routed layer of `g` routes that has all its
-/// experts on `device`?
-fn route_open(g: &Graph, device: &Device) -> bool {
-    g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().router().is_none_or(|r| r.gate.on_card() && r.gate.bias.as_ref().is_none_or(|b| b.val().device() == *device)) && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())))
-}
-
 /// Every expert pool's decode launches ([`crate::nn::ExpertPool::set_framed`]).
 fn set_framed(g: &Graph, on: bool) {
     for n in &g.nodes {
@@ -654,24 +633,6 @@ struct Launches {
     /// Per-token seconds of the finished pairs.
     apart: Vec<f64>,
     framed: Vec<f64>,
-}
-
-/// Have the race of where `g`'s routed layers route
-/// ([`crate::nn::ExpertPool::run_routed_device`]) over: a step that still
-/// times both arms reads back and cannot be recorded.
-fn settle_routes(g: &Graph, prompt: &[u32], device: &Device) {
-    use crate::models::CausalLm as _;
-    let open = || route_open(g, device);
-    if let Some(&id) = prompt.first().filter(|_| open()) {
-        let mut cache = g.new_cache();
-        let _ = g.forward(prompt, 0, &mut cache, device);
-        for i in 0..64 {
-            if !open() {
-                break;
-            }
-            let _ = g.forward(&[id], prompt.len() + i, &mut cache, device).into_data();
-        }
-    }
 }
 
 /// Decide the static step for `g` now (see [`Tuning`]): the verdict cached
@@ -762,12 +723,6 @@ impl Tuning {
         // model: race again and let the quality leg decide.
         let forced = g.leaves(device);
         if let Some(on) = saved(&key, &ledger).filter(|on| *on || !forced) {
-            // With every expert on the card this takes milliseconds, and the
-            // step can then be recorded whole from the first request on. A
-            // split model's is settled by its first steps.
-            if on && cut_of(g, device) == "routed-" {
-                settle_routes(g, prompt, device);
-            }
             g.static_on.store(on, Ordering::Relaxed);
             let framed = crate::persist::read(&launches_key(&key)).map(|v| v.trim() == "1");
             set_framed(g, framed.unwrap_or(true));
@@ -955,7 +910,6 @@ impl Tuning {
         // user's rule: ties go to the faster arm); see `Race::captured_wins`.
         const NOISE_FLOOR: f64 = 0.01;
         if !self.warmed {
-            settle_routes(g, &self.prompt, &self.device);
             // Each arm once first (JIT, autotune, allocator).
             let first = self.text(g, 0, stop)?;
             self.marginal(g, &first, Dynamic, stop)?;

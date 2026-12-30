@@ -250,12 +250,11 @@ impl Reference<'_> {
                     let h = flat(x(0));
                     let [n, width] = h.dims();
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
-                    let always = p.pool.always(p.layer);
                     let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
-                    let mut y = {
+                    let y = {
                         let r = &p.routed;
                         let routing = match r.router() {
-                            Some(own) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, h.clone()), r.n_experts, r.top_k),
+                            Some(own) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, h), r.n_experts, r.top_k),
                             None => crate::nn::Routing::of(flat(x(1)), r.n_experts),
                         };
                         let mut sum = vec![0f32; all.len()];
@@ -269,37 +268,23 @@ impl Reference<'_> {
                         }
                         back(sum)
                     };
-                    y = p.pool.with_plain(p.layer, &h, y);
-                    for a in &always {
-                        let mut out = swiglu(&a.weights, h.clone());
-                        if let Some(gate) = &a.gate {
-                            out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
-                        }
-                        y = y.add(out);
-                    }
-                    row(y)
+                    row(p.pool.with_bias(p.layer, y))
                 }
                 // Of every row, chosen on the host.
                 Block::Route(r) => {
                     let h = flat(x(0));
                     let (n, k) = (h.dims()[0], r.top_k);
-                    let e = h.dims()[1];
-                    let h = flat(r.router.prepare(h.reshape([1, n, e])));
                     let routing = crate::nn::route_by(&r.router.gate, crate::nn::linear2(&r.router.linear, h), r.n_experts, k);
                     let mut rows = vec![(Vec::new(), Vec::new()); n];
                     for (e, (of, weights)) in routing.per_expert.iter().enumerate() {
                         for (row, w) in of.iter().zip(weights) {
                             let (ws, ids) = &mut rows[usize::try_from(*row).unwrap()];
-                            ws.push(w * r.router.per_expert.as_ref().map_or(1.0, |per| per[e]));
+                            ws.push(*w);
                             ids.push(mummu_num::f32_from_usize(e));
                         }
                     }
                     let v: Vec<f32> = rows.into_iter().flat_map(|(w, ids)| [w, ids].concat()).collect();
                     row(Tensor::from_data(TensorData::new(v, [n, 2 * k]), (device, burn::tensor::DType::F32)))
-                }
-                Block::Mlp(m) => {
-                    let h = x(0);
-                    crate::nn::linear(&m.down_proj, m.act.apply(crate::nn::linear(&m.gate_proj, h.clone())).mul(crate::nn::linear(&m.up_proj, h)))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

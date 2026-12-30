@@ -3,14 +3,13 @@
 //!
 //! A decode step reads the whole output layer, usually the widest blocks of
 //! the file, to find one token. A 3-bit copy of it finds the candidates with
-//! half the bytes; the best [`crate::flex::head::head_k`] rows and all that tie
+//! half the bytes; the best [`HEAD_K`] rows and all that tie
 //! with them are then computed as the file defines them, so their logits are
 //! the bits of the one-pass layer. The rest keep their 3-bit values, which can
 //! be far off, and a likely token can be among them. So only a request that
 //! reads nothing but the best token runs this ([`crate::models::BestOnly`]):
 //! not sampling, a grammar, the acceptance of drafts by their probability, or
-//! what auto judges by. Whether that is worth the copy is auto's to race
-//! ([`crate::flex::switches::two_pass_head_knob`]).
+//! what auto judges by.
 //!
 //! Why 3 bits: on the logits of real text 2 bits cost 5% perplexity on
 //! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made
@@ -20,6 +19,8 @@ use super::{Acts, Arc, KQuantWeight, Kind, OnceLock, Param, QK, Site, Tensor, Te
 
 /// Rows of the second pass per task.
 const ROWS: usize = 16;
+/// Candidate rows refined in the second pass.
+const HEAD_K: usize = 1024;
 /// Steps the logits between the smallest and the largest are counted in.
 const BINS: usize = 1024;
 /// Logits per task of the search for the best ones.
@@ -315,7 +316,7 @@ impl Site {
 
 /// Is there a first pass for `w`, and are there rows it can leave out?
 fn saves(w: &KQuantWeight) -> bool {
-    w.inp.is_multiple_of(QK) && w.out > crate::flex::head::head_k()
+    w.inp.is_multiple_of(QK) && w.out > HEAD_K
 }
 
 /// Would [`head`] run the output layer of `p` in two passes?
@@ -354,7 +355,7 @@ pub(crate) fn head(p: &Param<Tensor<2>>, rows: &Tensor<2>) -> Option<Tensor<2>> 
 
 /// The best rows of `y` again, from `w`.
 fn refine(w: &KQuantWeight, x: &[f32], y: &mut [f32]) {
-    let best = best(y, crate::flex::head::head_k());
+    let best = best(y, HEAD_K);
     let a = &Acts::of(w.kind, x, 1, w.inp);
     let to = y.as_mut_ptr() as usize;
     crate::flex::team::each(best.len().div_ceil(ROWS), |t| {

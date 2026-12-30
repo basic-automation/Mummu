@@ -37,7 +37,7 @@ const WHOLE: [(&str, &str); 14] = [
 
 /// Layer tensors, checkpoint name → GGUF name. The same part has had several
 /// names; each line is one.
-const FIELDS: [(&str, &str); 50] = [
+const FIELDS: [(&str, &str); 49] = [
     ("input_layernorm", "attn_norm"),
     ("operator_norm", "attn_norm"),
     ("self_attn_layer_norm", "attn_norm"),
@@ -87,7 +87,6 @@ const FIELDS: [(&str, &str); 50] = [
     ("conv.out_proj", "shortconv.out_proj"),
     ("conv.conv", "shortconv.conv"),
     ("mlp.gate", "ffn_gate_inp"),
-    ("mlp.shared_expert_gate", "ffn_gate_inp_shexp"),
 ];
 
 /// What some checkpoints keep beside the model and no forward here reads: a
@@ -154,9 +153,6 @@ pub(crate) fn gguf_name(name: &str, arch: &str) -> Option<String> {
     if let Some((expert, proj)) = part.strip_prefix("mlp.experts.").and_then(|p| p.split_once('.')) {
         let expert: usize = expert.parse().ok()?;
         return Some(format!("{half}blk.{layer}.ffn_{}_exps.{expert}.{kind}", proj.strip_suffix("_proj")?));
-    }
-    if let Some(proj) = part.strip_prefix("mlp.shared_expert.") {
-        return Some(format!("{half}blk.{layer}.ffn_{}_shexp.{kind}", proj.strip_suffix("_proj")?));
     }
     // Its norms stand on the parts' outputs: what other families call
     // the norm before the feed-forward part is its attention's.
@@ -261,9 +257,6 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
         put("attention.rope_pattern", GgufValue::Array(flags.ok_or_else(|| format!("{whose}: no_rope_layers is no list of flags"))?));
     } else if let Some(step) = ["no_rope_layer_interval", "no_rope_layer_step"].iter().find_map(|k| size(k)) {
         put("attention.no_rope_layer_step", GgufValue::U64(step));
-    }
-    if let Some(v) = c.get("logit_scale").and_then(float) {
-        put("logit_scale", GgufValue::F32(v));
     }
     if let Some(act) = ["hidden_act", "activation_function"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)) {
         put("feed_forward.activation", GgufValue::Str(act.into()));

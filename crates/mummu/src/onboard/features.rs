@@ -80,26 +80,6 @@ pub enum Mixer {
     DeltaNet,
 }
 
-/// The experts every token of a routed layer runs: `count` of them side by
-/// side in the one `_shexp` part, `width` units between them, each as wide
-/// as the next ([`Self::each`]). The count is the header's
-/// `expert_shared_count`; a file that does not say it holds one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SharedExpert {
-    pub width: usize,
-    pub count: usize,
-    /// Scaled per token by a sigmoid of its own.
-    pub gated: bool,
-}
-
-impl SharedExpert {
-    /// One of its experts' units.
-    #[must_use]
-    pub const fn each(&self) -> usize {
-        self.width / self.count
-    }
-}
-
 /// How a routed layer chooses its experts ([`crate::nn::Gate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
@@ -110,11 +90,6 @@ pub struct Route {
     pub weighted: bool,
     /// The file has a bias on the scores for the choice alone.
     pub biased: bool,
-    /// The router reads the residual itself, normed without a learned
-    /// weight and scaled per dimension (`ffn_gate_inp.scale`, by
-    /// `hidden^-0.5` too), and each chosen expert's weight is scaled by
-    /// its own (`ffn_down_exps.scale`): Gemma 4's mixture.
-    pub scaled: bool,
 }
 
 /// Where a routed layer's choice of experts comes from: every one has a
@@ -144,28 +119,15 @@ pub struct Ungated {
     pub down_bias: bool,
     /// `ffn_gate_inp.bias` on the router's scores.
     pub router_bias: bool,
-    /// `ffn_up_shexp.bias` on the expert every token runs, when there is one
-    /// ([`FeedForward::Routed::shared`]): it has no gate either, and its
-    /// output is added plainly.
-    pub shared_bias: bool,
 }
 
-/// A layer's feed-forward part.
+/// A layer's feed-forward part. Every FFN and vision layer must be routed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
-    /// One gated part for every token. Read only to be refused by name
-    /// ([`super::mixture`]): no block here runs it.
-    Unrouted { width: usize },
-    /// An image tower's ([`Features::of_tower`]): two matrices and an
-    /// activation between them.
-    Tower { width: usize, act: Activation, bias: bool },
-    /// `beside`: a dense gated part of that width runs beside the routed
-    /// experts on its own norms, the two added and normed together
-    /// (Gemma 4's mixture); its experts lie in one fused gate/up bank.
-    /// `act`: on the gate of all its experts, those every token runs too.
+    /// `act`: on the gate of all its experts.
     /// `ungated`: its experts have no gate ([`Ungated`]); `act` is then
     /// between their two matrices, and `width` is every unit of the layer.
-    Routed { width: usize, experts: usize, top_k: usize, by: Chosen, act: Activation, shared: Option<SharedExpert>, ungated: Option<Ungated>, beside: Option<usize> },
+    Routed { width: usize, experts: usize, top_k: usize, by: Chosen, act: Activation, ungated: Option<Ungated> },
 }
 
 /// An n-gram embedding mixed into the residual ahead of a layer.
@@ -197,9 +159,6 @@ pub struct Layer {
     /// residual (`attn_norm`, which is also `ffn_norm`) and both join it,
     /// instead of the feed-forward part reading what attention left.
     pub beside: bool,
-    /// Its output is multiplied by one number of the file
-    /// (`layer_output_scale.weight`).
-    pub scaled: bool,
     pub ngram: Option<Ngram>,
 }
 
@@ -287,21 +246,6 @@ impl Rotary {
     }
 }
 
-/// Constants some families train with, on the plain residual.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Scales {
-    /// On the token rows.
-    pub table: f32,
-    /// On what each part adds to the residual.
-    pub part: f32,
-    /// What the logits are divided by.
-    pub logits: f32,
-}
-
-impl Scales {
-    pub const NONE: Self = Self { table: 1.0, part: 1.0, logits: 1.0 };
-}
-
 /// `cap * tanh(x / cap)` in place of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Caps {
@@ -370,7 +314,6 @@ pub struct Features {
     /// The rotation of the layers that see the last tokens only, where it is
     /// another.
     pub local: Option<Rotary>,
-    pub scales: Scales,
     pub caps: Caps,
     pub layers: Vec<Layer>,
     /// How often each layer runs in a row, over the same weights.
@@ -400,10 +343,9 @@ pub struct Features {
     /// gate ([`Ungated`]), and with one in a compact file. Empty for every
     /// other block, and no entries at all when no block has such experts.
     pub expert_widths: Vec<Vec<usize>>,
-    /// Per block, what the down matrices of its experts end to end and of
-    /// their always-on part round a width up to: the block their types store
-    /// a row in. No entry: 1.
-    pub down_blocks: Vec<[usize; 2]>,
+    /// Per block, what the down matrices of its experts end to end round a
+    /// width up to: the block their types store a row in. No entry: 1.
+    pub down_blocks: Vec<usize>,
 }
 
 /// How a tensor is stored, and what for.
@@ -462,7 +404,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 78] = [
+const UNDERSTOOD: [&str; 73] = [
     "attention.shared_kv_layers",
     "attention.key_length_swa",
     "attention.value_length_swa",
@@ -479,14 +421,12 @@ const UNDERSTOOD: [&str; 78] = [
     "nextn_predict_layers",
     "expert_count",
     "expert_used_count",
-    "expert_shared_count",
     "expert_route_block",
     "expert_feed_forward_length",
     // Experts of different widths: each expert's own, a layer after another.
     // A GGUF bank is padded to its widest with neurons that give nothing; a
     // pack keeps each expert at its own width.
     "expert_feed_forward_lengths",
-    "expert_shared_feed_forward_length",
     "expert_weights_norm",
     "pooling_type",
     "classifier.output_labels",
@@ -543,9 +483,6 @@ const UNDERSTOOD: [&str; 78] = [
     "expert_gating_func",
     SELECTION_ONLY,
     "attention.scale",
-    "embedding_scale",
-    "residual_scale",
-    "logit_scale",
 ];
 
 /// Metadata that is fine at the value that leaves the plain model.
@@ -819,20 +756,6 @@ impl Features {
     /// matches, a tensor or key nothing here takes, or shapes that disagree.
     /// The message names it.
     pub fn of(f: &GgufFile) -> Result<Self, String> {
-        Self::read(f, false)
-    }
-
-    /// The features of an image tower's layers, patch rows in
-    /// ([`crate::vision`] writes the header itself). They have no experts.
-    ///
-    /// # Errors
-    /// As [`Self::of`], and a header that does not say its rows are given.
-    pub(crate) fn of_tower(f: &GgufFile) -> Result<Self, String> {
-        let x = Self::read(f, true)?;
-        if x.given && !x.causal && x.vocab == 0 { Ok(x) } else { Err("only an image tower's layers run without experts".into()) }
-    }
-
-    fn read(f: &GgufFile, tower: bool) -> Result<Self, String> {
         let arch = f.architecture().ok_or("the header names no architecture")?;
         let facts = arch::facts(arch);
         if let Some(what) = facts.unsupported {
@@ -972,8 +895,6 @@ impl Features {
             let v = m.get(k).and_then(GgufValue::as_f32).filter(|&v| v != 0.0).unwrap_or(1.0);
             if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("the header's {k} is {v}")) }
         };
-        #[allow(clippy::cast_precision_loss)]
-        let rows = if facts.scaled_rows && m.get("embedding_scale").is_none() { (width as f32).sqrt() } else { scale("embedding_scale")? };
         let cap = |k: &str, or: Option<f32>| -> Result<Option<f32>, String> {
             match m.get(k).and_then(GgufValue::as_f32) {
                 Some(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
@@ -983,7 +904,6 @@ impl Features {
             }
         };
         let caps = Caps { scores: cap("attn_logit_softcapping", facts.caps[0])?, logits: cap("final_logit_softcapping", facts.caps[1])? };
-        let scales = Scales { table: rows, part: scale("residual_scale")?, logits: if facts.logits_scaled { 1.0 / scale("logit_scale")? } else { scale("logit_scale")? } };
         #[allow(clippy::cast_precision_loss)]
         let score = if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
             Some(scale("attention.scale")?)
@@ -1012,7 +932,7 @@ impl Features {
         }
         let (passes, trunk) = (trunk / there, there);
         let own = trunk.checked_sub(m.size("attention.shared_kv_layers").unwrap_or(0)).filter(|&n| n > 0).ok_or("no layer makes the keys and values the others share")?;
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, tower, facts, windows, turns, hybrid };
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, facts, windows, turns, hybrid };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
         if passes > 1 && layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Block { .. }, .. })) {
@@ -1023,7 +943,7 @@ impl Features {
         if expert_widths.iter().all(Vec::is_empty) {
             expert_widths.clear();
         }
-        let down_blocks = (0..expert_widths.len()).map(|l| ["exps", "shexp"].map(|p| if expert_widths[l].is_empty() { 1 } else { names.block(f, l, &format!("ffn_down_{p}.weight")) })).collect();
+        let down_blocks = (0..expert_widths.len()).map(|l| if expert_widths[l].is_empty() { 1 } else { names.block(f, l, "ffn_down_exps.weight") }).collect();
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
         let altup = names.has(0, "altup_router.weight").then(|| look.altup()).transpose()?;
         if altup.is_some() && (streams.is_some() || drafts > 0 || passes > 1 || post || positions.is_some() || width != hidden || layers.iter().any(|l| l.cross.is_some() || l.ngram.is_some() || l.after || l.beside)) {
@@ -1078,7 +998,6 @@ impl Features {
             given,
             rope,
             local,
-            scales,
             caps,
             layers,
             passes,
@@ -1097,14 +1016,9 @@ impl Features {
             expert_widths,
             down_blocks,
         };
-        if !tower {
-            super::mixture::check(&out, f)?;
-        }
-        if out.scales != Scales::NONE && (out.streams.is_some() || out.draft.is_some()) {
-            return Err(format!("{:?} beside residual streams or a draft layer is not implemented", out.scales));
-        }
-        if post && (out.streams.is_some() || out.draft.is_some() || out.scales != Scales::NONE) {
-            return Err("norms after each part beside residual streams, a draft layer or scaled parts are not implemented".into());
+        super::mixture::check(&out, f)?;
+        if post && (out.streams.is_some() || out.draft.is_some()) {
+            return Err("norms after each part beside residual streams or a draft layer are not implemented".into());
         }
         if !out.rope().is_plain() && out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(Attention { indexer: Some(_), .. }))) {
             return Err("scaled rotary frequencies under a sparse indexer are not implemented".into());
@@ -1115,8 +1029,8 @@ impl Features {
         if windowed && (out.positions.is_some() || out.given) {
             return Err("attention windows without rotary attention are not implemented".into());
         }
-        if out.blocks().any(|(_, l)| l.twice) && (out.streams.is_some() || out.scales.part.to_bits() != 1f32.to_bits()) {
-            return Err("parts normed twice beside residual streams or scaled parts are not implemented".into());
+        if out.blocks().any(|(_, l)| l.twice) && out.streams.is_some() {
+            return Err("parts normed twice beside residual streams are not implemented".into());
         }
         if out.blocks().any(|(_, l)| l.beside && l.cross.is_some()) || out.blocks().any(|(_, l)| l.beside) && (out.streams.is_some() || out.post || out.draft.is_some() || out.layer_rows.is_some()) {
             return Err("attention beside the feed-forward part beside residual streams, norms after each part or a draft layer is not implemented".into());
@@ -1297,9 +1211,6 @@ impl Features {
                     t("ssm_conv1d.weight", Vector, &[d.conv_kernel, d.conv_dim()]);
                 }
             }
-            if layer.scaled {
-                t("layer_output_scale.weight", Vector, &[1]);
-            }
             if let Some(r) = self.layer_rows {
                 t("inp_gate.weight", Matrix, &[e, r.width]);
                 t("proj.weight", Matrix, &[r.width, e]);
@@ -1315,22 +1226,8 @@ impl Features {
                 t("laurel_r.weight", Matrix, &[a.laurel_rank, e]);
                 t("laurel_post_norm.weight", Vector, &[e]);
             }
-            let ffn = |t: &mut dyn FnMut(&str, Kind, &[usize]), suffix: &str, width: usize, wide: usize| {
-                t(&format!("ffn_gate{suffix}.weight"), Matrix, &[e, width]);
-                t(&format!("ffn_up{suffix}.weight"), Matrix, &[e, width]);
-                t(&format!("ffn_down{suffix}.weight"), Matrix, &[wide, e]);
-            };
             match layer.ffn {
-                FeedForward::Unrouted { width } => ffn(&mut t, "", width, width),
-                FeedForward::Tower { width, bias, .. } => {
-                    for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
-                        t(&format!("ffn_{n}.weight"), Matrix, &dims);
-                        if bias {
-                            t(&format!("ffn_{n}.bias"), Vector, &dims[1..]);
-                        }
-                    }
-                }
-                FeedForward::Routed { width, experts, shared, by, ungated, beside, .. } => {
+                FeedForward::Routed { width, experts, by, ungated, .. } => {
                     if let Chosen::Router(route) = by {
                         t("ffn_gate_inp.weight", Matrix, &[e, experts]);
                         if ungated.is_some_and(|u| u.router_bias) {
@@ -1339,14 +1236,10 @@ impl Features {
                         if route.biased {
                             t("exp_probs_b.bias", Vector, &[experts]);
                         }
-                        if route.scaled {
-                            t("ffn_gate_inp.scale", Vector, &[e]);
-                            t("ffn_down_exps.scale", Vector, &[experts]);
-                        }
                     }
                     let packed = self.expert_widths.get(l).filter(|w| !w.is_empty());
                     // The columns of their down matrix, each expert's whole blocks.
-                    let wide = packed.map_or(width, |w| w.iter().map(|w| w.next_multiple_of(self.down_block(l)[0])).sum());
+                    let wide = packed.map_or(width, |w| w.iter().map(|w| w.next_multiple_of(self.down_block(l))).sum());
                     if let Some(u) = ungated {
                         // Every unit of the layer, expert after expert.
                         t("ffn_up_exps.weight", Matrix, &[e, width]);
@@ -1357,36 +1250,14 @@ impl Features {
                         if u.down_bias {
                             t("ffn_down.bias", Vector, &[e]);
                         }
-                        if let Some(s) = shared {
-                            t("ffn_up_shexp.weight", Matrix, &[e, s.width]);
-                            if u.shared_bias {
-                                t("ffn_up_shexp.bias", Vector, &[s.width]);
-                            }
-                            t("ffn_down_shexp.weight", Matrix, &[self.shared_down(l, s), e]);
-                        }
                     } else if packed.is_some() {
                         t("ffn_gate_exps.weight", Matrix, &[e, width]);
                         t("ffn_up_exps.weight", Matrix, &[e, width]);
                         t("ffn_down_exps.weight", Matrix, &[wide, e]);
-                    } else if beside.is_some() {
-                        t("ffn_gate_up_exps.weight", Kind::Bank, &[e, 2 * width, experts]);
-                        t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
                     } else {
                         t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
-                    }
-                    if let Some(dense) = beside {
-                        ffn(&mut t, "", dense, dense);
-                        for n in ["pre_ffw_norm_2.weight", "post_ffw_norm_1.weight", "post_ffw_norm_2.weight"] {
-                            t(n, Vector, &[e]);
-                        }
-                    }
-                    if let Some(s) = shared.filter(|_| ungated.is_none()) {
-                        ffn(&mut t, "_shexp", s.width, self.shared_down(l, s));
-                        if s.gated {
-                            t("ffn_gate_inp_shexp.weight", Vector, &[e]);
-                        }
                     }
                 }
             }
@@ -1425,23 +1296,8 @@ impl Features {
     /// What block `l`'s down matrices round widths up to
     /// ([`Self::down_blocks`]).
     #[must_use]
-    pub fn down_block(&self, l: usize) -> [usize; 2] {
-        self.down_blocks.get(l).copied().unwrap_or([1, 1])
-    }
-
-    /// Columns the down matrix of block `l`'s always-on part of `width` units
-    /// has.
-    #[must_use]
-    pub fn shared_columns(&self, l: usize, width: usize) -> usize {
-        width.next_multiple_of(self.down_block(l)[1])
-    }
-
-    /// Columns block `l`'s always-on down matrix has: each of its experts'
-    /// units rounded up to whole blocks, expert after expert, as the routed
-    /// ones lie.
-    #[must_use]
-    pub fn shared_down(&self, l: usize, s: SharedExpert) -> usize {
-        s.count * self.shared_columns(l, s.each())
+    pub fn down_block(&self, l: usize) -> usize {
+        self.down_blocks.get(l).copied().unwrap_or(1)
     }
 
     /// Where every tensor of the model is in `f`, nothing left over.
@@ -1559,16 +1415,14 @@ impl Features {
             let (l, field) = field(name).ok_or_else(elsewhere)?;
             // A draft layer's: that layer is not built (see `of`).
             let Some(layer) = self.layers.get(l) else { continue };
-            let fold = match (field, layer.mixer, layer.ffn) {
-                ("attn_q.weight", Mixer::Attention(_), _) => Fold::Q,
-                ("attn_k.weight", Mixer::Attention(_), _) => Fold::K,
-                ("attn_v.weight", Mixer::Attention(_), _) => Fold::V,
-                ("attn_output.weight", Mixer::Attention(_), _) => Fold::O,
-                ("attn_qkv.weight", Mixer::DeltaNet, _) => Fold::Qkv,
-                ("attn_gate.weight", Mixer::DeltaNet, _) => Fold::Z,
-                ("ssm_out.weight", Mixer::DeltaNet, _) => Fold::Out,
-                // The whole model is refused for this layer.
-                ("ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight", _, FeedForward::Unrouted { .. }) => continue,
+            let fold = match (field, layer.mixer) {
+                ("attn_q.weight", Mixer::Attention(_)) => Fold::Q,
+                ("attn_k.weight", Mixer::Attention(_)) => Fold::K,
+                ("attn_v.weight", Mixer::Attention(_)) => Fold::V,
+                ("attn_output.weight", Mixer::Attention(_)) => Fold::O,
+                ("attn_qkv.weight", Mixer::DeltaNet) => Fold::Qkv,
+                ("attn_gate.weight", Mixer::DeltaNet) => Fold::Z,
+                ("ssm_out.weight", Mixer::DeltaNet) => Fold::Out,
                 _ => return Err(elsewhere()),
             };
             layers[l].insert(fold);
@@ -1639,8 +1493,6 @@ struct Look<'a> {
     /// behind read those of the last of them with the same reach.
     own: usize,
     trunk: usize,
-    /// Read as an image tower's.
-    tower: bool,
     facts: arch::Facts,
     windows: Windows,
     /// Which layers turn, where the header says; `None`: the family's
@@ -1690,7 +1542,6 @@ impl Look<'_> {
             _ => return Err(format!("blk.{l} has more than one token mixer ({})", self.fields(l))),
         };
         let says = self.m.get("feed_forward.activation").map(|v| v.as_str().ok_or_else(|| format!("feed_forward.activation {v:?} names no activation"))).transpose()?;
-        let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ungated = self.names.ungated(l);
         // Without a gate, or end to end, the router (or the header) says how
         // many experts.
@@ -1699,51 +1550,18 @@ impl Look<'_> {
             Some(units) => count().map(|experts| (experts, units)),
             None => self.names.experts(l),
         };
-        // A dense part beside routed experts is Gemma 4's mixture, known by
-        // the norms and scales only it has; without them it is refused.
-        let beside = match (has("ffn_gate.weight"), routed) {
-            (true, Some(_)) => {
-                let missing: Vec<&str> = ["pre_ffw_norm_2.weight", "post_ffw_norm_1.weight", "post_ffw_norm_2.weight", "ffn_gate_inp.scale", "ffn_down_exps.scale"].into_iter().filter(|n| !has(n)).collect();
-                if !missing.is_empty() {
-                    return Err(format!("blk.{l} has a dense part beside its routed experts without {}: not a mixture this loader knows", missing.join(", ")));
-                }
-                Some(width)
-            }
-            _ => None,
-        };
-        let ffn = match (has("ffn_gate.weight") && beside.is_none(), routed) {
+        let ffn = match (has("ffn_gate.weight"), routed) {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
-            (true, None) => FeedForward::Unrouted { width },
+            (true, None) => return Err(super::mixture::dense(&super::mixture::named(self.names.f), &format!("no router picks experts in blk.{l}'s feed-forward part"))),
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
-                // Without a tower it is refused whatever its activation is.
-                let act = says.map_or_else(|| self.facts.activation.or((!self.tower).then_some(Activation::Gelu)).ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
-                FeedForward::Tower { width, act, bias: has("ffn_up.bias") }
+                return Err(super::mixture::dense(&super::mixture::named(self.names.f), &format!("no router picks experts in blk.{l}'s feed-forward part")));
             }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
-                // Beside experts without a gate, the ones every token runs have
-                // none either: up (with its bias) and down. How many share the
-                // part is the header's count; their units divide evenly. A
-                // dense part beside the experts (Gemma 4's mixture) is itself
-                // what every token runs, so there is no shared part beside it.
-                let shared = match (beside, ungated) {
-                    (Some(_), _) => None,
-                    (None, Some(_)) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| (width, false)),
-                    (None, None) => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| (width, has("ffn_gate_inp_shexp.weight"))),
-                };
-                let shared = shared
-                    .map(|(width, gated)| {
-                        let count = self.m.size("expert_shared_count").unwrap_or(1);
-                        if count == 0 || width == 0 || !width.is_multiple_of(count) {
-                            return Err(format!("blk.{l} runs {width} units every token, expert_shared_count {count} does not make them up"));
-                        }
-                        Ok(SharedExpert { width, count, gated })
-                    })
-                    .transpose()?;
-                let ungated = ungated.map(|_| Ungated { up_bias: has("ffn_up_exps.bias"), down_bias: has("ffn_down.bias"), router_bias: has("ffn_gate_inp.bias"), shared_bias: has("ffn_up_shexp.bias") });
+                let ungated = ungated.map(|_| Ungated { up_bias: has("ffn_up_exps.bias"), down_bias: has("ffn_down.bias"), router_bias: has("ffn_gate_inp.bias") });
                 let named = |s: &str| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented"));
                 // What the header says goes before what its family usually has.
                 let act = match ungated {
@@ -1766,9 +1584,8 @@ impl Look<'_> {
                     renormalize: norm.unwrap_or(self.facts.renormalize),
                     weighted: ungated.is_none() && !only,
                     biased: has("exp_probs_b.bias"),
-                    scaled: beside.is_some(),
                 };
-                FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared, ungated, beside }
+                FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, ungated }
             }
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };
@@ -1794,7 +1611,7 @@ impl Look<'_> {
             return Err(format!("{} norms its parts before and after they run, and no file of it has been compared: what else it does is not known here", self.m.arch));
         }
         let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
-        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, after, beside, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, after, beside, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     /// The units of block `l`'s experts with a gate when they lie end to end.
@@ -1809,7 +1626,7 @@ impl Look<'_> {
     /// where each starts.
     fn widths(&self, l: usize, ffn: FeedForward) -> Result<Vec<usize>, String> {
         const KEY: &str = WIDTHS;
-        let FeedForward::Routed { width, experts, ungated, shared, .. } = ffn else { return Ok(Vec::new()) };
+        let FeedForward::Routed { width, experts, ungated, .. } = ffn;
         if ungated.is_none() && self.end_to_end(l).is_none() {
             return Ok(Vec::new());
         }
@@ -1821,17 +1638,6 @@ impl Look<'_> {
         }
         if own.iter().try_fold(0usize, |a, &w| a.checked_add(w)) != Some(width) {
             return Err(format!("{KEY} says blk.{l}'s experts are {own:?} wide, its {width} units do not make that up"));
-        }
-        // The part every token runs, by the header: one width, or one a layer.
-        // (Files of experts without a gate say one that is not theirs.)
-        const SHARED: &str = "expert_shared_feed_forward_length";
-        if let Some(says) = self.m.get(SHARED).filter(|s| ungated.is_none() || s.as_array().is_some()) {
-            let says = says.as_array().map_or_else(|| uint(says), |v| v.get(l).and_then(uint));
-            let has = shared.map_or(0, |s| s.width);
-            // The length may name the whole part or one of its experts.
-            if says != Some(has) && shared.is_none_or(|s| says != Some(s.each())) {
-                return Err(format!("{SHARED} says {says:?} for blk.{l}, whose units that always run are {has}"));
-            }
         }
         Ok(own.to_vec())
     }

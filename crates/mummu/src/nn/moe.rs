@@ -1203,8 +1203,6 @@ pub struct ExpertPool {
     /// Per layer and kept-fraction quarter: measured ns of a partial
     /// sequence layer gathered / whole-then-picked, and calls so far.
     seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
-    /// The device-routed race ([`Self::run_routed_device`]).
-    grouped: GroupedRace,
     /// See [`Self::set_lend`].
     lend: std::sync::atomic::AtomicUsize,
     /// Which way a prompt's experts that are not on its card go
@@ -1226,32 +1224,6 @@ pub struct ExpertPool {
     /// still queueing the step ([`super::residency::QueuedPieces`]).
     pub(super) queued: super::residency::QueuedPieces,
 }
-
-/// The device-routed path's race against the per-expert path: 0 racing,
-/// 1 device-routed, 2 per-expert. A pool races over its first calls, unless
-/// auto saved a pick for it ([`crate::auto::moe_route_knob`]).
-#[derive(Default)]
-struct GroupedRace {
-    /// What the pool's own race said.
-    raced: std::sync::atomic::AtomicU8,
-    /// Auto's pick, which goes before it; 0: none.
-    picked: std::sync::atomic::AtomicU8,
-    /// (per-expert ns, device-routed ns, relative L2 difference) per raced call.
-    samples: std::sync::Mutex<Vec<(u64, u64, f32)>>,
-}
-
-impl GroupedRace {
-    fn verdict(&self) -> u8 {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.picked.load(Relaxed) {
-            0 => self.raced.load(Relaxed),
-            v => v,
-        }
-    }
-}
-
-/// Calls the device-routed race samples before it decides.
-const GROUPED_RACE_CALLS: usize = 48;
 
 /// One layer's disk-tier read-ahead budget: enough for a routed set of
 /// experts at keep-quantized sizes, small enough that a wrong guess
@@ -1310,7 +1282,6 @@ impl ExpertPool {
             k_cap: std::sync::atomic::AtomicUsize::new(0),
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
-            grouped: GroupedRace::default(),
             lend: std::sync::atomic::AtomicUsize::new(0),
             lending: std::sync::Mutex::default(),
             lending_read: std::sync::atomic::AtomicBool::new(false),
@@ -1523,40 +1494,9 @@ impl ExpertPool {
 }
 
 impl ExpertPool {
-    /// Route on the device where a layer's experts are all there (`true`),
-    /// or on the host (auto's pick; goes before the pool's own race).
-    pub fn set_device_routed(&self, on: bool) {
-        self.settle_route(&self.grouped.picked, if on { 1 } else { 2 });
-    }
-
-    /// Route where the pool's own race says, or is about to.
-    pub fn race_device_routed(&self) {
-        self.settle_route(&self.grouped.picked, 0);
-    }
-
-    /// A step recorded while rows routed on the host is cut at each of them,
-    /// and one recorded while they did on the device reads no route back:
-    /// neither holds once that changes ([`Self::moves`]).
-    fn settle_route(&self, which: &std::sync::atomic::AtomicU8, to: u8) {
-        let before = self.grouped.verdict();
-        which.store(to, std::sync::atomic::Ordering::Relaxed);
-        if (before == 1) != (self.grouped.verdict() == 1) {
-            self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// Is it still open whether a decode step routes on the device?
-    #[must_use]
-    pub fn route_undecided(&self) -> bool {
-        self.grouped.verdict() == 0
-    }
-
-    /// Where the rows route now: 0 still racing, 1 on the device, 2 on the
-    /// host.
-    #[must_use]
-    pub fn route_verdict(&self) -> u8 {
-        self.grouped.verdict()
-    }
+    /// Temporary no-op stub (`moe-device-route` removed) until `onboard/run.rs` and `onboard/loader_tests.rs` drop test callers.
+    #[cfg(test)]
+    pub fn set_device_routed(&self, _on: bool) {}
 
     /// One token through a row whose experts are not all on `xt`'s
     /// accelerator: routed there by the one fused kernel, the route and `xt`
@@ -1614,12 +1554,10 @@ impl ExpertPool {
 
     /// Does a decode step of `layer` run without the host: every expert in
     /// one bank on `device` that takes a device-made route
-    /// ([`super::residency::RowBank::launches`]), and the device-made route chosen? Then
-    /// the step can be recorded.
+    /// ([`super::residency::RowBank::launches`])? Then the step can be recorded.
     #[must_use]
     pub fn routes_on_device(&self, layer: usize, device: &Device) -> bool {
-        self.grouped.verdict() == 1
-            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())
+        self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())
     }
 
     /// Has [`Self::run_routed_framed`] kernels for how `layer`'s experts lie
@@ -1689,22 +1627,11 @@ impl ExpertPool {
             .collect()
     }
 
-    /// A routed layer the llama.cpp way, when its experts are native
-    /// k-quant blocks on the accelerator: router logits → one fused
-    /// softmax/top-k/renorm kernel → grouped gate+up GEMV over the device
-    /// ids → grouped down GEMV with the weighted combine fused. Nothing is
-    /// read back to the host, so the step can be captured. `per_expert` is
-    /// the pool's host-routed path: the two race (time, and the relative
-    /// difference of their outputs) over the first calls, which answer
-    /// with `per_expert`; the faster wins when it agrees.
-    ///
-    /// `step`: this is one step of a decode, however many sequences `xt`
-    /// holds, which nothing may read back from when the choice is the device
-    /// ([`Self::routes_on_device`]). Else more than one row is a prompt,
-    /// which races on its own ([`super::residency::prompt_on_card`]).
-    ///
-    /// # Panics
-    /// A readback failure while racing.
+    /// A routed layer on the accelerator when its experts are all resident in
+    /// one launching bank: router logits -> fused softmax/top-k/renorm ->
+    /// grouped gate+up and down GEMV. Nothing is read back to the host, so the
+    /// step can be captured. Falls back to `per_expert` when the bank is not
+    /// whole or reference arithmetic is enabled.
     pub fn run_routed_device(
         &self,
         layer: usize,
@@ -1713,68 +1640,19 @@ impl ExpertPool {
         step: bool,
         per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
     ) -> Tensor<2> {
-        let verdict = self.grouped.verdict();
         let [bt, _] = xt.dims();
         if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
             return self.run_prompt_on_card(layer, choice, &xt).unwrap_or_else(|| per_expert(xt));
         }
-        if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
+        if (bt != 1 && !step) || super::refarith::enabled() {
             return per_expert(xt);
         }
         let Some(bank) = self.bank(layer).filter(|b| b.whole() && *b.device() == xt.device()) else { return per_expert(xt) };
         if !bank.launches() {
             return per_expert(xt);
         }
-        let device_routed = |x: Tensor<2>| {
-            let route = choice.on_card(&x);
-            bank.launch(x, &route, choice.k())
-        };
-        if verdict == 1 {
-            return device_routed(xt.clone()).unwrap_or_else(|| per_expert(xt));
-        }
-        let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("race readback");
-        let t0 = std::time::Instant::now();
-        let a = per_expert(xt.clone());
-        let av = host(a.clone());
-        let ta = t0.elapsed();
-        let t1 = std::time::Instant::now();
-        // An arm that cannot run here (no room for its scratch, a launch
-        // the device rejects) loses the race instead of aborting.
-        let fv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device_routed(xt).map(host)));
-        let Ok(Some(fv)) = fv else {
-            self.settle_route(&self.grouped.raced, 2);
-            return a;
-        };
-        let tf = t1.elapsed();
-        let num: f32 = av.iter().zip(&fv).map(|(p, q)| (p - q) * (p - q)).sum();
-        let den: f32 = av.iter().map(|p| p * p).sum::<f32>().max(f32::MIN_POSITIVE);
-        let rel = (num / den).sqrt();
-        let mut s = self.grouped.samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.push((u64::try_from(ta.as_nanos()).unwrap_or(u64::MAX), u64::try_from(tf.as_nanos()).unwrap_or(u64::MAX), if rel.is_finite() { rel } else { f32::INFINITY }));
-        if s.len() >= GROUPED_RACE_CALLS && self.route_undecided() {
-            let med = |mut v: Vec<f64>| {
-                v.sort_by(f64::total_cmp);
-                v[v.len() / 2]
-            };
-            let ma = med(s.iter().map(|x| x.0 as f64).collect());
-            let mf = med(s.iter().map(|x| x.1 as f64).collect());
-            let me = med(s.iter().map(|x| f64::from(x.2)).collect());
-            // Correctness check, not a quality trade: both arms compute the
-            // same math (they differ only in summation order and, on a
-            // near-tie router row, in which expert is picked), so the median
-            // call must agree to 1e-3, the kernels' own parity tolerance. A
-            // disagreement means a broken kernel and the arm is rejected;
-            // lossy choices go through the paired quality judge instead.
-            let wins = mf < ma && me <= 1e-3;
-            eprintln!(
-                "[mummu] routed experts: per-expert {:.3} ms, device-routed {:.3} ms, median rel diff {me:.2e} -> {}",
-                ma / 1e6,
-                mf / 1e6,
-                if wins { "device-routed" } else { "per-expert" }
-            );
-            self.settle_route(&self.grouped.raced, if wins { 1 } else { 2 });
-        }
-        a
+        let route = choice.on_card(&xt);
+        bank.launch(xt.clone(), &route, choice.k()).unwrap_or_else(|| per_expert(xt))
     }
 
     /// The routed experts of one layer that live on `xt`'s device: one
@@ -3533,11 +3411,6 @@ mod tests {
             for cap in [0, 1, k, k + 1, EXPERTS, usize::MAX] {
                 pool.set_top_k_cap(cap);
                 assert!((1..=k).contains(&pool.top_k(k)), "k {k} cap {cap}");
-            }
-            let (knob, set) = crate::auto::moe_top_k_knob(std::sync::Arc::clone(&pool), k);
-            for s in 0..knob.settings {
-                set(s);
-                assert!((1..=k).contains(&pool.top_k(k)), "k {k} setting {s}");
             }
         }
     }

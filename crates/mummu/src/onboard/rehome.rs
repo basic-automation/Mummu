@@ -238,7 +238,6 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
             p.pool.always(p.layer).iter().for_each(|a| a.visit(v));
         }
         Block::Route(r) => r.router.linear.visit(v),
-        Block::Mlp(m) => m.visit(v),
         _ => {}
     }
 }
@@ -526,14 +525,6 @@ pub fn warm_host(g: &Graph) -> usize {
     }
     let mut warm = Warm(0);
     for n in &g.nodes {
-        if let Block::Head(Head::Linear(h)) = &n.block
-            && g.host.bounded_head()
-        {
-            let w = h.weight.val();
-            if Warm::packed(&w) {
-                let _ = crate::nn::try_q4s_head(&Tensor::<2>::zeros([1, w.dims()[0]], &w.device()), &w);
-            }
-        }
         visit(&n.block, &mut warm);
     }
     warm.0
@@ -605,7 +596,6 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             },
         }),
         Block::Route(r) => Block::Route(RouteLayer { router: r.router.map(m), ..r.clone() }),
-        Block::Mlp(mlp) => Block::Mlp(mlp.clone().map(m)),
         _ => return None,
     })
 }
@@ -638,7 +628,6 @@ fn check(b: &Block) -> Result<(), String> {
         Block::AltUpRows(m) => m.visit(&mut c),
         Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(&mut c)),
         Block::Route(r) => r.router.linear.visit(&mut c),
-        Block::Mlp(m) => m.visit(&mut c),
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }

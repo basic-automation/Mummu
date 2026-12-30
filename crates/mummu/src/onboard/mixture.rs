@@ -20,7 +20,7 @@ use super::features::{Chosen, Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
 
 /// The refusal of `whose` model, which `why`.
-fn dense(whose: &str, why: &str) -> String {
+pub(super) fn dense(whose: &str, why: &str) -> String {
     format!("{whose} is a dense model ({why}). Only mixtures of experts run here: it must be converted to a mixture of experts first")
 }
 
@@ -43,11 +43,7 @@ pub(crate) fn named_pack(pack: &crate::pack::Pack) -> String {
 /// # Errors
 /// It is not; the message names it and the first layer that is not split.
 pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
-    let whole = x.blocks().find_map(|(l, layer)| match layer.ffn {
-        FeedForward::Routed { .. } => None,
-        FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
-    });
-    whole.map_or_else(|| x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f))), |why| Err(dense(&named(f), &why)))
+    x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f)))
 }
 
 /// Does any tensor of a checkpoint's header hold a router? Asked ahead of

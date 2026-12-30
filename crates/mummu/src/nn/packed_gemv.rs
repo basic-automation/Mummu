@@ -309,57 +309,16 @@ pub fn host_twin(w: &Tensor<2>) -> Option<std::sync::Arc<crate::flex::kernels::P
     crate::flex::registry::take(token as u64)
 }
 
-#[backend_extension(Flex)]
-/// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
-///
-/// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
-/// exact dense values and every other coordinate is `flex::head::SENTINEL`.
-/// Tile bounds (Cauchy–Schwarz + the activation-error aggregate) prove the
-/// skipped rows out of the top-k, so argmax and top-k sampling see exactly
-/// what the dense head would give them, at a fraction of the streamed bytes.
-pub trait Q4HeadOps: Backend {
-    /// Sentinel-dense bounded head evaluation.
-    fn q4s_head_topk(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self>;
+/// Temporary stub (`host-head-bounded` removed) until `onboard/run.rs` drops its caller.
+#[must_use]
+pub fn bounded_head_fits(_w: &Tensor<2>) -> bool {
+    false
 }
 
-/// Can `w` run the bounded-exact top-k head at all: packed Q4 on flex,
-/// with the twin path that builds its bound metadata? Whether it
-/// *should* is the model's raced pick
-/// (`flex::switches::bounded_head_knob`); auto offers the knob only
-/// where this holds.
+/// Temporary stub (`host-head-bounded` removed) until `onboard/run.rs` drops its caller.
 #[must_use]
-pub fn bounded_head_fits(w: &Tensor<2>) -> bool {
-    if !crate::backend::is_flex(&w.device()) {
-        return false;
-    }
-    let DType::QFloat(scheme) = w.dtype() else {
-        return false;
-    };
-    scheme_supported(&scheme) && matches!(scheme.value, burn::tensor::quantization::QuantValue::Q4S)
-}
-
-/// Route the `lm_head` through the bounded-exact top-k path when everything
-/// lines up.
-///
-/// That is: this model's auto race picked it
-/// (`flex::switches::bounded_head_on` — untuned, the dense head runs),
-/// auto is not judging (the judge reads every logit and the walk's
-/// unevaluated coordinates are sentinels), the tensor lives on flex, it
-/// is a decode-shape call, and the weight is packed Q4. `None` means:
-/// use the dense head.
-#[must_use]
-pub fn try_q4s_head(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
-    if !crate::flex::switches::bounded_head_on() || crate::flex::switches::judging() {
-        return None;
-    }
-    if x.dims()[0] != 1 || !crate::backend::is_flex(&x.device()) || !bounded_head_fits(w) {
-        return None;
-    }
-    let y = <burn::backend::Dispatch as Q4HeadOps>::q4s_head_topk(
-        x.clone().into_dispatch(),
-        w.clone().into_dispatch(),
-    );
-    Some(Tensor::from_dispatch(y))
+pub fn try_q4s_head(_x: &Tensor<2>, _w: &Tensor<2>) -> Option<Tensor<2>> {
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,62 +1657,6 @@ mod flex_impl {
         }
     }
 
-    impl super::Q4HeadOps for Flex {
-        fn q4s_head_topk(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self> {
-            use std::sync::Mutex;
-            // A process-global hot set purely improves the visiting order;
-            // interleaved requests only degrade the seeds, never the answer.
-            static HOT: Mutex<Option<crate::flex::head::HotSet>> = Mutex::new(None);
-            let shape = w.shape();
-            let [k_len, n] = shape.dims::<2>();
-            let started = std::time::Instant::now();
-            let xs = host_row(&x);
-            let xs: &[f32] = &xs;
-            let wq: &[i8] = w
-                .tensor()
-                .as_slice::<i8>()
-                .expect("flex quantized weight is contiguous i8");
-            let scales: &[f32] = w.scales();
-            let Some(packed) = (twin_eligible(&w, k_len))
-                .then(|| crate::flex::registry::resolve(wq, scales, k_len, n))
-                .flatten()
-            else {
-                // No twin: the dense path answers.
-                let mut out = vec![0f32; n];
-                i8_gemv(xs, wq, scales, k_len, n, &mut out);
-                return FlexTensor::from_data(TensorData::new(out, [1, n]));
-            };
-            let meta = crate::flex::head::meta_for(&packed);
-            let k = crate::flex::head::effective_k();
-            let seeds = {
-                let mut hot = HOT
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                hot.get_or_insert_with(crate::flex::head::HotSet::new)
-                    .seeds(n.div_ceil(crate::flex::head::TILE), 4)
-            };
-            let top = crate::flex::head::head_topk(&packed, &meta, xs, k, &seeds);
-            {
-                let mut hot = HOT
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(h) = hot.as_mut() {
-                    h.observe(xs, &top);
-                }
-            }
-            // The pruning ratio is the whole point — the ledger records the
-            // bytes actually streamed, which is what the report divides by.
-            let evaluated_bytes = (packed.streamed_bytes() as u128 * top.evaluated_rows as u128
-                / n.max(1) as u128) as usize;
-            crate::flex::insitu::record(k_len, n, 1, evaluated_bytes, started.elapsed());
-            let mut out = vec![crate::flex::head::SENTINEL; n];
-            for (&id, &v) in top.ids.iter().zip(&top.vals) {
-                out[id as usize] = v;
-            }
-            FlexTensor::from_data(TensorData::new(out, [1, n]))
-        }
-    }
-
     impl Q4RegisterOps for Flex {
         fn q4s_register(w: QuantizedTensor<Self>, f: FloatTensor<Self>) -> FloatTensor<Self> {
             let [k_len, n] = w.shape().dims::<2>();
@@ -2233,50 +2136,6 @@ mod tests {
             "gemm vs stacked gemvs rel err {} (abs {diff})",
             diff / scale
         );
-    }
-
-    /// The bounded head end to end through `try_q4s_head`: with k covering
-    /// the whole vocab every row is evaluated, so the sentinel-dense output
-    /// must equal the dense GEMV bitwise — the plumbing proof (pruning
-    /// exactness is pinned at the kernel level in `flex::head`). The gate
-    /// is the running model's own pick: it declines untuned, declines
-    /// while auto judges (sentinels are not logits), and engages only
-    /// under a profile whose race took it.
-    #[test]
-    fn bounded_head_scatter_matches_dense() {
-        let _twin = enabled_here();
-        let device = crate::backend::cpu_device();
-        let (k, vocab) = (128, 512);
-        let x = Tensor::<2>::random([1, k], Distribution::Uniform(-1.0, 1.0), &device);
-        let w = Tensor::<2>::random([k, vocab], Distribution::Uniform(-1.0, 1.0), &device);
-        let wq = crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w);
-
-        assert!(bounded_head_fits(&wq), "packed Q4 on flex can run it");
-        assert!(
-            try_q4s_head(&x, &wq).is_none(),
-            "untuned, the dense head runs"
-        );
-        let profile = std::sync::Arc::new(crate::flex::switches::Profile::default());
-        (crate::flex::switches::bounded_head_knob(&profile).1)(1);
-        let got = crate::flex::switches::scoped(Some(profile), || {
-            assert!(
-                crate::flex::switches::judged(|| try_q4s_head(&x, &wq)).is_none(),
-                "the judge reads every logit: no sentinels"
-            );
-            try_q4s_head(&x, &wq).expect("the model's pick must engage")
-        });
-
-        let dense = try_q4s_gemv(&x, &wq).expect("dense twin path");
-        // head_k (default 1024) >= vocab: everything is evaluated, so the
-        // scatter must reproduce the dense vector exactly.
-        let diff = got
-            .sub(dense)
-            .abs()
-            .max()
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap()[0];
-        assert_eq!(diff, 0.0, "full-coverage bounded head must equal dense");
     }
 
     /// The GEMM also serves the stored weight itself (twin off): same

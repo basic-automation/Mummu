@@ -15,7 +15,7 @@
 
 use mummu::gguf::GgufFile;
 use mummu::nn::ple::PleHash;
-use mummu::onboard::features::{Chosen, Features, FeedForward, Mixer, QkNorm, Route, SharedExpert, Streams};
+use mummu::onboard::features::{Chosen, Features, FeedForward, Mixer, QkNorm, Route, Streams};
 use mummu::nn::Score;
 
 /// First shard of the split set, when the fixture is present.
@@ -72,8 +72,7 @@ fn the_shipped_header_parses_to_the_expected_config() {
             }
             other => assert_eq!(other, Mixer::DeltaNet, "layer {l}"),
         }
-        let shared = Some(SharedExpert { width: 640, count: 1, gated: true });
-        assert_eq!(layer.ffn, FeedForward::Routed { width: 640, experts: 512, top_k: 10, by: Chosen::Router(Route { score: Score::Softmax, renormalize: true, biased: false, weighted: true, scaled: false }), act: mummu::nn::Activation::Silu, shared, ungated: None, beside: None }, "layer {l}");
+        assert_eq!(layer.ffn, FeedForward::Routed { width: 640, experts: 512, top_k: 10, by: Chosen::Router(Route { score: Score::Softmax, renormalize: true, biased: false, weighted: true }), act: mummu::nn::Activation::Silu, ungated: None }, "layer {l}");
         assert_eq!(layer.ngram.is_some(), l == 1);
     }
     assert_eq!(attention, 12, "12 attention, 36 DeltaNet");

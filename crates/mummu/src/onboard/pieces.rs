@@ -360,8 +360,6 @@ struct Identity {
     graph: usize,
     moves: u64,
     top_k: usize,
-    /// Per routed node, its pool's route verdict.
-    verdicts: Vec<u8>,
 }
 
 fn identity(g: &Graph) -> Identity {
@@ -370,7 +368,6 @@ fn identity(g: &Graph) -> Identity {
         graph: std::ptr::from_ref(g) as usize,
         moves: moves(g),
         top_k: first.map_or(0, |r| r.pool.top_k(r.way().top_k)),
-        verdicts: routed_rows(g).map(|r| r.pool.route_verdict()).collect(),
     }
 }
 
@@ -1374,25 +1371,6 @@ mod tests {
         crate::auto::graph_knobs(g, "untuned-toy", device).iter().for_each(|(_, set)| set(0));
     }
 
-    /// Without a saved pick a pool's own race decides where it routes, before
-    /// it is over and after; a pick goes before it, and what was recorded
-    /// under another route is made again.
-    #[test]
-    fn a_pool_without_a_pick_routes_where_its_race_says() {
-        let g = super::super::toys::Toy::routed().graph(&crate::backend::cpu_device());
-        let pool = pool(&g);
-        let (_, set) = crate::auto::moe_route_knob(Arc::clone(&pool));
-        set(0);
-        assert!(pool.route_undecided(), "nobody has timed it");
-        let before = pool.moves();
-        set(1);
-        assert!(!pool.route_undecided() && pool.moves() == before + 1);
-        set(1);
-        assert_eq!(pool.moves(), before + 1, "nothing changed");
-        set(0);
-        assert!(pool.route_undecided() && pool.moves() == before + 2);
-    }
-
     /// A split layer's always-on experts run in the middle recording, beside
     /// the host's experts, and the piece behind does not add them again:
     /// with no residents the recording is theirs alone, and joining it with
@@ -1414,71 +1392,6 @@ mod tests {
         let home = Mutex::new(x.clone().mul_scalar(2.0));
         let y = joined(r, &x, Some(&here), &home, split.always_here);
         assert_eq!(read(y), read(here.add(x.mul_scalar(2.0))), "joined without a second shared expert");
-    }
-
-    /// A recording is made under a route verdict: when a race settles late,
-    /// the identity it is checked against changes with the verdict, even
-    /// where settling on the host moves no expert.
-    #[test]
-    fn a_late_route_verdict_changes_the_recording_identity() {
-        let g = super::super::toys::Toy::routed().graph(&crate::backend::cpu_device());
-        let pool = pool(&g);
-        pool.race_device_routed();
-        let racing = identity(&g);
-        let moves = pool.moves();
-        pool.set_device_routed(false);
-        assert_eq!(pool.moves(), moves, "settling on the host moves nothing");
-        assert!(identity(&g) != racing, "the verdict is in the check");
-        let host = identity(&g);
-        pool.set_device_routed(true);
-        assert!(identity(&g) != host, "and settling on the card changes it again");
-        pool.race_device_routed();
-        assert_eq!(identity(&g).verdicts, racing.verdicts, "reopening the race is the racing verdict again");
-    }
-
-    /// One row of two is wholly on the card. Routed on the host it cuts the
-    /// recorded step; a model that nothing has tuned races the route over its
-    /// first steps, and routed on the card the step has one part less.
-    #[cfg(feature = "cuda")]
-    #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_a_whole_row_of_an_untuned_split_model_is_recorded() {
-        use crate::capture::StaticDecode as _;
-        use burn::tensor::TensorData;
-        let device = crate::backend::cuda_device();
-        let path = super::super::toys::Toy::routed().endless().file(true);
-        let mut stored = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads");
-        let g = &mut stored.graph;
-        g.static_on.store(true, Ordering::Relaxed);
-        let pool = pool(g);
-        pool.set_resident(0, &[0, 1, 2, 3], &device).expect("room for a toy");
-        pool.set_resident(1, &[1, 2], &device).expect("room for a toy");
-        let int = crate::backend::int_dtype(&device);
-        // `n` steps from the start; the parts the last one was recorded in.
-        let parts = |g: &Graph, n: i32| {
-            let mut st = g.static_state(1, 128, &device);
-            let mut cache = crate::models::CausalLm::new_cache(g);
-            let _ = crate::models::CausalLm::forward(g, &[3, 14, 15], 0, &mut cache, &device).into_data();
-            g.seed_static(&mut st, 0, &cache);
-            for i in 0..n {
-                let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i % 30], [1, 1]), (&device, int));
-                let p = Tensor::<1, Int>::from_data(TensorData::new(vec![3 + i], [1]), (&device, int));
-                let y = g.step_static(&t, &p, &[], &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
-                assert!(y.iter().all(|v| v.is_finite()));
-            }
-            st.kept.parts.last().map_or(0, |(_, p)| p.parts.len())
-        };
-        pool.set_device_routed(false);
-        let cut = parts(g, 2);
-        assert!(cut > 1, "the host has work in the step: {cut} parts");
-        untuned(g, &device);
-        assert!(pool.route_undecided(), "the knobs leave the race to the pool");
-        assert_eq!(parts(g, 2), 0, "nothing is recorded while it is open");
-        let raced = parts(g, 60);
-        assert!(!pool.route_undecided(), "the steps ended it");
-        assert_eq!(raced, cut - usize::from(pool.routes_on_device(0, &device)));
-        pool.set_device_routed(true);
-        assert_eq!(parts(g, 2), cut - 1, "the whole row is recorded with its neighbours");
     }
 
     /// The proof a cheaper stop has to keep (ROADMAP, "Make each stop at a

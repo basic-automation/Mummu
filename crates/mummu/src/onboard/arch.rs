@@ -63,9 +63,6 @@ pub struct Facts {
     pub activation: Option<Activation>,
     /// On the gate of a gated feed-forward part, when the header does not say.
     pub gate: Activation,
-    /// Token rows are scaled by the square root of their width, when the
-    /// header does not say (`embedding_scale`).
-    pub scaled_rows: bool,
     /// Its parts are normed before they run and again before they join the
     /// residual. The tensors show it; that nothing else is hidden behind
     /// them has been checked for the families that say so here.
@@ -78,9 +75,6 @@ pub struct Facts {
     /// A checkpoint's `post_attention_layernorm` stands on the
     /// attention's output, not before the feed-forward part.
     pub output_norms: bool,
-    /// Its header's `logit_scale` multiplies the logits; elsewhere the
-    /// same key divides them.
-    pub logits_scaled: bool,
     /// The size with this many layers divides attention scores by the root of
     /// `hidden / heads`, not of a head's width.
     pub scores_by_share: Option<usize>,
@@ -118,7 +112,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, no_rope: NoRope::Never, output_norms: false, logits_scaled: false, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, normed_twice: false, windows: None, no_rope: NoRope::Never, output_norms: false, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
     }
 }
 
@@ -147,7 +141,6 @@ pub fn facts(arch: &str) -> Facts {
         | "deepseek" | "arctic" | "bailingmoe" | "plm" => Facts { rope_pairs: RopePairs::Adjacent, ..d },
         "gemma3" => Facts {
             gate: Activation::GeluTanh,
-            scaled_rows: true,
             normed_twice: true,
             space_before: false,
             windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
@@ -160,7 +153,6 @@ pub fn facts(arch: &str) -> Facts {
         },
         "gemma2" => Facts {
             gate: Activation::GeluTanh,
-            scaled_rows: true,
             normed_twice: true,
             space_before: false,
             windows: Some(Windows { every: 2, tokens: Some(4096), theta: None }),
@@ -171,14 +163,13 @@ pub fn facts(arch: &str) -> Facts {
         // Every feature of it runs, but no file of it has been compared.
         "gemma" => Facts { unsupported: Some("numerics that have not been compared with a real file"), space_before: false, ..d },
         // Gemma 3's trunk read both ways as an encoder: the same windows,
-        // normed-twice parts and scaled rows, no causal mask, and no
+        // normed-twice parts, no causal mask, and no
         // stretch of positions (its texts are short). The window in its
         // header is the whole width; a row sees half of it either side
         // (`both_ways_mask`).
         "gemma-embedding" => Facts {
             causal: false,
             gate: Activation::GeluTanh,
-            scaled_rows: true,
             normed_twice: true,
             space_before: false,
             windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
@@ -188,7 +179,6 @@ pub fn facts(arch: &str) -> Facts {
         },
         "gemma4" => Facts {
             gate: Activation::GeluTanh,
-            scaled_rows: true,
             normed_twice: true,
             space_before: false,
             // Its header lists the layers.
@@ -199,7 +189,6 @@ pub fn facts(arch: &str) -> Facts {
         },
         "gemma3n" => Facts {
             gate: Activation::GeluTanh,
-            scaled_rows: true,
             normed_twice: true,
             space_before: false,
             windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
@@ -218,8 +207,8 @@ pub fn facts(arch: &str) -> Facts {
         "exaone4" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, output_norms: true, ..d },
         // Three windowed layers that turn, then one over the whole text
         // that does not; attention beside the feed-forward part over one
-        // shared norm (the tensors show it), and `logit_scale` multiplies.
-        "cohere2" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, logits_scaled: true, ..d },
+        // shared norm (the tensors show it).
+        "cohere2" => Facts { windows: Some(Windows { every: 4, tokens: None, theta: None }), no_rope: NoRope::Global, ..d },
         // Its MXFP4 experts compute now; the family around them does not.
         "gpt-oss" => Facts { unsupported: Some("attention sinks and its clamped swiglu"), ..d },
         _ => d,

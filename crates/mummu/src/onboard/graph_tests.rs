@@ -230,8 +230,10 @@ fn settings_are_offered_by_what_a_graph_has() {
         let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-knobs", &cpu).into_iter().map(|(k, _)| k.name).collect();
         let has = |n: &str| names.iter().any(|k| k.starts_with(n));
         assert_eq!(has("host-fused-gdn"), kinds.contains(&StateKind::Delta), "{}: {names:?}", t.name);
-        assert!(has("moe-top-k-2"), "{}: {names:?}", t.name);
+        assert!(!has("moe-top-k"), "{}: {names:?}", t.name);
+        assert!(!has("moe-device-route"), "{}: {names:?}", t.name);
         assert!(!has("ffn-"), "{}: {names:?}", t.name);
+        assert!(!has("host-head-"), "{}: {names:?}", t.name);
         assert!(has("host-prefill-8bit"), "{}: {names:?}", t.name);
         assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len(), "{}: one of each", t.name);
     }

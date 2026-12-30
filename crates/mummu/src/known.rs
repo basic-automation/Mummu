@@ -699,13 +699,12 @@ impl Places {
     /// in `models`, Mummu's own folder: anywhere else is another program's or
     /// the user's, and theirs to put it in ([`export`]).
     fn among(path: &Path, cache: PathBuf, models: &Path) -> Self {
-        let pack = crate::pack::made_from(path).map(|p| p.join("tunes.json"));
         let beside = path.file_name().map(|n| path.with_file_name(format!("{}.tunes.json", n.to_string_lossy())));
         // By where the folder really is, not by what it is called.
         let real = |p: &Path| p.canonicalize().ok();
         let ours = path.parent().and_then(real).zip(real(models)).is_some_and(|(folder, models)| folder.starts_with(models));
         let own = beside.clone().filter(|_| ours);
-        let write: Vec<PathBuf> = pack.into_iter().chain(own).chain([cache]).collect();
+        let write: Vec<PathBuf> = own.into_iter().chain([cache]).collect();
         let read = write.iter().cloned().chain(beside.filter(|_| !ours)).collect();
         Self { read, write }
     }

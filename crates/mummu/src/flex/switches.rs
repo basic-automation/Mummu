@@ -26,14 +26,6 @@
 //!   a model with outliers in its activations by 1.7 nats while its
 //!   perplexity got better, and were barely faster than setting 2. A saved
 //!   pick of 3 still reads as 2 ([`still_offered`]).
-//! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
-//!   or in two ([`crate::nn::kquant::coarse`]) where the best token is all
-//!   that is read ([`crate::models::BestOnly`]).
-//! - `host-head-bounded`: the packed host output layer dense, or by the
-//!   norm-bounded exact top-k walk ([`super::head`]) whose unevaluated
-//!   coordinates are sentinels. Exact for the candidates a request reads,
-//!   so it is timed like the two-pass head and never judged by: the judge
-//!   reads every logit, and a sentinel is not one.
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 //! - `conv-winograd`: size-3 dense convs in the shared convolution by
@@ -82,8 +74,6 @@ pub struct Profile {
     /// 0 exact, 1 f16 tensor cores too, 2 their f16 sums.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
-    two_pass_head: AtomicBool,
-    bounded_head: AtomicBool,
     kv_half_from: AtomicUsize,
     kv_e4m3_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
@@ -105,8 +95,6 @@ impl Default for Profile {
             wide_draft_team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
-            two_pass_head: AtomicBool::new(false),
-            bounded_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
             kv_e4m3_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
@@ -195,16 +183,15 @@ impl Profile {
     pub fn set_wide_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.wide_draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
-    /// May the output layer run in two passes?
+    /// Temporary stub (`host-head-two-pass` removed) until `onboard/run.rs` and `disk.rs` drop callers.
     #[must_use]
-    pub fn two_pass_head(&self) -> bool {
-        self.two_pass_head.load(Ordering::Relaxed)
+    pub const fn two_pass_head(&self) -> bool {
+        false
     }
-    /// May the packed host output layer run the bounded top-k walk
-    /// ([`super::head`]) instead of the dense product?
+    /// Temporary stub (`host-head-bounded` removed) until `disk.rs` drops its caller.
     #[must_use]
-    pub fn bounded_head(&self) -> bool {
-        self.bounded_head.load(Ordering::Relaxed)
+    pub const fn bounded_head(&self) -> bool {
+        false
     }
     /// Rows from which the host's key/value cache is kept in f16
     /// (`usize::MAX`: never, 0: always).
@@ -351,13 +338,6 @@ pub fn half_prefill_forced() -> bool {
     judging() && half_prefill_on()
 }
 
-/// May the running model's packed host output layer run the bounded
-/// top-k walk (auto's timed pick; untuned: no, the dense head)?
-#[must_use]
-pub fn bounded_head_on() -> bool {
-    read(Profile::bounded_head, false)
-}
-
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {
@@ -435,25 +415,6 @@ pub fn still_offered(knob: &str, setting: usize) -> usize {
 pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
     (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
-}
-
-/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two
-/// where nothing but the best token is read.
-#[must_use]
-pub fn two_pass_head_knob(p: &Arc<Profile>) -> Switch {
-    let p = Arc::clone(p);
-    (Knob { name: "host-head-two-pass".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.two_pass_head.store(s == 1, Ordering::Relaxed)))
-}
-
-/// `host-head-bounded` on `p`: 0 the dense packed head, 1 the
-/// norm-bounded exact top-k walk. The walk's sentinels are exact only
-/// for the candidates a request reads, so like the two-pass head it is
-/// timed as a best-token request runs it and judged on the dense logits
-/// ([`judging`] keeps it out of the judge's sample).
-#[must_use]
-pub fn bounded_head_knob(p: &Arc<Profile>) -> Switch {
-    let p = Arc::clone(p);
-    (Knob { name: "host-head-bounded".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.bounded_head.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
@@ -608,21 +569,5 @@ mod tests {
         // A worker thread sees only what is installed on it.
         let got = std::thread::scope(|sc| sc.spawn(|| scoped(Some(Arc::clone(&a)), micro_batch)).join().unwrap());
         assert_eq!(got, 128);
-    }
-
-    /// The bounded head is one model's pick, not the process's: untuned
-    /// and uninstalled both read dense, and turning it on for one model
-    /// leaves another's head dense.
-    #[test]
-    fn the_bounded_head_is_each_models_own_pick() {
-        assert!(!bounded_head_on(), "no model installed: dense");
-        let a = Arc::new(Profile::default());
-        let b = Arc::new(Profile::default());
-        assert!(!a.bounded_head() && !b.bounded_head(), "untuned: dense");
-        (bounded_head_knob(&a).1)(1);
-        assert!(scoped(Some(Arc::clone(&a)), bounded_head_on));
-        assert!(!scoped(Some(Arc::clone(&b)), bounded_head_on));
-        (bounded_head_knob(&a).1)(0);
-        assert!(!scoped(Some(a), bounded_head_on), "the race can take it back");
     }
 }

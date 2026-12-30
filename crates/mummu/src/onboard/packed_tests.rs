@@ -4,7 +4,7 @@
 
 use burn::tensor::Tensor;
 
-use super::features::{FeedForward, SharedExpert};
+use super::features::FeedForward;
 use super::toys::{Toy, write};
 use super::{Options, onboard_gguf};
 use crate::gguf::tests::TestGguf;
@@ -12,7 +12,6 @@ use crate::gguf::{GgmlType, GgufFile, GgufValue};
 use crate::models::CausalLm as _;
 
 const KEY: &str = "expert_feed_forward_lengths";
-const SHARED: &str = "expert_shared_feed_forward_length";
 
 fn values(t: Tensor<2>) -> Vec<f32> {
     t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
@@ -84,27 +83,23 @@ fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
 /// [`end_to_end`] with a type of down for each layer.
 fn end_to_end_by(f: &GgufFile, rows: GgmlType, downs: &dyn Fn(usize) -> GgmlType) -> Vec<u8> {
     let widths = widths_of(f);
-    let mut header = f.metadata.iter().filter(|(k, _)| !k.ends_with(SHARED)).fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
-    // The part every token runs has a width in each layer.
-    let shared = |l: usize| f.tensors.iter().find(|t| t.name == format!("blk.{l}.ffn_up_shexp.weight")).map_or(0, |t| i32::try_from(t.dims[1]).unwrap());
-    header = header.kv_i32_array(&format!("{}.{SHARED}", f.architecture().unwrap()), &(0..widths.len()).map(shared).collect::<Vec<_>>());
+    let mut header = f.metadata.iter().fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
     let mut payload: Vec<u8> = Vec::new();
     for t in &f.tensors {
         payload.resize(payload.len().next_multiple_of(32), 0);
         let at = payload.len() as u64;
         let layer = t.name.strip_prefix("blk.").and_then(|n| n.split_once('.')).and_then(|(l, _)| l.parse::<usize>().ok());
         let is_down = t.name.contains(".ffn_down_");
-        let part = if t.name.ends_with("_exps.weight") { Some(false) } else if t.name.ends_with("shexp.weight") && !t.name.contains("gate_inp") { Some(true) } else { None };
-        let Some(shared) = part else {
+        if !t.name.ends_with("_exps.weight") {
             header = header.tensor(&t.name, &t.dims, id(t.dtype), at);
             payload.extend(f.read_tensor_raw(&t.name).unwrap());
             continue;
-        };
+        }
         let v = f.read_tensor_f32(&t.name).unwrap();
         let size = |i: usize| usize::try_from(t.dims[i]).unwrap();
         let (inp, out) = (size(0), size(1));
         // Every expert's own part of its bank, one after another.
-        let own = if shared { vec![if is_down { inp } else { out }] } else { widths[layer.unwrap()].clone() };
+        let own = widths[layer.unwrap()].clone();
         let bank = |e: usize| &v[e * inp * out..(e + 1) * inp * out];
         let (dims, v, to) = if is_down {
             let down = downs(layer.unwrap());
@@ -142,12 +137,10 @@ fn padded(top_k: usize) -> super::toys::Written {
 fn toy(top_k: usize, only: Option<bool>, change: &dyn Fn(&str, &mut [f32])) -> super::toys::Written {
     let mut t = Toy::converted();
     for l in &mut t.x.layers {
-        if let FeedForward::Routed { top_k: k, shared, width, experts, .. } = &mut l.ffn {
-            assert_eq!(*experts, 4);
-            *width = 64;
-            *k = top_k;
-            *shared = Some(SharedExpert { width: 44, count: 1, gated: false });
-        }
+        let FeedForward::Routed { top_k: k, width, experts, .. } = &mut l.ffn;
+        assert_eq!(*experts, 4);
+        *width = 64;
+        *k = top_k;
     }
     let made = t.weights(&crate::backend::cpu_device());
     let tensors: Vec<_> = t
@@ -300,12 +293,9 @@ fn gpu_experts_end_to_end_are_the_padded_ones() {
                     let on: Vec<u16> = (0..4).step_by(step).collect();
                     pool.set_resident(l, &on, &gpu).unwrap();
                 }
-                for on_card in [true, false] {
-                    pool.set_device_routed(on_card);
-                    let apart = worst(&answers(&g, &gpu), &want);
-                    println!("{rows:?} and {down:?}, {top_k} of 4 on, every {step}. there, chosen there {on_card}: apart by {apart:.1e}");
-                    assert!(apart < 2e-2, "{rows:?} and {down:?}, {top_k} on, every {step}. there: {apart}");
-                }
+                let apart = worst(&answers(&g, &gpu), &want);
+                println!("{rows:?} and {down:?}, {top_k} of 4 on, every {step}. there: apart by {apart:.1e}");
+                assert!(apart < 2e-2, "{rows:?} and {down:?}, {top_k} on, every {step}. there: {apart}");
             }
         }
     }
@@ -352,18 +342,12 @@ fn malformed_experts_end_to_end_are_refused() {
     };
     refused(&again(&|k, v| list(&|a| a[1] = a[0].clone(), k, v), &same), &[KEY, "blk.0"]);
     refused(&again(&|k, v| list(&|a| drop(a.pop()), k, v), &same), &[KEY]);
-    // So is the width of what every token runs, one for all layers or each its own.
-    let shared = |to: GgufValue| again(&move |k, v| Some(if k.ends_with(SHARED) { to.clone() } else { v.clone() }), &same);
-    assert!(onboard_gguf(&shared(GgufValue::U32(44)), &host, Options::default()).is_ok());
-    refused(&shared(GgufValue::U32(64)), &[SHARED, "blk.0"]);
-    refused(&shared(GgufValue::Array([44, 45, 44, 44].map(GgufValue::I32).to_vec())), &[SHARED, "blk.1"]);
     // Two widths changed places between blocks: as many units, other columns.
     let widths = |k: &str, v: &GgufValue| list(&|a| { a[0] = GgufValue::I32(33); a[3] = GgufValue::I32(40); a[1] = GgufValue::I32(63); a[2] = GgufValue::I32(8); }, k, v);
     assert!(onboard_gguf(&again(&widths, &same), &host, Options::default()).is_ok(), "the same columns, which only the values could tell");
     let widths = |k: &str, v: &GgufValue| list(&|a| { a[0] = GgufValue::I32(65); a[1] = GgufValue::I32(39); }, k, v);
     refused(&again(&widths, &same), &["blk.0.ffn_down_exps.weight"]);
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.1.ffn_down_exps.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.1.ffn_down_exps.weight"]);
-    refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_down_shexp.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.0.ffn_down_shexp.weight"]);
     // A type no kernel multiplies.
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_up_exps.weight" { (d, id(GgmlType::Q41)) } else { (d, t) }), &["blk.0.ffn_up_exps.weight", "Q4_1"]);
 }
@@ -544,7 +528,6 @@ fn gpu_a_live_layer_follows_how_many_experts_run() {
     let _away: Vec<_> = super::rehome::parts(&g).iter().map(|p| super::rehome::send(&mut g, p, &gpu, &mut copies).unwrap()).collect();
     g.static_on().store(true, std::sync::atomic::Ordering::Relaxed);
     let pool = super::moe::pool(&g).unwrap();
-    pool.set_device_routed(true);
     for there in [&[0u16, 1, 2, 3][..], &[1, 3]] {
         (0..pool.num_layers()).for_each(|l| assert!(pool.set_resident(l, there, &gpu).is_ok()));
         for cap in [0, 2, 0, 3, 2, 0] {
