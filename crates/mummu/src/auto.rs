@@ -32,6 +32,17 @@ pub trait QuantSite: Send {
     /// # Errors
     /// The layer can't be quantised.
     fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String>;
+    /// [`Self::quantise`], with the packed int8 form kept on disk under
+    /// `key` (weights identity + site, from [`tune`]): a later load reads
+    /// the layout back instead of rebuilding it from the float weights.
+    /// The default keeps nothing.
+    ///
+    /// # Errors
+    /// The layer can't be quantised.
+    fn quantise_packed(&mut self, amax: Option<Vec<f32>>, key: Option<&str>) -> Result<(), String> {
+        let _ = key;
+        self.quantise(amax)
+    }
     /// The calibration in use.
     fn calibration(&self) -> Option<Vec<f32>>;
     /// Can the layer take `amax`, which comes from a file?
@@ -4231,9 +4242,9 @@ struct Calib {
     distance: Option<f64>,
 }
 
-fn apply<M: AutoModel>(m: &mut M, on: &[bool]) -> Result<(), String> {
-    for ((_, s), on) in m.quant_sites().into_iter().zip(on) {
-        if *on { s.quantise(None)? } else { s.release() }
+fn apply<M: AutoModel>(m: &mut M, on: &[bool], key: &str) -> Result<(), String> {
+    for (i, ((_, s), on)) in m.quant_sites().into_iter().zip(on).enumerate() {
+        if *on { s.quantise_packed(None, Some(&format!("packed-{key}-{i}")))? } else { s.release() }
     }
     Ok(())
 }
@@ -4261,9 +4272,9 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
     {
         // Each site quantises its own weights, once: together on every core.
         use rayon::prelude::*;
-        let sites: Vec<_> = m.quant_sites().into_iter().zip(c.amax).zip(&c.on).collect();
-        sites.into_par_iter().try_for_each(|(((_, s), a), on)| {
-            s.quantise(a)?;
+        let sites: Vec<_> = m.quant_sites().into_iter().zip(c.amax).zip(&c.on).enumerate().collect();
+        sites.into_par_iter().try_for_each(|(i, (((_, s), a), on))| {
+            s.quantise_packed(a, Some(&format!("packed-{key}-{i}")))?;
             if !on {
                 s.release();
             }
@@ -4276,8 +4287,8 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
     let base = m.run_sample()?; // full precision while recording
     let groups: Vec<usize> = m.quant_sites().iter().map(|(g, _)| *g).collect();
     let mut on = vec![true; n];
-    for (_, s) in m.quant_sites() {
-        s.quantise(None)?;
+    for (i, (_, s)) in m.quant_sites().into_iter().enumerate() {
+        s.quantise_packed(None, Some(&format!("packed-{key}-{i}")))?;
     }
     let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
     let mut dist = m.run_sample()?.distance(&base);
@@ -4295,7 +4306,7 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
             if trial == on {
                 continue;
             }
-            apply(m, &trial)?;
+            apply(m, &trial, key)?;
             let d = m.run_sample()?.distance(&base);
             if best.is_none_or(|b| d < b.0) {
                 best = Some((d, g));
@@ -4308,7 +4319,7 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
             eprintln!("mummu::auto: group {g} back to full precision -> distance {dist:.3}");
         }
     }
-    apply(m, &on)?;
+    apply(m, &on, key)?;
     let amax = m.quant_sites().iter().map(|(_, s)| s.calibration()).collect();
     if let Ok(j) = serde_json::to_string(&Calib { amax, on: on.clone(), distance: Some(dist) }) {
         crate::persist::write(key, &j);

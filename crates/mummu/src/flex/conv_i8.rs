@@ -223,6 +223,87 @@ impl QConv1d {
         q
     }
 
+    /// The packed form on disk (roadmap: weights already packed): every
+    /// field the kernel reads, in its laid-out order, so a later load maps
+    /// it back instead of re-quantising the float weights. `wsum` is left
+    /// out (made on first use, larger than the weights); the aarch64
+    /// `smmla` copy is rebuilt from `w` on decode. A checksum ends it: a
+    /// torn or foreign file is refused, never run.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(64 + self.w.len() + 4 * (2 * self.co_padded() + self.in_mul.len() + self.cip));
+        b.extend_from_slice(b"MMQ1");
+        for v in [self.co, self.ci, self.k, self.dil, self.pad, self.in_mul.len()] {
+            b.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        for v in self.w_scale.iter().chain(&self.bias).chain(&self.in_mul).chain(&self.col_norm) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend(self.w.iter().map(|v| *v as u8));
+        let sum = crate::known::stable_hash(&[&b]);
+        b.extend_from_slice(&sum.to_le_bytes());
+        b
+    }
+
+    /// [`Self::encode`]'s other half: `None` for anything that is not
+    /// exactly a packed form this version wrote (magic, lengths, finite
+    /// scales, checksum).
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let (body, sum) = b.split_at_checked(b.len().checked_sub(8)?)?;
+        if crate::known::stable_hash(&[body]) != u64::from_le_bytes(sum.try_into().ok()?) || !body.starts_with(b"MMQ1") {
+            return None;
+        }
+        let mut at = 4usize;
+        let mut word = || {
+            let v = u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize;
+            at += 4;
+            Some(v)
+        };
+        let (co, ci, k, dil, pad, in_mul_len) = (word()?, word()?, word()?, word()?, word()?, word()?);
+        if co == 0 || ci == 0 || k == 0 || dil == 0 || in_mul_len != 0 && in_mul_len != ci {
+            return None;
+        }
+        let (cip, cop) = (round_up(ci, LANE), round_up(co, OPAD));
+        let floats = 2 * cop + in_mul_len + cip;
+        if body.len() != at + 4 * floats + k * cop * cip {
+            return None;
+        }
+        let mut take = |n: usize| {
+            let v: Vec<f32> = body[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            at += 4 * n;
+            v
+        };
+        let (w_scale, bias, in_mul, col_norm) = (take(cop), take(cop), take(in_mul_len), take(cip));
+        if w_scale.iter().chain(&bias).chain(&in_mul).chain(&col_norm).any(|v| !v.is_finite()) {
+            return None;
+        }
+        let w: Vec<i8> = body[at..].iter().map(|v| *v as i8).collect();
+        #[cfg(target_arch = "aarch64")]
+        let wp = {
+            let blocks = cip / 8;
+            let mut wp = vec![0i8; w.len()];
+            for j in 0..k {
+                for o in 0..cop {
+                    for bl in 0..blocks {
+                        let src = (j * cop + o) * cip + bl * 8;
+                        let dst = ((j * (cop / 2) + o / 2) * blocks + bl) * 16 + (o % 2) * 8;
+                        wp[dst..dst + 8].copy_from_slice(&w[src..src + 8]);
+                    }
+                }
+            }
+            wp
+        };
+        Some(Self { co, ci, cip, k, dil, pad, w, #[cfg(target_arch = "aarch64")] wp, w_scale, bias, in_mul, wsum: std::sync::OnceLock::new(), col_norm })
+    }
+
+    /// `(co, ci, k, dilation, pad)`: what a packed form must match to be
+    /// this conv's.
+    #[must_use]
+    pub const fn shape(&self) -> (usize, usize, usize, usize, usize) {
+        (self.co, self.ci, self.k, self.dil, self.pad)
+    }
+
     /// See the field.
     fn wsum(&self) -> &[f32] {
         crate::init::once(&self.wsum, || {
@@ -1024,6 +1105,28 @@ mod tests {
                 let w = q.w_scale[i % cop] * w;
                 assert!((g - w).abs() <= 1e-4 * (1.0 + w.abs()), "co{co} k{k} at {i}: {g} vs {w}");
             }
+        }
+    }
+
+    #[test]
+    fn packed_form_round_trips_and_refuses_damage() {
+        let (co, ci, k, dil, t) = (22, 40, 7, 3, 50);
+        let pad = dil * (k - 1) / 2;
+        let w: Vec<f32> = (0..co * ci * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 500.0).collect();
+        let b: Vec<f32> = (0..co).map(|i| i as f32 / 10.0 - 1.0).collect();
+        let amax: Vec<f32> = (0..ci).map(|i| 0.5 + i as f32 / 20.0).collect();
+        let x: Vec<f32> = (0..ci * t).map(|i| ((i * 13 % 89) as f32 - 44.0) / 44.0).collect();
+        for q in [QConv1d::new(&w, Some(&b), co, ci, k, dil, pad), QConv1d::new_smoothed(&w, Some(&b), co, ci, k, dil, pad, &amax, 0.5)] {
+            let packed = q.encode();
+            let back = QConv1d::decode(&packed).expect("packed form reads back");
+            assert_eq!(back.shape(), q.shape());
+            assert_eq!(back.forward(&x, t), q.forward(&x, t), "decoded answers bit for bit");
+            assert_eq!(back.encode(), packed, "and packs to the same bytes");
+            let mut torn = packed.clone();
+            torn[40] ^= 1;
+            assert!(QConv1d::decode(&torn).is_none(), "a flipped byte is refused");
+            assert!(QConv1d::decode(&packed[..packed.len() - 1]).is_none(), "a short file is refused");
+            assert!(QConv1d::decode(b"not a packed conv at all......").is_none());
         }
     }
 }
