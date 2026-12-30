@@ -12589,12 +12589,31 @@
 
 #### Failures on the card: crashes, wrong answers, lost card
 
-- [ ] **Recover the server when the card is lost twice.** After two card failures mummu-serve ends
+- [x] **Recover the server when the card is lost twice.** After two card failures mummu-serve ends
   itself so that something like Docker can restart it, at most once every 30 minutes; without that,
   every later request fails. In the release check of 25 Dec 2026 none of 6 answers came through on
   v0.8.1 or main. Running out of memory should never leave a server refusing everything. #239
   removes the known cause; the general case is open. The server now says plainly that it needs a
   restart.
+  - Done 2026-12-29 (audit; the mechanism was already on main in `crates/mummu-serve/src/recovery.rs`,
+    this item had not been ticked for it): every device failure that costs a request is decided by
+    `record_failure` under the slot lock — chat generation, model load, placement moves, the decode
+    thread, and retrieval (embed/rerank/rag through `recovery::contain`) all reach it. The first
+    failure on a device drops what was placed there and the next request reloads fresh, so an
+    out-of-memory does not leave the server refusing everything; a second failure on the same device
+    with no token produced there in between (a token on the host resets nothing on the card) latches
+    a restart: open responses drain, the restart history and log tail are written where the next
+    process replays them, and the binary exits 75 for Docker's `restart: unless-stopped`, under a
+    20-second watchdog so the exit cannot hang. `decide` spends that exit at most once per
+    `RESTART_COOLDOWN` (30 minutes), the history travelling process to process in the evidence
+    header; inside the cooldown the server stays up, says plainly when it may restart itself again
+    (and that a for-good fault needs a hand restart sooner), and still tries a fresh load per
+    request. Only the supervised binary exits; the desktop shell running the routers in-process
+    never does. Simulated end to end in the fault-injection tests (two failures restart, a token
+    between them does not, queued requests are refused not loaded, every entry point refuses while
+    restarting) and in `a_restart_needs_two_failures_a_supervisor_and_an_unspent_budget`. A plain
+    start with nothing to restart it is the supervisor item's leg. Not re-verified here: the
+    25 Dec release check rerun on a real card under Docker — release testing.
 - [ ] **Unrecorded steps are not protected from a failed allocation.** #239 covers the recorded way
   of writing: it stops at the error, frees memory, reads the chat again and continues without lost
   or repeated words. The ordinary step, used by several chats at once, still has to get the same.
