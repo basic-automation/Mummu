@@ -12,6 +12,7 @@ use burn::tensor::Tensor;
 use super::features::{Attention, CROSS_NORM, Chosen, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, SharedExpert, bias_of};
 use super::ir::{AttnKind, Block, By, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, RouteLayer, Routed, Router, Slot, StateKind, Tag};
 use super::weights::{End, Weights};
+use crate::nn::altup::{AltUp, AltUpEnds, AltUpRows, Laurel};
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
@@ -88,6 +89,8 @@ struct Parts {
     ngram: Option<PleBlock>,
     /// What it does with its own rows, and the factor on its output.
     rows: Option<LayerInput>,
+    /// Its alternating update and low-rank path, over parallel streams.
+    altup: Option<(AltUp, Laurel)>,
     scale: Option<f32>,
 }
 
@@ -285,6 +288,25 @@ impl Reader<'_> {
         self.biased(&format!("blk.{l}.ffn_gate_inp"), own_bias)
     }
 
+    /// The stacked projections that make (or fold) the streams past the
+    /// first: one `hidden → hidden` a stream, stored stream after stream.
+    fn ends(&mut self, name: &str) -> Result<AltUpEnds, String> {
+        let a = self.x.altup.ok_or("no alternating updates")?;
+        let e = self.x.hidden;
+        let flat = self.src.vector(name)?;
+        if flat.dims()[0] != (a.inputs - 1) * e * e {
+            return Err(format!("'{name}' holds {} values, {} streams of {e} want {}", flat.dims()[0], a.inputs, (a.inputs - 1) * e * e));
+        }
+        let proj = (0..a.inputs - 1)
+            .map(|i| {
+                // Stored [out, in] a stream, as every matrix here is.
+                let w = flat.clone().narrow(0, i * e * e, e * e).reshape([e, e]).transpose();
+                Linear { weight: Param::from_tensor(w), bias: None }
+            })
+            .collect();
+        Ok(AltUpEnds { proj })
+    }
+
     fn parts(&mut self, l: usize, layer: &Layer) -> Result<Parts, String> {
         let b = |f: &str| format!("blk.{l}.{f}");
         let e = self.x.hidden;
@@ -392,11 +414,33 @@ impl Reader<'_> {
                 Ok(LayerInput { down: self.linear(&b("inp_gate.weight"))?, up: self.linear(&b("proj.weight"))?, norm: self.norm(&b("post_norm.weight"))?, act: r.act, start: l * r.width })
             })
             .transpose()?;
+        let altup = self
+            .x
+            .altup
+            .map(|a| -> Result<(AltUp, Laurel), String> {
+                Ok((
+                    AltUp {
+                        router: self.linear(&b("altup_router.weight"))?,
+                        router_norm: self.norm(&b("altup_router_norm.weight"))?,
+                        predict_coef: self.linear(&b("altup_predict_coef.weight"))?,
+                        correct_coef: self.linear(&b("altup_correct_coef.weight"))?,
+                        correct_scale: Param::from_tensor(self.src.vector(&b("altup_correct_scale.weight"))?),
+                        inputs: a.inputs,
+                        active: a.active,
+                    },
+                    Laurel {
+                        left: self.linear(&b("laurel_l.weight"))?,
+                        right: self.linear(&b("laurel_r.weight"))?,
+                        post_norm: self.norm(&b("laurel_post_norm.weight"))?,
+                    },
+                ))
+            })
+            .transpose()?;
         let scale = layer
             .scaled
             .then(|| self.src.vector(&b("layer_output_scale.weight"))?.into_data().convert::<f32>().try_into_vec::<f32>().map(|v| v[0]).map_err(|e| format!("{e:?}")))
             .transpose()?;
-        Ok(Parts { around, mix, cross, ffn, ngram, rows, scale })
+        Ok(Parts { around, mix, cross, ffn, ngram, rows, altup, scale })
     }
 }
 
@@ -439,7 +483,16 @@ struct Write<'a> {
 
 impl<'a> Write<'a> {
     fn new(x: &'a Features, rope: &Rope, modality: Modality) -> Self {
-        let s = if x.streams.is_some() { Slots { res: 0, mix: 1, inp: 2, out: 3 } } else { Slots { res: 0, mix: 1, inp: 1, out: 1 } };
+        // Alternating updates: the predictions wait in `mix`, the active
+        // stream in 3 and the low-rank path in 6, beside the rows in SIDE
+        // and the experts' choice in ROUTE; a part runs in 5.
+        let s = if x.altup.is_some() {
+            Slots { res: 0, mix: 1, inp: 5, out: 5 }
+        } else if x.streams.is_some() {
+            Slots { res: 0, mix: 1, inp: 2, out: 3 }
+        } else {
+            Slots { res: 0, mix: 1, inp: 1, out: 1 }
+        };
         Self { x, rope: rope.clone(), local: if x.local.is_some() { x.local() } else { rope.clone() }, states: Vec::new(), g: Graph::new(modality, x.hidden, x.vocab, x.eos.clone()), s, named: true }
     }
 
@@ -496,18 +549,12 @@ impl<'a> Write<'a> {
         }
     }
 
-    /// Layer `li` over the residual.
-    fn layer(&mut self, li: usize, layer: &Layer, p: Parts, fed: Fed, ngram: Option<&Arc<PleInput>>) {
+    /// A layer's token mixer as a block, and llama.cpp's name for its
+    /// output.
+    fn mixer_block(&mut self, li: usize, layer: &Layer, mix: Mix) -> (Block, &'static str) {
         let s = self.s;
-        if let (Some(block), Some(input)) = (p.ngram, ngram) {
-            let state = self.g.new_state(StateKind::Ple);
-            let streams = self.x.streams.map_or(1, |s| s.count);
-            let node = PleNode { block, input: Arc::clone(input), state, advance: true };
-            self.push(Block::Ple(node), &[s.res], s.res, || Tag { ple_out: Some(li), ..Tag::new(format!("ple_out-{li}")).groups(streams) });
-        }
-        self.enter(&p.around, 0, li);
         let had = self.x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(li)? }));
-        let (block, name) = match (p.mix, layer.mixer) {
+        match (mix, layer.mixer) {
             (Mix::Attention(attn, indexer), Mixer::Attention(a)) => {
                 let state = match a.lender {
                     Some(l) => self.states[l],
@@ -534,7 +581,23 @@ impl<'a> Write<'a> {
                 (Block::Delta { net, cfg, state: self.g.new_state(StateKind::Delta), had }, "linear_attn_out")
             }
             (Mix::Attention(..), _) => unreachable!("parts follow the layer's features"),
-        };
+        }
+    }
+
+    /// Layer `li` over the residual.
+    fn layer(&mut self, li: usize, layer: &Layer, p: Parts, fed: Fed, ngram: Option<&Arc<PleInput>>) {
+        if p.altup.is_some() {
+            return self.layer_altup(li, layer, p, fed.blocks());
+        }
+        let s = self.s;
+        if let (Some(block), Some(input)) = (p.ngram, ngram) {
+            let state = self.g.new_state(StateKind::Ple);
+            let streams = self.x.streams.map_or(1, |s| s.count);
+            let node = PleNode { block, input: Arc::clone(input), state, advance: true };
+            self.push(Block::Ple(node), &[s.res], s.res, || Tag { ple_out: Some(li), ..Tag::new(format!("ple_out-{li}")).groups(streams) });
+        }
+        self.enter(&p.around, 0, li);
+        let (block, name) = self.mixer_block(li, layer, p.mix);
         // llama.cpp's names, which differ between the two residuals.
         let name = if self.x.streams.is_some() { name } else { "block_out" };
         // Beside the feed-forward part, attention's output waits in its
@@ -577,8 +640,25 @@ impl<'a> Write<'a> {
             }
             return;
         }
-        let ffn = fed.blocks();
-        let (mut from, last) = (self.read(&p.around), ffn.len() - 1);
+        self.feed(li, fed.blocks(), self.read(&p.around));
+        if beside {
+            self.quiet(Block::Add, &[s.res, SIDE], s.res);
+        }
+        self.leave(&p.around, 1, li);
+        if let Some(rows) = p.rows {
+            self.quiet(Block::LayerInput(rows), &[s.res, SIDE], s.out);
+            self.quiet(Block::Add, &[s.res, s.out], s.res);
+        }
+        if let Some(by) = p.scale {
+            self.quiet(Block::Scale(by), &[s.res], s.res);
+        }
+    }
+
+    /// A layer's feed-forward blocks, reading `from` and writing the
+    /// output slot.
+    fn feed(&mut self, li: usize, ffn: Vec<Block>, from: Slot) {
+        let s = self.s;
+        let (mut from, last) = (from, ffn.len() - 1);
         for (i, block) in ffn.into_iter().enumerate() {
             let follows = match &block {
                 // It stays there for the rest of the block, whose layers all
@@ -594,13 +674,43 @@ impl<'a> Write<'a> {
             self.push(block, &inputs[..1 + usize::from(follows)], s.out, || Tag::new(if i == last { format!("ffn_out-{li}") } else { String::new() }));
             from = s.out;
         }
-        if beside {
-            self.quiet(Block::Add, &[s.res, SIDE], s.res);
+    }
+
+    /// Layer `li` over parallel residual streams: predict, run on the
+    /// active stream beside the low-rank path, correct, and add the
+    /// layer's own rows beside the active stream.
+    fn layer_altup(&mut self, li: usize, layer: &Layer, p: Parts, ffn: Vec<Block>) {
+        let s = self.s;
+        let e = self.x.hidden;
+        let (altup, laurel) = p.altup.clone().expect("an alternating layer");
+        let Around::Norms(Some(before), after) = &p.around else { unreachable!("alternating updates stand on norms") };
+        let (before, after) = (before.clone(), after.clone());
+        // The predictions wait in `mix`, the active stream in 3, the
+        // low-rank path in 6; a part runs in the output slot.
+        self.push(Block::AltUpPredict(altup.clone()), &[s.res], s.mix, || Tag::new(format!("altup_pred-{li}")).groups(altup.inputs));
+        self.quiet(Block::Narrow { start: altup.active * e, len: e }, &[s.mix], 3);
+        self.quiet(before[0].clone().block(), &[3], s.inp);
+        self.quiet(Block::Laurel(laurel), &[s.inp], 6);
+        let (block, _) = self.mixer_block(li, layer, p.mix);
+        self.push(block, &[s.inp], s.out, || Tag::new(format!("block_out-{li}")));
+        if let Some(after) = &after {
+            self.quiet(after[0].clone().block(), &[s.out], s.out);
         }
-        self.leave(&p.around, 1, li);
+        self.quiet(Block::Add, &[3, s.out], s.out);
+        self.quiet(Block::Add, &[s.out, 6], s.out);
+        // Attention and the low-rank path join the active stream at the
+        // root of a half; what the feed-forward part adds joins whole.
+        self.quiet(Block::Scale(std::f32::consts::FRAC_1_SQRT_2), &[s.out], 3);
+        self.quiet(before[1].clone().block(), &[3], s.inp);
+        self.feed(li, ffn, s.inp);
+        if let Some(after) = &after {
+            self.quiet(after[1].clone().block(), &[s.out], s.out);
+        }
+        self.quiet(Block::Add, &[3, s.out], s.out);
+        self.push(Block::AltUpCorrect(altup.clone()), &[s.mix, s.out], s.res, || Tag::new(format!("l_out-{li}")).groups(altup.inputs));
         if let Some(rows) = p.rows {
-            self.quiet(Block::LayerInput(rows), &[s.res, SIDE], s.out);
-            self.quiet(Block::Add, &[s.res, s.out], s.res);
+            let rows = AltUpRows { rows, scale: altup.correct_scale.clone(), inputs: altup.inputs, active: altup.active };
+            self.quiet(Block::AltUpRows(rows), &[s.res, SIDE], s.res);
         }
         if let Some(by) = p.scale {
             self.quiet(Block::Scale(by), &[s.res], s.res);
@@ -755,6 +865,10 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
             })
         })
         .transpose()?;
+    let ends = x
+        .altup
+        .map(|_| -> Result<(AltUpEnds, AltUpEnds), String> { Ok((r.ends("altup_proj.weight")?, r.ends("altup_unembd_proj.weight")?)) })
+        .transpose()?;
     let head = match x.output {
         Output::Head => Some(Head::Linear(r.linear("output.weight")?)),
         Output::Tied => Some(Head::Tied),
@@ -790,9 +904,9 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
     };
     let mut w = Write::new(x, &rope, modality);
     let s = w.s;
-    let first = if x.streams.is_some() { s.inp } else { s.res };
+    let first = if x.streams.is_some() || x.altup.is_some() { s.inp } else { s.res };
     match &input {
-        Input::Tokens(table) if x.streams.is_none() => w.quiet(Block::Embed(table.clone()), &[], first),
+        Input::Tokens(table) if x.streams.is_none() && x.altup.is_none() => w.quiet(Block::Embed(table.clone()), &[], first),
         Input::Tokens(table) => w.push(Block::Embed(table.clone()), &[], first, || Tag::new("model.input_embed")),
         Input::Rows => w.quiet(Block::Features, &[], first),
         Input::Frames(convs) => {
@@ -826,12 +940,18 @@ pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String
     if let Some(streams) = x.streams {
         w.quiet(Block::HcExpand { streams: streams.count }, &[s.inp], s.res);
     }
+    if let Some((expand, _)) = &ends {
+        w.quiet(Block::AltUpExpand(expand.clone()), &[s.inp], s.res);
+    }
     for (li, layer) in x.layers.iter().enumerate() {
         let (p, f) = (parts.next().expect("one a block"), ffns.next().expect("one a block"));
         for pass in 1..x.passes {
             w.layer((pass - 1) + li * x.passes, layer, p.clone(), f.clone(), None);
         }
         w.layer(li * x.passes + x.passes - 1, layer, p, f, ngram.as_ref());
+    }
+    if let Some((_, collapse)) = &ends {
+        w.quiet(Block::AltUpCollapse(collapse.clone()), &[s.res], s.res);
     }
     // The draft head: the trunk's, or its table as a matrix (a draft graph
     // has no token table to tie to).

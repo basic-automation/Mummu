@@ -211,6 +211,19 @@ pub struct Streams {
     pub rank: usize,
 }
 
+/// Alternating updates: several residual streams side by side, one of
+/// them active, with a low-rank path past each layer's attention
+/// ([`crate::nn::altup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AltUp {
+    /// Streams side by side.
+    pub inputs: usize,
+    /// The stream a layer runs on.
+    pub active: usize,
+    /// Width of the low-rank path.
+    pub laurel_rank: usize,
+}
+
 /// Rows of their own for every layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerRows {
@@ -367,6 +380,9 @@ pub struct Features {
     /// Draft layers in the file (the first is used).
     pub drafts: usize,
     pub streams: Option<Streams>,
+    /// Alternating updates over parallel residual streams, in place of
+    /// the plain residual.
+    pub altup: Option<AltUp>,
     /// Every token has so many values a layer, mixed in behind it
     /// ([`crate::nn::LayerRows`]).
     pub layer_rows: Option<LayerRows>,
@@ -497,6 +513,9 @@ const UNDERSTOOD: [&str; 75] = [
     "rope.dimension_sections",
     "rope.pairs",
     "shortconv.l_cache",
+    "altup.num_inputs",
+    "altup.active_idx",
+    "activation_sparsity_scale",
     "hyper_connection.count",
     "hyper_connection.low_rank",
     "ssm.conv_kernel",
@@ -1006,6 +1025,20 @@ impl Features {
         }
         let down_blocks = (0..expert_widths.len()).map(|l| ["exps", "shexp"].map(|p| if expert_widths[l].is_empty() { 1 } else { names.block(f, l, &format!("ffn_down_{p}.weight")) })).collect();
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
+        let altup = names.has(0, "altup_router.weight").then(|| look.altup()).transpose()?;
+        if altup.is_some() && (streams.is_some() || drafts > 0 || passes > 1 || post || positions.is_some() || width != hidden || layers.iter().any(|l| l.cross.is_some() || l.ngram.is_some() || l.after || l.beside)) {
+            return Err("alternating updates beside residual streams, draft layers, repeated layers, learned positions, narrow rows, cross-attention, n-gram rows, norms on the parts' outputs or attention beside the feed-forward part are not implemented".into());
+        }
+        // The sparsity shaped the dense feed-forward part a converted
+        // model's experts were trained from; a file that still asks for
+        // it at run time has a gate no expert here sparsifies.
+        let sparse = match m.get("activation_sparsity_scale") {
+            Some(v) => v.as_array().map_or_else(|| v.as_f32().into_iter().collect::<Vec<_>>(), |a| a.iter().filter_map(GgufValue::as_f32).collect()),
+            None => Vec::new(),
+        };
+        if sparse.iter().any(|&v| v > 0.0) {
+            return Err("activation_sparsity_scale above zero: the sparse gate of the dense part is not run here; convert the model first".into());
+        }
         // Without learned positions to norm, some call the final norm the
         // table's.
         let odd = positions.is_none() && !emb_normed && names.index.contains_key("token_embd_norm.weight");
@@ -1052,6 +1085,7 @@ impl Features {
             draft,
             drafts,
             streams,
+            altup,
             layer_rows,
             delta,
             output,
@@ -1167,6 +1201,11 @@ impl Features {
             want("per_layer_model_proj.weight".into(), Kind::Matrix, &[e, all]);
             want("per_layer_proj_norm.weight".into(), Kind::Vector, &[r.width]);
         }
+        if let Some(a) = self.altup {
+            // One projection a stream past the first, stacked.
+            want("altup_proj.weight".into(), Kind::Vector, &[e, e, a.inputs - 1]);
+            want("altup_unembd_proj.weight".into(), Kind::Vector, &[e, e, a.inputs - 1]);
+        }
         if self.output == Output::Head {
             want("output.weight".into(), Kind::Matrix, &[e, self.vocab]);
         }
@@ -1265,6 +1304,16 @@ impl Features {
                 t("inp_gate.weight", Matrix, &[e, r.width]);
                 t("proj.weight", Matrix, &[r.width, e]);
                 t("post_norm.weight", Vector, &[e]);
+            }
+            if let Some(a) = self.altup {
+                t("altup_router.weight", Matrix, &[e, a.inputs]);
+                t("altup_router_norm.weight", Vector, &[e]);
+                t("altup_predict_coef.weight", Matrix, &[a.inputs, a.inputs * a.inputs]);
+                t("altup_correct_coef.weight", Matrix, &[a.inputs, a.inputs]);
+                t("altup_correct_scale.weight", Vector, &[e]);
+                t("laurel_l.weight", Matrix, &[e, a.laurel_rank]);
+                t("laurel_r.weight", Matrix, &[a.laurel_rank, e]);
+                t("laurel_post_norm.weight", Vector, &[e]);
             }
             let ffn = |t: &mut dyn FnMut(&str, Kind, &[usize]), suffix: &str, width: usize, wide: usize| {
                 t(&format!("ffn_gate{suffix}.weight"), Matrix, &[e, width]);
@@ -1865,6 +1914,16 @@ impl Look<'_> {
             l2: GdnL2::AddEps,
         };
         cfg.validate().map(|()| cfg)
+    }
+
+    fn altup(&self) -> Result<AltUp, String> {
+        let inputs = self.names.dim(0, "altup_router.weight", 1).unwrap_or(0);
+        let active = self.m.size("altup.active_idx").unwrap_or(0);
+        let laurel_rank = self.names.dim(0, "laurel_l.weight", 1).unwrap_or(0);
+        if inputs < 2 || active != 0 || laurel_rank == 0 || self.m.size("altup.num_inputs").is_some_and(|n| n != inputs) {
+            return Err(format!("alternating updates over {inputs} streams, active {active}, low-rank path {laurel_rank} wide"));
+        }
+        Ok(AltUp { inputs, active, laurel_rank })
     }
 
     fn streams(&self) -> Result<Streams, String> {
