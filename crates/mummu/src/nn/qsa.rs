@@ -467,6 +467,48 @@ mod tests {
         assert!(waited > 5 && sparse > 20, "{waited} steps left keys waiting, {sparse} were sparse");
     }
 
+    /// The mask at every position past the dense limit is the host's, also
+    /// for a state that was copied to another slot (the snapshot a slot
+    /// move takes) and rewound into the sparse range, then written again
+    /// with the same tokens: neither the copy nor the rewind leaves a
+    /// stale pooled block scoring a later row.
+    #[test]
+    fn mask_after_a_slot_move_and_rewind_equals_the_hosts() {
+        let mut rng = Rng(0x51A5_701);
+        let (heads, dim, ratio, top_k) = (2, 8, 4, 8);
+        let ix = indexer(&mut rng, heads, dim, ratio, top_k);
+        assert_eq!(ix.keep(), 11, "dense up to 11 positions, sparse past them");
+        let n = 40;
+        let q = rng.vec(n * heads * dim);
+        let k = rng.vec(n * dim);
+        let row = |st: &mut QsaState, p: usize| {
+            ix.select_host(&q[p * heads * dim..(p + 1) * heads * dim], &k[p * dim..(p + 1) * dim], 1, p, st)
+        };
+        // The host's rows, one continuous pass.
+        let mut host = QsaState::default();
+        let want: Vec<Option<Vec<f32>>> = (0..n).map(|p| row(&mut host, p)).collect();
+        assert!(want[..ix.keep()].iter().all(Option::is_none), "dense rows select nothing");
+        assert!(want[ix.keep()..].iter().all(Option::is_some), "every later row is sparse");
+        // The same pass, copied at 30 (a slot move) and rewound to 17,
+        // inside a block the sparse rows already scored against.
+        let mut moved = QsaState::default();
+        for p in 0..30 {
+            assert_eq!(row(&mut moved, p), want[p], "row {p} before the move");
+        }
+        let mut moved = moved.clone();
+        moved.truncate_tokens(17);
+        assert_eq!(moved.len(dim), 17);
+        for p in 17..n {
+            assert_eq!(row(&mut moved, p), want[p], "row {p} after the move and rewind");
+        }
+        // And rewound below the dense limit, where the fixed mask buffer
+        // carries the causal row: dense again, then sparse as before.
+        moved.truncate_tokens(5);
+        for p in 5..n {
+            assert_eq!(row(&mut moved, p), want[p], "row {p} after rewinding into the dense range");
+        }
+    }
+
     /// Keys kept one at a time through [`QsaIndexer::push_pending`], as a
     /// recorded step leaves them, select what keys read at once do once the
     /// rows turn sparse.

@@ -18,7 +18,8 @@
 //! - a sparse-attention indexer while attention is dense: its key write
 //!   is recorded with its neighbours and the host keeps the key after the
 //!   replay. Once its rows select, the recordings are remade with the
-//!   indexer and the attention behind it left out;
+//!   indexer left out, writing its mask row into a fixed buffer the
+//!   recorded attention behind it reads;
 //! - a per-layer embedding whose table is at home: the row depends on the
 //!   token alone, so it is looked up at the start of the token into a
 //!   fixed buffer and the rest of the node is recorded;
@@ -187,6 +188,14 @@ pub(super) struct Parts {
     /// the start of the token, read by the recording that holds the node.
     rows: Vec<(usize, Arc<Mutex<Tensor<3>>>)>,
     pieces: Vec<Piece>,
+    /// Past an indexer's dense limit: its attention records over the
+    /// fixed mask buffer below instead of the causal mask.
+    sparse: bool,
+    /// One fixed mask buffer `[1, 1, 1, len]` per indexer node, made on
+    /// the first sparse step of this bucket. The plain indexer piece
+    /// writes its row in place; the recorded attention behind it reads
+    /// the same buffer on every replay.
+    masks: Vec<(usize, Arc<Mutex<Tensor<4>>>)>,
     /// The positions' tensors, recorded.
     inputs: Option<(Recording<Vec<StepInputs>>, Arc<StaticSteps>)>,
     parts: Vec<Part>,
@@ -202,8 +211,8 @@ const KEPT: usize = 4;
 #[derive(Default)]
 pub(super) struct Kept {
     parts: Vec<(usize, Parts)>,
-    /// An indexer dropped keys once: the attention behind one cannot be
-    /// recorded over the causal mask.
+    /// An indexer dropped keys once: the attention behind one is recorded
+    /// over its indexer's fixed mask buffer, not the causal mask.
     sparse: bool,
     /// This device records nothing.
     off: bool,
@@ -303,23 +312,20 @@ fn indexer_sparse(g: &Graph, st: &mut GraphStatic) -> bool {
 }
 
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
-    let mut behind_indexer = false;
     g.nodes
         .iter()
         .map(|n| {
             if let Block::Indexer { indexer, .. } = &n.block {
-                behind_indexer = sparse;
                 // While attention is dense the node is its key write
                 // alone, and that records; selection is the host's, and
-                // the recordings are remade for it (`indexer_sparse`).
+                // the recordings are remade for it (`indexer_sparse`):
+                // past the dense limit the indexer stays with the host
+                // and writes its mask row into a fixed buffer (see
+                // `Parts::masks`), so the attention behind it records
+                // either way, over the causal mask while dense and over
+                // that buffer once sparse.
                 let writes = !sparse && n.device.as_ref().unwrap_or(device) == device && indexer.k_proj.weight.val().device() == *device;
                 return if writes { Kind::Recorded } else { Kind::Plain };
-            }
-            let attn = matches!(n.block, Block::Attn { .. });
-            let hold = behind_indexer;
-            behind_indexer &= !attn;
-            if hold {
-                return Kind::Plain;
             }
             if split_rows(n, device).is_some() || g.recordable(n, device) {
                 return Kind::Recorded;
@@ -422,7 +428,8 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
     }
     // The dense recordings hold an indexer's key write alone. Once its
     // rows select, this step runs op by op and the next records the form
-    // with the indexer and the attention behind it left out.
+    // with the indexer left out, writing its mask row into the fixed
+    // buffer the recorded attention behind it reads.
     if !kept.sparse && indexer_sparse(g, st) {
         kept.clear();
         kept.sparse = true;
@@ -470,6 +477,8 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
                     })
                     .collect(),
                 pieces: plan(&kinds(g, &device, kept.sparse)),
+                sparse: kept.sparse,
+                masks: Vec::new(),
                 inputs: None,
                 parts: Vec::new(),
                 bytes: None,
@@ -566,6 +575,16 @@ impl Parts {
             let there = under.with(|_, st| elsewhere(st));
             if there.iter().all(Option::is_none) { Arc::clone(&steps) } else { Arc::new(self.steps(self.inputs.as_ref().expect("recorded above").0.output(), there)) }
         };
+        if self.sparse && self.masks.is_empty() {
+            for (i, n) in g.nodes.iter().enumerate() {
+                if matches!(n.block, Block::Indexer { .. }) {
+                    let nd = n.device.as_ref().unwrap_or(device);
+                    let buf = Tensor::<4>::zeros([1, 1, 1, len], (nd, crate::backend::float_dtype(nd)));
+                    self.masks.push((i, Arc::new(Mutex::new(buf))));
+                }
+            }
+        }
+        let masks = self.masks.clone();
         let mut logits = None;
         for i in 0..self.pieces.len() {
             if i == self.parts.len() {
@@ -606,7 +625,7 @@ impl Parts {
                     let mut slots = slots_of(reads);
                     let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
                     let (out, sparse) = under.with(|g, st| {
-                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None, keys: None, rows: &rows };
+                        let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None, masks: &masks, keys: None, rows: &rows };
                         let out = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
                         let Exec::Static { sparse, .. } = cx else { unreachable!() };
                         (out, sparse)
@@ -614,11 +633,16 @@ impl Parts {
                     if let Some(y) = out {
                         logits = Some(y);
                     }
-                    if sparse.is_some() {
-                        // The rest of this step reads the indexer's mask.
+                    if sparse.is_some() && !self.sparse {
+                        // First sparse mask: the recordings hold the causal
+                        // mask, so the rest of this step reads the indexer's
+                        // mask op by op and the next step records over the
+                        // fixed buffers. Once sparse, the plain indexer has
+                        // written its buffer and the recorded attention
+                        // behind it replays over it.
                         let from = nodes.end;
                         let y = under.with(|g, st| {
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse, keys: None, rows: &rows };
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse, masks: &masks, keys: None, rows: &rows };
                             g.walk_part(&mut cx, device, &mut slots, from..g.nodes.len())
                         });
                         return Ran::Sparse(y.expect("a causal-LM graph ends in a head"));
@@ -705,6 +729,21 @@ impl Parts {
                     let r = g.nodes[n].block.routed().expect("a split node routes");
                     r.pool.bank(r.layer).and_then(|b| b.table().cloned())
                 });
+                // Sparse: an attention in this piece behind an indexer reads
+                // that indexer's fixed mask buffer, which the plain piece
+                // before this one has just written. The buffer handle is
+                // cloned inside the closure, never held by it, so the plain
+                // piece can still write it in place.
+                let preset = self.sparse.then(|| {
+                    let attn = nodes.clone().find(|&n| matches!(g.nodes[n].block, Block::Attn { .. }))?;
+                    let ix = (0..attn).rev().find_map(|j| match &g.nodes[j].block {
+                        Block::Indexer { .. } => Some(Some(j)),
+                        Block::Attn { .. } => Some(None),
+                        _ => None,
+                    })??;
+                    self.masks.iter().find(|(node, _)| *node == ix).map(|(_, buf)| Arc::clone(buf))
+                }).flatten();
+                let masks = self.masks.clone();
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
                 let row_bufs = self.rows.clone();
                 let step = record(
@@ -726,7 +765,8 @@ impl Parts {
                             // place at the start of every token.
                             let rows: Vec<(usize, Tensor<3>)> = row_bufs.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
                             let mut keys = Vec::new();
-                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None, keys: Some(&mut keys), rows: &rows };
+                            let sparse = preset.as_ref().map(|buf| lock(buf).clone());
+                            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse, masks: &masks, keys: Some(&mut keys), rows: &rows };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
                             let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
                             // A value that is a view of a buffer or of another
@@ -758,7 +798,7 @@ impl Parts {
             let mut slots = slots_of(reads);
             let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
             let rows: Vec<(usize, Tensor<3>)> = self.rows.iter().map(|(n, b)| (*n, lock(b).clone())).collect();
-            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None, keys: None, rows: &rows };
+            let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None, masks: &self.masks, keys: None, rows: &rows };
             let _ = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
             let Exec::Static { st, .. } = cx else { unreachable!() };
             st.rewind(mark);
@@ -1000,8 +1040,35 @@ mod tests {
         }
     }
 
+    /// Past the dense limit the indexer stays with the host but the
+    /// attention behind it records over the fixed mask buffer: no plain
+    /// piece holds that attention, so a sparse mask clears nothing.
+    #[test]
+    fn sparse_attention_records_behind_a_plain_indexer() {
+        let device = crate::backend::cpu_device();
+        let g = super::super::toys::Toy::streams().graph(&device);
+        let ks = kinds(&g, &device, true);
+        let pieces = plan(&ks);
+        let mut indexers = 0;
+        for (i, n) in g.nodes.iter().enumerate() {
+            if !matches!(n.block, Block::Indexer { .. }) {
+                continue;
+            }
+            indexers += 1;
+            assert_eq!(ks[i], Plain, "indexer node {i}");
+            let attn = (i + 1..g.nodes.len()).find(|&j| matches!(g.nodes[j].block, Block::Attn { .. })).expect("attention behind the indexer");
+            assert_eq!(ks[attn], Recorded, "attention node {attn} behind indexer {i}");
+            assert!(
+                pieces.iter().all(|p| !matches!(p, Piece::Plain(r) if r.contains(&attn))),
+                "attention {attn} is in no plain piece: {pieces:?}"
+            );
+        }
+        assert!(indexers > 0, "the toy has indexers");
+    }
+
     /// An indexer's key write records with its neighbours while attention
-    /// is dense, and cuts the step once its rows select; a per-layer
+    /// is dense, and cuts the step once its rows select (the attention
+    /// behind it records over the mask buffer); a per-layer
     /// embedding node records either way (its table here, split where the
     /// table is at home).
     #[test]
@@ -1015,9 +1082,10 @@ mod tests {
         for i in at {
             assert_eq!(dense[i], Recorded, "node {i} dense");
             assert_eq!(sparse[i], Plain, "node {i} sparse");
-            // The attention behind it is held out only in the sparse form.
+            // The attention behind it records in the sparse form too,
+            // over the indexer's fixed mask buffer.
             let attn = g.nodes[i..].iter().position(|n| matches!(n.block, Block::Attn { .. })).map(|p| i + p).expect("attention behind the indexer");
-            assert_eq!(sparse[attn], Plain, "attention at {attn} sparse");
+            assert_eq!(sparse[attn], Recorded, "attention at {attn} sparse");
         }
         let g = super::super::toys::Toy::borrowing().graph(&device);
         let at: Vec<usize> = g.nodes.iter().enumerate().filter(|(_, n)| matches!(n.block, Block::LayerRows(_))).map(|(i, _)| i).collect();
