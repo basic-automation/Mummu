@@ -12647,11 +12647,20 @@
 
 #### Caching, streaming and other ways to a faster voice
 
-- [ ] **Audio cache for fixed phrases.** Agreed with the user on 11 December ("do all of the above")
+- [x] **Audio cache for fixed phrases.** Agreed with the user on 11 December ("do all of the above")
   and not built: greetings and other fixed texts are kept as finished audio. It must live in Mummu
   so that every app gains, and Mummu must manage its size and contents itself. Done when a repeated
   phrase returns without synthesis and the cache clears itself when model, voice, speed or settings
-  change.
+  change. (2026-12-29: `Kokoro::synth` keeps finished phrases in the model, bounded at 16 MiB of
+  audio with the least recently replayed going first, and replays a repeat instead of synthesizing
+  it. A phrase is kept under its token ids, the whole voice style row, speed, noise seed and output
+  setting, so changing voice or speed simply does not replay the old audio; the cache lives in one
+  model, so another model starts empty, and it is cleared when the tuned settings switch over
+  (`poll_tune`) or the output stage changes. A tune's sample sentences and the diagnostic hooks
+  neither replay nor are kept, and `synth_timed`/`synth_stream` always synthesize; apps can turn
+  it off with `set_audio_cache`. In memory only, on purpose: what was said is not written to disk,
+  so a restart synthesizes each fixed phrase once more. Tests written, not run: replay without a
+  second synthesis, changed voice/speed/seed/setting not replaying, the byte bound and recency.)
 - [ ] **Front-end cache per word or phrase.** Keep durations, pitch and style for text already seen
   and run only the vocoder on new combinations. The front end was 3 to 7 s a sentence on the 10a
   when this was proposed, before tuning; measure its share again first. Reusing pitch or vocoder
