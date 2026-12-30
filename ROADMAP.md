@@ -12482,6 +12482,8 @@
   load, even if all weights would fit and the step could be recorded whole. The size itself comes
   down again since #200; whether the plan leaves it out when everything is on the card was not
   verified. Test: a toy where weights and reserve fit but the extra size does not must still be
+  placed whole.
+- [x] **Misleading placement messages.** "Not timed (no room)" is also printed for trunk parts,
   placed whole. Done 29 Dec 2026: it did not leave it out — `reserved` always added the saved
   size, so the room for weights shrank by it on every load. Now that size is owed room only
   where every weight does not fit beside the guard, what is about to be taken, and the requests'
@@ -12497,7 +12499,12 @@
   failure path already sends experts home and learns a larger reserve.
 - [ ] **Misleading placement messages.** "Not timed (no room)" is also printed for trunk parts,
   where it is wrong, and a part can be priced at the floor of 0.015 ms. Both noted on 24 Dec 2026
-  while repairing prices.
+  while repairing prices. (2026-12-29: a part class no longer claims an in-part leg, an untimed
+  leg says only "not timed" with no invented reason, and an untimed home leg is not 0.000 ms. The
+  floor was the crossing into the card that a part's timed span includes — its entering slots are
+  the host's — charged again by the chain solver where the plan cuts; a part's card price is now
+  net of one crossing, and saved rates move to v13 (v12 is another change's, landing first) so
+  floor prices are not read back. Test written, not run; that a small part now prices below 0.015 ms on a real card is release testing.)
 - [ ] **Land or drop the rest of `claude/ws-u7-s2-pool`.** Its main fix came in with #163. Only a
   change in `disk.rs` is left, so that every node of a GGUF file names its device. Last touched 22
   Dec 2026, not in main. Check whether `real_split_blocks` still needs it.
