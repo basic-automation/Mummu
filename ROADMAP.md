@@ -15276,9 +15276,19 @@
   took 2.5 s against 9.6 s. Gemma 4 E2B resumes correctly (2e-8) but slower, 118 to 123 against 44
   to 45 ms. Next: find which layer depends on the cut, and judge by questions rather than KL.
 - [ ] **Ideas from Strata not built or not checked.**
-  - [ ] **Lend unused chat memory to the expert cache.** Every GB holds several hundred experts. The
+  - [x] **Lend unused chat memory to the expert cache.** Every GB holds several hundred experts. The
     mechanism was built on 11 December (`claude/unify-specdec`) but nothing turned it on; prompts
     lend the other way since #228 and #230. Check whether anything on main still offers it.
+    *29 Dec 2026: nothing on main offered it — the reserve never fell below the 4,096-token idle
+    context, however short recent chats were. It now follows the longest of the last eight
+    requests once that many are known (`reserve_ctx`), floored by what those prompts were seen to
+    take rather than a longer context's measurement (`seen_floor`), and the settled-room readings
+    are restated for the smaller reserve so experts may fill the lent room at once, still only
+    where the move repays its uploads. A longer chat takes the room back before it runs
+    (`before_request`, and `make_room` inside a forward past a lent reserve at any length), and
+    its context stands in the last eight until shorter ones push it out, so alternating traffic
+    does not lend. Unmeasured until release testing: how much of the lent room experts actually
+    fill on a 35B in short chats, and what reclaiming it costs the first long chat after them.*
   - [ ] **8-bit keys and values on the 35B.** Strata stores 10,560 bytes a token against 20,480 in
     f16 (KL 0.0070 by its own test; 0.0080 for fp8, 0.0101 and 0.0113 for smaller mixes), which
     saves card memory, not time, at short lengths.

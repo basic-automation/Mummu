@@ -21,6 +21,9 @@
 //!   when the card has less room than they take.
 //! - [`before_request`] makes room for a request longer than the reserve
 //!   covers; [`make_room`] does so for experts alone, inside a forward.
+//!   The reserve itself follows the last requests ([`reserve_ctx`]): chat
+//!   memory none of them used is lent to the experts, and a longer chat
+//!   takes it back through those two.
 //! - [`limit`] gives the whole card back (another program needs it) and takes
 //!   it again; [`pressed`] says how much slower each side runs because of
 //!   other programs; [`out_of_memory`] has the next load keep more room.
@@ -71,7 +74,8 @@ use crate::nn::fresh::{self, Heat, Price, Swap};
 use crate::nn::residency::Sent;
 use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, Problem, RACED, Rates, Row, Usage};
 
-/// Context the idle reserve covers; a longer request makes its own room.
+/// Context the idle reserve covers until the last requests say less
+/// ([`reserve_ctx`]); a longer request makes its own room.
 pub const IDLE_CTX: usize = 4096;
 
 /// The widest prompt piece beside weights that did not all fit. What a graph
@@ -185,6 +189,10 @@ pub struct State {
     clean: usize,
     /// Contexts of the last requests.
     contexts: VecDeque<usize>,
+    /// What the allocator held beside the weights after the last prompts
+    /// ([`note_request`]): the floor of a reserve lent down to short chats
+    /// ([`seen_floor`]).
+    helds: VecDeque<u64>,
     /// How many times slower the host and the card run ([`pressed`]).
     slow: [f64; 2],
     /// The card's room as [`idle`] saw it, over [`SETTLED`].
@@ -462,6 +470,11 @@ impl State {
     fn reserved(&self) -> u64 {
         let recorded = if self.hosted() { self.recorded } else { card_without_kept().map_or(self.recorded, |(total, free)| self.recorded_owed(total, free, self.used_since(free))) };
         self.reserve + self.extra + recorded
+    }
+
+    /// [`seen_floor`] with what this graph was seen to take.
+    fn seen_floor(&self, ctx: usize) -> u64 {
+        seen_floor(self.seen, &self.contexts, &self.helds, ctx)
     }
 
     /// The card holds what the plan says: what it has beside that from here
@@ -1606,6 +1619,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         extra: read(&extra_key(id, device)).unwrap_or(0).max(read(&extra_floor_key(id, device)).unwrap_or(0)),
         clean: 0,
         contexts: VecDeque::new(),
+        helds: VecDeque::new(),
         slow: [1.0; 2],
         rooms: VecDeque::new(),
         seen,
@@ -1667,7 +1681,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         // and the weights get the difference.
         let before = st.reserve;
         (st.piece, st.wide) = (PIECE, PIECE);
-        st.reserve = reserve(g, st.ctx, st.piece, &st.device, st.seen.bytes).min(before);
+        st.reserve = reserve(g, st.ctx, st.piece, &st.device, st.seen_floor(st.ctx)).min(before);
         room = (room + before - st.reserve).min(st.most);
         all = st.problem(&rows, &[room]).all();
         if all.is_none() {
@@ -1886,6 +1900,31 @@ fn reserve(g: &Graph, ctx: usize, piece: usize, device: &Device, seen: u64) -> u
     (g.static_bytes(1, ctx, device) + transients + pages(device)).max(seen)
 }
 
+/// The context the reserve is made for, from the last requests' contexts:
+/// their longest once [`RECENT`] of them are known, so chat memory none of
+/// them used is lent to the experts (every GB of it holds several hundred;
+/// short chats on a 35B used 467 MiB beside the weights of a reserve of
+/// about 2,217 MiB). Before that many, [`IDLE_CTX`] at least: one short
+/// chat is no evidence the next is short, and lending then reclaiming
+/// would move experts for nothing. Never less than a prompt piece of
+/// state beside its transients. A longer chat takes the room back before
+/// it runs ([`before_request`], [`make_room`]), and its context stands in
+/// the last [`RECENT`] until shorter ones push it out, so alternating
+/// traffic does not lend.
+fn reserve_ctx(contexts: &VecDeque<usize>) -> usize {
+    let recent = contexts.iter().copied().max().unwrap_or(0);
+    if contexts.len() >= RECENT { recent.max(PIECE) } else { recent.max(IDLE_CTX) }
+}
+
+/// What a reserve for `ctx` keeps at least, from what requests were seen
+/// to take. A measurement at a longer context is no evidence about the
+/// short chats the reserve is lent down to ([`reserve_ctx`]), so there the
+/// last prompts' own measurements floor it; anywhere else the saved one
+/// does, as before.
+fn seen_floor(seen: Seen, contexts: &VecDeque<usize>, helds: &VecDeque<u64>, ctx: usize) -> u64 {
+    if reserve_ctx(contexts) < IDLE_CTX && ctx <= reserve_ctx(contexts) { helds.iter().copied().max().unwrap_or(0) } else { seen.bytes }
+}
+
 /// One page of every size `device`'s allocator hands out. It takes memory
 /// from the driver a page at a time, a small tensor's as well: a request of
 /// any size may open one more of each.
@@ -1935,12 +1974,20 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     if crate::trace::on("place") {
         eprintln!("[place] {ctx} tokens: allocator {} MiB beside the weights, reserve {} MiB, {:?}", held >> 20, st.reserve >> 20, st.device.memory_pool_usage());
     }
+    st.helds.push_back(held);
+    if st.helds.len() > RECENT {
+        st.helds.pop_front();
+    }
     let seen = st.seen.after(held, ctx, card().map(|c| c.0));
     if seen != st.seen {
-        // Less is for the next load: what this one holds is laid out already.
-        st.reserve = st.reserve.max(seen.bytes);
         st.seen = seen;
         write(&seen_key(&st.id, &st.device, st.piece), &seen);
+        // Less is for the next load: what this one holds is laid out already.
+        st.reserve = st.reserve.max(st.seen_floor(st.ctx));
+    } else if reserve_ctx(&st.contexts) < IDLE_CTX {
+        // Lent down to short chats: what they were just seen to take is
+        // the floor, and it may have grown past the lent reserve.
+        st.reserve = st.reserve.max(st.seen_floor(st.ctx));
     }
 }
 
@@ -2525,6 +2572,15 @@ pub fn idle(g: &mut Graph) -> bool {
     due(g) && after_request(g)
 }
 
+/// Room readings restated for a reserve that changed from `before` to
+/// `now`: the room weights may take moves by the difference, whatever
+/// other programs did stays as read.
+fn rooms_follow(rooms: &mut VecDeque<(Instant, u64)>, before: u64, now: u64) {
+    for (_, room) in rooms.iter_mut() {
+        *room = room.saturating_add(before.saturating_sub(now)).saturating_sub(now.saturating_sub(before));
+    }
+}
+
 /// The look of [`idle`] alone: is there anything to follow? Touches no
 /// device.
 pub fn due(g: &mut Graph) -> bool {
@@ -2561,15 +2617,25 @@ pub fn due(g: &mut Graph) -> bool {
         }
         let room_back = st.settled_room().unwrap_or(0);
         let tokens = st.usage.tokens.iter().copied().fold(0.0, f64::max);
-        let due = st.held_bytes() > room || room_back.abs_diff(st.looked.0) > total / GUARD_SHARE || (tokens - st.looked.1).abs() > plan::HALF_LIFE / 16.0;
+        // Long requests are over once a few shorter ones came after: what
+        // they needed is not reserved on, and chat memory no recent chat
+        // used is lent to the experts ([`reserve_ctx`]).
+        let ctx = reserve_ctx(&st.contexts);
+        let due = st.held_bytes() > room || room_back.abs_diff(st.looked.0) > total / GUARD_SHARE || (tokens - st.looked.1).abs() > plan::HALF_LIFE / 16.0 || st.ctx > ctx;
         if due {
             st.looked = (room_back, tokens);
-            // Long requests are over once a few shorter ones came after: what
-            // they needed is not reserved on.
-            let ctx = st.contexts.iter().copied().fold(IDLE_CTX, usize::max);
             if st.ctx > ctx {
+                let (was, before) = (st.ctx, st.reserve);
                 st.ctx = ctx;
-                st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen.bytes);
+                st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen_floor(ctx));
+                // The room readings were made under the old reserve; in
+                // terms of the new one they say the same about other
+                // programs, so the lent room need not last [`SETTLED`]
+                // before experts may fill it.
+                rooms_follow(&mut st.rooms, before, st.reserve);
+                if was >= IDLE_CTX && ctx < IDLE_CTX && before > st.reserve {
+                    eprintln!("[mummu] placement: recent chats are short, chat memory is lent to the weights (reserve {} MiB for {ctx} tokens)", st.reserve >> 20);
+                }
             }
         }
         due
@@ -2627,7 +2693,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
 
 fn grow(g: &Graph, st: &mut State, ctx: usize) {
     if ctx > st.ctx && !st.hosted() {
-        st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen.bytes);
+        st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen_floor(ctx));
         st.ctx = ctx;
     }
 }
@@ -2641,7 +2707,7 @@ fn whole(st: &State) -> bool {
 /// such requests were seen to take.
 fn reserve_for(g: &Graph, st: &State, piece: usize) -> (u64, Seen) {
     let seen = read::<Seen>(&seen_key(&st.id, &st.device, piece)).unwrap_or_default();
-    (reserve(g, st.ctx, piece, &st.device, seen.bytes), seen)
+    (reserve(g, st.ctx, piece, &st.device, seen_floor(seen, &st.contexts, &st.helds, st.ctx)), seen)
 }
 
 /// Read prompts in the widest pieces up to auto's pick whose reserve fits
@@ -2702,17 +2768,26 @@ pub(crate) fn fed(g: &Graph) -> Option<usize> {
     lock(g).as_ref().map(|s| s.wide)
 }
 
+/// Does a context of `ctx` tokens go past what the reserve for `reserved`
+/// tokens covers, so experts holding lent chat memory go home for it?
+/// Past [`IDLE_CTX`] as before, and past a reserve lent down to short
+/// chats ([`reserve_ctx`]) at any length.
+fn past_reserve(ctx: usize, reserved: usize) -> bool {
+    ctx > reserved.min(IDLE_CTX)
+}
+
 /// [`before_request`] from inside a forward, where only experts can move:
 /// the trunk's state for this request is on its devices already.
 pub(super) fn make_room(g: &Graph, ctx: usize) {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return };
+    let past = past_reserve(ctx, st.ctx);
     grow(g, st, ctx);
     fit_piece(g, st, false);
     if st.racing.is_none() && drop_kept(st, true, |st| too_full(st, true)) {
         eprintln!("[mummu] placement: a {ctx}-token context needs the room, kept prompts were dropped");
     }
-    let Some(pool) = pool_of(g).filter(|_| ctx > IDLE_CTX) else { return };
+    let Some(pool) = pool_of(g).filter(|_| past) else { return };
     let Some(room) = st.room().filter(|r| st.held_bytes() > *r) else { return };
     let need = st.held_bytes() - room;
     land(&pool, st, &[]);
@@ -3267,6 +3342,55 @@ mod tests {
         assert_eq!(only_kv.static_bytes(1, 4096, &host), 2 * only_kv.static_bytes(1, 2048, &host));
     }
 
+    /// Chat memory no recent chat used is lent: the reserve follows the
+    /// longest of the last requests once enough are known, a measurement
+    /// at a longer context does not floor it there, and the room readings
+    /// follow the reserve so the lent room can fill at once.
+    #[test]
+    fn the_reserve_lends_what_recent_chats_do_not_use() {
+        let short: VecDeque<usize> = [151; RECENT].into();
+        assert_eq!(reserve_ctx(&short), PIECE, "short chats lend down to a piece");
+        assert_eq!(reserve_ctx(&short.iter().copied().take(RECENT - 1).collect()), IDLE_CTX, "one short chat short of evidence lends nothing");
+        let mut mixed = short.clone();
+        mixed[0] = 3000;
+        assert_eq!(reserve_ctx(&mixed), 3000, "the longest recent chat is what is kept");
+        mixed[0] = 20_000;
+        assert_eq!(reserve_ctx(&mixed), 20_000);
+        assert_eq!(reserve_ctx(&VecDeque::new()), IDLE_CTX);
+        // A long measurement floors a long reserve, not a lent one; there
+        // the last prompts' own measurements do.
+        let seen = Seen { bytes: 2 << 30, ctx: IDLE_CTX };
+        let helds: VecDeque<u64> = [467 << 20; RECENT].into();
+        assert_eq!(seen_floor(seen, &short, &helds, PIECE), 467 << 20);
+        assert_eq!(seen_floor(seen, &short, &helds, IDLE_CTX), seen.bytes, "a longer chat takes the room back at the old floor");
+        assert_eq!(seen_floor(seen, &mixed, &helds, 20_000), seen.bytes);
+        // And the lent reserve really is smaller, by the chat memory and
+        // transients of the tokens nobody used.
+        let host = crate::backend::cpu_device();
+        let g = hybrid();
+        let lent = reserve(&g, reserve_ctx(&short), PIECE, &host, seen_floor(seen, &short, &helds, PIECE));
+        assert!(lent < reserve(&g, IDLE_CTX, PIECE, &host, seen.bytes));
+        // Readings restated: a reserve that fell by 3 leaves every room 3
+        // larger, and growing it back undoes that.
+        let mut rooms: VecDeque<(Instant, u64)> = [(Instant::now(), 10), (Instant::now(), 4)].into();
+        rooms_follow(&mut rooms, 8, 5);
+        assert_eq!(rooms.iter().map(|r| r.1).collect::<Vec<_>>(), [13, 7]);
+        rooms_follow(&mut rooms, 5, 8);
+        assert_eq!(rooms.iter().map(|r| r.1).collect::<Vec<_>>(), [10, 4]);
+    }
+
+    /// A chat longer than the lent reserve takes its room back inside a
+    /// forward too, not only past the idle context.
+    #[test]
+    fn a_longer_chat_takes_the_lent_room_back() {
+        assert!(!past_reserve(PIECE, PIECE), "the chats it was lent for keep it");
+        assert!(past_reserve(3000, PIECE), "past a lent reserve, though short of the idle context");
+        assert!(!past_reserve(3000, IDLE_CTX), "covered by the idle reserve, as before");
+        assert!(past_reserve(IDLE_CTX + 1, IDLE_CTX));
+        assert!(past_reserve(8192, 16_384), "past the idle context, as before");
+        assert!(!past_reserve(16_384, 16_384));
+    }
+
     /// A longer context leaves fewer experts on the card before the prompt
     /// starts: its reserve is larger, so the room the weights may take —
     /// the card less that reserve, as [`State::room`] prices it — is
@@ -3421,6 +3545,7 @@ mod tests {
             extra_floor: 0,
             clean: 0,
             contexts: VecDeque::new(),
+            helds: VecDeque::new(),
             slow,
             rooms: VecDeque::new(),
             seen: Seen::default(),
