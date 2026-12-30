@@ -419,18 +419,49 @@ impl State {
             .collect()
     }
 
+    /// Every weight's bytes on the card, at the least level a plan may
+    /// choose for each: what placing the model whole takes.
+    fn whole_bytes(&self) -> u64 {
+        self.rows.iter().map(|r| r.bytes()).fold(0u64, u64::saturating_add)
+    }
+
+    /// What has gone from the card since the plan settled: requests' memory,
+    /// already in the reserve.
+    fn used_since(&self, free: u64) -> u64 {
+        if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) }
+    }
+
+    /// The recorded step's bytes still to keep free beside the weights.
+    /// None where every weight fits beside the guard, what is about to be
+    /// taken, and the requests' reserve: that size is what a step recorded
+    /// in parts took, and reserving it there split a model that fits whole
+    /// for a recording the whole model does not make in parts. Where the
+    /// model does not fit whole, the split step's recording keeps its room.
+    /// Judged on the room as it settled (`used_since` put back), so a
+    /// recording or a request taking its reserve does not by itself make
+    /// the whole model stop fitting.
+    fn recorded_owed(&self, total: u64, free: u64, used_since: u64) -> u64 {
+        let room_without = (free + self.held_bytes() + used_since).saturating_sub(total / GUARD_SHARE + self.beside + self.reserve + self.extra);
+        if self.whole_bytes() <= room_without { 0 } else { self.recorded }
+    }
+
     /// Bytes that have to stay free beside the weights now: the guard, and
     /// what requests have not taken of their reserve yet.
     fn keep_free(&self) -> Option<u64> {
         let (total, free) = card_without_kept()?;
-        let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
-        Some(total / GUARD_SHARE + self.beside + self.reserved().saturating_sub(used_since))
+        Some(self.keep_free_for(total, free, self.used_since(free)))
+    }
+
+    /// [`Self::keep_free`] for a card of `total` with `free` bytes free.
+    fn keep_free_for(&self, total: u64, free: u64, used_since: u64) -> u64 {
+        total / GUARD_SHARE + self.beside + (self.reserve + self.extra + self.recorded_owed(total, free, used_since)).saturating_sub(used_since)
     }
 
     /// Bytes requests may need beside the weights, a recorded decode step
-    /// included.
+    /// included where one is still owed room ([`Self::recorded_owed`]).
     fn reserved(&self) -> u64 {
-        self.reserve + self.extra + self.recorded
+        let recorded = if self.hosted() { self.recorded } else { card_without_kept().map_or(self.recorded, |(total, free)| self.recorded_owed(total, free, self.used_since(free))) };
+        self.reserve + self.extra + recorded
     }
 
     /// The card holds what the plan says: what it has beside that from here
@@ -1618,6 +1649,17 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         st.reserve = reserve(g, st.ctx, st.piece, &st.device, st.seen.bytes).min(before);
         room = (room + before - st.reserve).min(st.most);
         all = st.problem(&rows, &[room]).all();
+        if all.is_none() {
+            // `room` was made beside the wider reserve, recorded step and
+            // all. Beside the narrower one the whole model may fit with no
+            // room owed that step ([`State::recorded_owed`]): give it that
+            // room back, never more than the card has now, and only for
+            // placing everything.
+            let room_whole = (room + st.recorded).min(st.most).min(st.room().unwrap_or(room));
+            if room_whole > room && let Some(p) = st.problem(&rows, &[room_whole]).all() {
+                (room, all) = (room_whole, Some(p));
+            }
+        }
     }
     let plan = match all {
         Some(p) => p,
@@ -3378,6 +3420,42 @@ mod tests {
         assert_eq!(on([4.0, 4.0], 4), 4, "both alike");
         assert_eq!(on([7.0, 1.0], 0), 0, "a card given away");
         assert_eq!(on([7.0, 1.0], 2), 2);
+    }
+
+    /// A model whose weights and reserve fit, but whose recorded step's
+    /// saved size does not fit beside them, is still placed whole: that
+    /// size is what a step recorded in parts took, and reserving it split
+    /// the model for a recording the whole model does not make in parts.
+    /// Where the weights do not fit beside the reserve, the split step's
+    /// recording keeps its room.
+    #[test]
+    fn a_model_that_fits_beside_the_reserve_is_placed_whole() {
+        let gib = |n: u64| n << 30;
+        let total = gib(6);
+        let mut st = state([1.0; 2]);
+        (st.reserve, st.recorded) = (gib(1), gib(1));
+        assert_eq!(st.whole_bytes(), gib(4), "four parts of 1 GiB");
+        // Weights, reserve and guard fit in 6 GiB; the recorded size on top
+        // of them does not.
+        assert!(st.whole_bytes() + st.reserve + total / GUARD_SHARE <= total);
+        assert!(st.whole_bytes() + st.reserve + st.recorded + total / GUARD_SHARE > total);
+        let room = total - st.keep_free_for(total, total, 0);
+        assert!(room >= st.whole_bytes() && room < st.whole_bytes() + st.recorded, "{room} bytes for the weights");
+        let rows = st.items();
+        let plan = st.problem(&rows, &[room]).all().expect("placed whole");
+        assert_eq!(plan.whole(&rows), rows.len(), "every part on the card");
+        // A recording since made, taking its saved size out of the reserve,
+        // does not make the whole model stop fitting.
+        st.held = vec![Some((0, vec![0])); 4];
+        let free = total - st.whole_bytes() - st.recorded;
+        assert_eq!(st.keep_free_for(total, free, st.recorded), total / GUARD_SHARE, "only the guard is still owed");
+        // Weights that do not fit beside the reserve: the recorded size is
+        // kept free for the split step, as before.
+        st.held = vec![None; 4];
+        st.reserve = gib(2);
+        let room = total - st.keep_free_for(total, total, 0);
+        assert_eq!(room, total - total / GUARD_SHARE - gib(3), "reserve and recorded step both kept");
+        assert!(st.problem(&rows, &[room]).all().is_none(), "it does not fit whole");
     }
 
     /// Weights arrive in the least room the card had lately, not in the
