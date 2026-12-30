@@ -224,6 +224,11 @@ impl crate::auto::QuantSite for MoeLayer<Conv> {
         self.rebuild();
         Ok(())
     }
+    fn quantise_packed(&mut self, amax: Option<Vec<f32>>, key: Option<&str>) -> Result<(), String> {
+        self.dense.quantise_packed(amax, key)?;
+        self.rebuild();
+        Ok(())
+    }
     fn calibration(&self) -> Option<Vec<f32>> {
         self.dense.calibration()
     }
