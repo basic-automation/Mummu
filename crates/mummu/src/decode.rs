@@ -949,6 +949,63 @@ fn emit(
     Emit::Go
 }
 
+/// One ordinary (unrecorded) forward, protected as the recorded step is
+/// (#239): the device is asked before anything is picked from what it says
+/// — a failed allocation reports nothing by itself — and when the card had
+/// no memory for it, the cache goes, room is freed beside the weights
+/// ([`CausalLm::make_room_after_failure`](crate::models::CausalLm::make_room_after_failure)),
+/// `rebuild` (every token the cache held before this forward) is read
+/// again and the forward runs once more, up to `TRIES` times in all. No
+/// token is lost or repeated: nothing is emitted from a forward that did
+/// not land, and the retry sees the same history. The price is the wait
+/// for the device a token, which the recorded step already pays; several
+/// chats at once share that wait, as they share the card.
+///
+/// # Panics
+/// With the forward's own failure when it is not a missing allocation, or
+/// when no try lands.
+pub(crate) fn secured<M: crate::models::CausalLm + ?Sized, R>(
+    model: &M,
+    device: &burn::tensor::Device,
+    cache: &mut M::Cache,
+    rebuild: &[u32],
+    mut f: impl FnMut(&mut M::Cache) -> R,
+) -> R {
+    use crate::onboard::place::{TRIES, attempt, short_of_memory};
+    let mut left = TRIES;
+    loop {
+        left -= 1;
+        let e = match attempt(device, || f(cache)) {
+            Ok(r) => return r,
+            Err(e) => e,
+        };
+        assert!(left > 0 && short_of_memory(&e), "{e}");
+        *cache = model.new_cache();
+        let sent = model.make_room_after_failure();
+        crate::backend::return_memory(device);
+        crate::capture::say_again(1, sent, &e);
+        // Read the chat again in the pieces a prompt is read in; a failure
+        // here is the next try's to answer, so it is asked about the same
+        // way and counted against the same tries.
+        let mut at = 0;
+        while at < rebuild.len() {
+            let end = at.saturating_add(prefill_chunk_len()).min(rebuild.len());
+            let ids = &rebuild[at..end];
+            if let Err(e) = attempt(device, || model.forward_advance(ids, at, cache, device)) {
+                assert!(left > 1 && short_of_memory(&e), "{e}");
+                left -= 1;
+                *cache = model.new_cache();
+                let sent = model.make_room_after_failure();
+                crate::backend::return_memory(device);
+                crate::capture::say_again(1, sent, &e);
+                at = 0;
+                continue;
+            }
+            at = end;
+        }
+    }
+}
+
 /// The persisted-tune key for speculating on `M`: model type, vocabulary,
 /// device and machine.
 pub fn spec_key<M: crate::models::CausalLm + ?Sized>(model: &M, vocab: usize, device: &burn::tensor::Device) -> String {
@@ -1142,9 +1199,9 @@ where
             let ids = &prompt_ids[done..end];
             if end == prompt_ids.len() {
                 let _best = BestOnly::carry(best);
-                last = Some(model.forward(ids, done, &mut cache, device));
+                last = Some(secured(model, device, &mut cache, &prompt_ids[..done], |cache| model.forward(ids, done, cache, device)));
             } else {
-                model.forward_advance(ids, done, &mut cache, device);
+                secured(model, device, &mut cache, &prompt_ids[..done], |cache| model.forward_advance(ids, done, cache, device));
             }
             feed(model, &cache, &mut mtp, done, end - done);
             done = end;
@@ -1294,7 +1351,7 @@ where
             let logits = {
                 let _s = crate::prof::scope("step");
                 let _best = BestOnly::carry(best);
-                model.forward(&pending, past, &mut cache, device)
+                secured(model, device, &mut cache, &history[..past], |cache| model.forward(&pending, past, cache, device))
             };
             feed(model, &cache, &mut mtp, past, pending.len());
             past += pending.len();
@@ -1320,7 +1377,7 @@ where
         // draft's row alone and on the rest only when that draft is kept.
         let hidden = if lazy_head {
             let _s = crate::prof::scope("verify");
-            model.forward_rows_hidden(&ids, past, &mut cache, device)
+            secured(model, device, &mut cache, &history[..past], |cache| model.forward_rows_hidden(&ids, past, cache, device))
         } else {
             None
         };
@@ -1388,7 +1445,7 @@ where
         let rows = {
             let _s = crate::prof::scope("verify");
             let _best = BestOnly::carry(best_of_rows);
-            model.forward_rows(&ids, past, &mut cache, device)
+            secured(model, device, &mut cache, &history[..past], |cache| model.forward_rows(&ids, past, cache, device))
         };
         if rows.dims()[0] != ids.len() {
             // This model's head does not go through `logit_rows`: rewind
@@ -1398,7 +1455,7 @@ where
                 Some(s) => cache = s,
                 None => cache.truncate_to(past),
             }
-            let logits = model.forward(&pending, past, &mut cache, device);
+            let logits = secured(model, device, &mut cache, &history[..past], |cache| model.forward(&pending, past, cache, device));
             feed(model, &cache, &mut mtp, past, pending.len());
             past += pending.len();
             pending.clear();
@@ -2295,6 +2352,81 @@ mod tests {
         .unwrap();
         assert_eq!(out.ids, vec![2], "one token, then EOS never emitted");
         assert_eq!(out.finish, Finish::Eos);
+    }
+
+    /// A toy whose cache is the tokens fed and whose next token is the last
+    /// fed plus one; it can be told to find no room on one forward.
+    struct Roomless {
+        fail_at: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+        freed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::models::CausalLm for Roomless {
+        type Cache = Vec<u32>;
+
+        fn new_cache(&self) -> Vec<u32> {
+            Vec::new()
+        }
+
+        fn forward(&self, new_ids: &[u32], past: usize, cache: &mut Vec<u32>, device: &burn::tensor::Device) -> Tensor<2> {
+            use std::sync::atomic::Ordering::SeqCst;
+            assert_eq!(cache.len(), past, "the cache holds exactly the tokens before this forward");
+            if self.calls.fetch_add(1, SeqCst) + 1 == self.fail_at.load(SeqCst) {
+                // Half-fed, then the allocation that was not there.
+                cache.extend_from_slice(&new_ids[..new_ids.len() / 2]);
+                panic!("failed to reserve 8 bytes of device memory: out of device memory allocating 8 bytes");
+            }
+            cache.extend_from_slice(new_ids);
+            let peak = usize::try_from(cache.last().copied().unwrap_or(0) + 1).unwrap() % 8;
+            let mut v = vec![0.0f32; 8];
+            v[peak] = 9.0;
+            Tensor::<1>::from_floats(v.as_slice(), device).reshape([1, 8])
+        }
+
+        fn is_eos(&self, _id: u32) -> bool {
+            false
+        }
+
+        fn make_room_after_failure(&self) -> bool {
+            self.freed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    impl crate::spec::SpecCache for Vec<u32> {
+        fn can_truncate(&self) -> bool {
+            true
+        }
+        fn truncate_to(&mut self, len: usize) {
+            self.truncate(len);
+        }
+        fn snapshot(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_step_that_finds_no_room_reads_the_chat_again() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let device = crate::backend::cpu_device();
+        let run = |fail_at: usize| {
+            let m = Roomless { fail_at: fail_at.into(), calls: 0.into(), freed: 0.into() };
+            let device = device.clone();
+            async move {
+                let out = speculative_loop(&m, &[1, 2], 5, &SamplerOptions::greedy(), &device, |_| ControlFlow::Continue(()), crate::spec::Mode::Off).await.unwrap();
+                (out.ids, m.freed.load(SeqCst))
+            }
+        };
+        let (want, freed) = run(0).await;
+        assert_eq!(freed, 0);
+        // Fail the prefill, then a decode step: the same words either way,
+        // none lost or repeated, and room was freed for the retry.
+        for fail_at in [1, 3] {
+            let (ids, freed) = run(fail_at).await;
+            assert_eq!(ids, want, "fail_at {fail_at}");
+            assert_eq!(freed, 1, "fail_at {fail_at}");
+        }
     }
 
     #[tokio::test]
