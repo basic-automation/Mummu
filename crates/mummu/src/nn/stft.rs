@@ -14,7 +14,7 @@
 
 use std::f32::consts::PI;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 
 /// An STFT of one window size, hop and window.
 pub struct Stft {
@@ -93,6 +93,57 @@ impl Stft {
         let edge = im.clone().abs().lower_equal(mag.clone().mul_scalar(1e-4)).bool_and(re.clone().lower_elem(0.0));
         let phase = im.atan2(re).mask_fill(edge, PI);
         (mag, phase)
+    }
+
+    /// Power spectrum `|X|²` of host samples `x` (reflect-padded as
+    /// [`Self::forward`]): `[1, bins, frames]`, for a front end that reads
+    /// power only (a mel filterbank) and never phase.
+    ///
+    /// # Panics
+    /// `x` is not longer than `n_fft / 2`.
+    #[must_use]
+    pub fn power(&self, x: &[f32], device: &Device) -> Tensor<3> {
+        let (pad, l) = (self.n_fft / 2, x.len());
+        assert!(l > pad, "stft: {l} samples, reflect pad {pad}");
+        let mut padded = Vec::with_capacity(l + 2 * pad);
+        padded.extend((1..=pad).rev().map(|i| x[i]));
+        padded.extend_from_slice(x);
+        padded.extend((0..pad).map(|i| x[l - 2 - i]));
+        let src = Tensor::<1>::from_data(TensorData::new(padded, [l + 2 * pad]), (device, crate::backend::float_dtype(device)));
+        self.power_padded(src)
+    }
+
+    /// Power spectrum of samples already a tensor (reflect-padded here):
+    /// `[1, bins, frames]`. Differentiable in `x`, for a front end inside a
+    /// training graph.
+    ///
+    /// # Panics
+    /// `x` is not longer than `n_fft / 2`.
+    #[must_use]
+    pub fn power_tensor(&self, x: Tensor<1>) -> Tensor<3> {
+        let (pad, l) = (self.n_fft / 2, x.dims()[0]);
+        assert!(l > pad, "stft: {l} samples, reflect pad {pad}");
+        let idx: Vec<i32> = (1..=pad).rev().chain(0..l).chain((0..pad).map(|i| l - 2 - i)).map(|i| i as i32).collect();
+        let m = idx.len();
+        let src = x.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &x.device()));
+        self.power_padded(src)
+    }
+
+    /// Power of reflect-padded samples, as one frame matrix times the
+    /// basis: `[frames, n_fft] · [n_fft, 2·bins]`. Not the conv path
+    /// [`Self::forward`] takes — that repeats the input once per bin,
+    /// which at a recogniser's window (400, hop 160, 30 s) is some 770 MB
+    /// of copies for a 402×3001 answer.
+    fn power_padded(&self, padded: Tensor<1>) -> Tensor<3> {
+        let (l, bins) = (padded.dims()[0], self.bins());
+        let frames = (l - self.n_fft) / self.hop + 1;
+        let idx: Vec<i32> = (0..frames).flat_map(|f| (0..self.n_fft).map(move |i| (f * self.hop + i) as i32)).collect();
+        let m = idx.len();
+        let rows = padded.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &padded.device())).reshape([frames, self.n_fft]);
+        let spec = rows.matmul(self.fwd.clone().reshape([2 * bins, self.n_fft]).transpose());
+        let re = spec.clone().slice([0..frames, 0..bins]);
+        let im = spec.slice([0..frames, bins..2 * bins]);
+        (re.clone() * re + im.clone() * im).transpose().unsqueeze::<3>()
     }
 
     /// Synthesis from `(magnitude, phase)` (`[1, bins, frames]`):
