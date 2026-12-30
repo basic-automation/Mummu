@@ -1005,7 +1005,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                     if let Ok(s) = timed {
                         let of_class = timed_parts.entry(class).or_default();
                         of_class.push(s);
-                        rates[class].full_s = median(of_class.clone());
+                        rates[class].full_s = part_card_s(median(of_class.clone()), st.cross_s);
                     }
                 }
             }
@@ -1198,7 +1198,10 @@ fn use_key(id: &str) -> String {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v12-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    // v13 (v12 is another change's, landing first): a part's card price no
+    // longer carries the crossing its timing included (see `part_card_s`),
+    // so earlier prices are not read back.
+    format!("place-rates-v13-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1330,6 +1333,29 @@ fn know_rates(g: &mut Graph, st: &mut State, room: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A trunk part's price on the accelerator, from its timed span. The slots
+/// it was timed entering with are the host's, so every timed run first
+/// crosses to the card: a small part came out at that crossing's floor
+/// (0.015 ms on a quiet card) whatever its own work, and the chain solver
+/// charges a crossing again where the plan cuts. Net of one crossing, and
+/// never below nothing: a part between two on the card pays no crossing.
+fn part_card_s(timed_s: f64, cross_s: f64) -> f64 {
+    (timed_s - cross_s.max(0.0)).max(0.0)
+}
+
+/// One class's timing as it is said. A trunk part (one unit) has no
+/// in-part state, so none is claimed for it; a leg that was not timed says
+/// only that, never a reason the timing does not know (no room, a failed
+/// upload and a stopped timing all leave the same `UNKNOWN`), and an
+/// untimed home leg is not 0.000 ms.
+fn rates_line(c: usize, units: usize, r: &Rates) -> String {
+    // At home nothing timed is 0; on the card it is `MAX`, and 0 there is a
+    // part whose whole timed span was the crossing (`part_card_s`).
+    let ms = |s: f64, known: bool| if known { format!("{:.3} ms", s * 1e3) } else { "not timed".into() };
+    let part = if units <= 1 { String::new() } else { format!(", from {} in part", ms(r.mixed[0], r.mixed[0] < f64::MAX)) };
+    format!("[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator{part}", ms(r.host_s, r.host_s > 0.0), ms(r.full_s, r.full_s < f64::MAX))
+}
+
 /// [`measure`] what `which` names; saved, and `true`, when nobody was at work
 /// beside it from its start to its end and `stop` did not end it. Timings
 /// taken beside other work were once saved because it paused where the load
@@ -1355,14 +1381,9 @@ fn time_and_save(g: &mut Graph, st: &mut State, room: u64, which: &[usize], stop
         _ => true,
     };
     let quiet = same && !crate::auto::was_busy(&watch) && !crate::auto::machine_busy();
+    let classes = st.classes();
     for (c, r) in st.rates.iter().enumerate().filter(|(c, _)| which.contains(c)) {
-        let ms = |s: f64| if s < f64::MAX { format!("{:.3} ms", s * 1e3) } else { "not timed (no room)".into() };
-        eprintln!(
-            "[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator, from {} in part",
-            ms(r.host_s),
-            ms(r.full_s),
-            ms(r.mixed.iter().map(|p| p.1).fold(f64::MAX, f64::min))
-        );
+        eprintln!("{}", rates_line(c, classes.get(c).map_or(1, |&(_, units, _)| units), r));
     }
     // Only what was timed is saved as known: the rest is UNKNOWN there too,
     // and the next load with the room for it times it.
@@ -2928,6 +2949,22 @@ mod tests {
             assert!(plan.rows[1..5].iter().all(Option::is_some), "the whole trunk but the table");
             assert_eq!(plan.rows[0], None);
         }
+    }
+
+    /// A trunk part has no in-part state to be untimed in, an untimed leg
+    /// claims no reason, and a part timed at the crossing's floor is priced
+    /// for its own work, the crossing being charged where the plan cuts.
+    #[test]
+    fn a_part_is_not_said_to_be_untimed_in_part_or_priced_at_the_floor() {
+        let part = Rates { host_s: 0.25e-3, full_s: part_card_s(0.015e-3, 0.015e-3), ..Rates::UNKNOWN };
+        assert_eq!(part.full_s, 0.0, "the whole span was the crossing");
+        assert!((part_card_s(0.25e-3, 0.015e-3) - 0.235e-3).abs() < 1e-12);
+        assert_eq!(part_card_s(0.25e-3, 0.0), 0.25e-3, "no crossing known, nothing taken off");
+        let line = rates_line(3, 1, &part);
+        assert_eq!(line, "[mummu] placement: weights of kind 3: 0.250 ms at home, 0.000 ms on the accelerator");
+        let row = rates_line(4, 256, &Rates::UNKNOWN);
+        assert_eq!(row, "[mummu] placement: weights of kind 4: not timed at home, not timed on the accelerator, from not timed in part");
+        assert!(!line.contains("no room") && !row.contains("no room"), "no reason is invented");
     }
 
     /// What tonight's bad file said of a crossing, against a quiet one.
