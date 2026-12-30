@@ -202,7 +202,7 @@ http-body = "1"
 # fallback renderer for checkpoints with no hardcoded family renderer.
 hf-chat-template = "1.0.0"
 
-# v2 AESB / MoE^2 / runtime foundation crates (see neon-plan.md):
+# v2 AESB / MoE^2 / runtime foundation crates (see ROADMAP.md):
 # - splimes: irregular-grid linear/quadratic/cubic/poly splines on CPU (rayon) & GPU (wgpu 30)
 # - curvo: pure-Rust NURBS & B-spline modeling/fitting
 # - faer: pure-Rust SIMD linear algebra (SVD, ridge regression, Procrustes bridges)
