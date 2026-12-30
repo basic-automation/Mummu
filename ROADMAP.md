@@ -12893,7 +12893,13 @@
 - [ ] **Card suites that ran too seldom.** `real_capture_threads`, `real_split_blocks` and
   `real_placement` were at times skipped before a merge. They belong to the shared run now; check
   that every card suite is in it and that none is left to memory. Changes to exchanges, routing or
-  recordings need them always.
+  recordings need them always. (29 Dec 2026: the manifest now lives in the repo —
+  `tools/card-suites.sh` lists the library `gpu_` tests and every card integration suite
+  (`parity_kokoro`, `real_autotune_cache`, `real_capture_session`, `real_capture_threads`,
+  `real_placement`, `real_split_blocks`), and `--check` fails if a suite in the tree is missing
+  from the list, so a new one cannot be left to memory. Still open: the shared run itself is
+  outside the repo, so it stops skipping suites only once it calls this script or copies the list,
+  and the exchange/routing/recording trigger is stated in the script, not enforced.)
 - [ ] **The card suite is slow from an empty kernel cache.** On 28 Dec 2026 it hit a 60-minute limit
   at test 50 without a failure; the second try was quick. The limit is 90 minutes now (30 before 25
   Dec, then 60). If it stays slow, share race results between tests.
