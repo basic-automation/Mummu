@@ -35,9 +35,84 @@ use crate::tok_config::{self, TokenizerConfig, ToolCallConvention};
 
 /// llama.cpp token types (`llama_token_type`).
 const TOKEN_TYPE_NORMAL: i64 = 1;
+const TOKEN_TYPE_UNKNOWN: i64 = 2;
 const TOKEN_TYPE_CONTROL: i64 = 3;
 const TOKEN_TYPE_USER_DEFINED: i64 = 4;
 const TOKEN_TYPE_UNUSED: i64 = 5;
+
+/// Build an HF [`Tokenizer`] directly from a `.mummu` v2
+/// [`mummu_format::TokenizerBlock`].
+///
+/// Supports BPE, `SentencePiece` (Unigram and BPE), and `WordPiece` tokenizers
+/// serialized as HF `tokenizer.json` inside the `.mummu` v2 block. Validates
+/// that any declared `bos_id` and `eos_ids` resolve inside the tokenizer's
+/// vocabulary so a mismatched block fails loudly at load time.
+///
+/// # Errors
+///
+/// When `block.tokenizer_json` is empty (non-text model), fails to parse as a
+/// `tokenizer.json`, or when `block.bos_id` / any entry in `block.eos_ids` is
+/// absent from the tokenizer's vocabulary.
+pub fn from_mummu_block(block: &mummu_format::TokenizerBlock) -> Result<Tokenizer, String> {
+    if block.tokenizer_json.trim().is_empty() {
+        return Err("mummu TokenizerBlock has empty tokenizer_json (non-text model)".into());
+    }
+    let tok = Tokenizer::from_bytes(block.tokenizer_json.as_bytes())
+        .map_err(|e| format!("mummu TokenizerBlock: {e}"))?;
+    if let Some(bos) = block.bos_id
+        && tok.id_to_token(bos).is_none()
+    {
+        return Err(format!(
+            "mummu TokenizerBlock: bos_id {bos} is not in tokenizer vocabulary"
+        ));
+    }
+    for &eos in &block.eos_ids {
+        if tok.id_to_token(eos).is_none() {
+            return Err(format!(
+                "mummu TokenizerBlock: eos_id {eos} is not in tokenizer vocabulary"
+            ));
+        }
+    }
+    Ok(tok)
+}
+
+/// Serialize an HF [`Tokenizer`] and its special-token / chat-template
+/// metadata into a `.mummu` v2 [`mummu_format::TokenizerBlock`].
+///
+/// # Errors
+///
+/// When `bos_id` or any `eos_ids` entry is absent from `tok`, or when the
+/// tokenizer fails to serialize to JSON.
+pub fn to_mummu_block(
+    tok: &Tokenizer,
+    bos_id: Option<u32>,
+    eos_ids: Vec<u32>,
+    chat_template: Option<String>,
+) -> Result<mummu_format::TokenizerBlock, String> {
+    if let Some(bos) = bos_id
+        && tok.id_to_token(bos).is_none()
+    {
+        return Err(format!(
+            "to_mummu_block: bos_id {bos} is not in tokenizer vocabulary"
+        ));
+    }
+    for &eos in &eos_ids {
+        if tok.id_to_token(eos).is_none() {
+            return Err(format!(
+                "to_mummu_block: eos_id {eos} is not in tokenizer vocabulary"
+            ));
+        }
+    }
+    let tokenizer_json = tok
+        .to_string(false)
+        .map_err(|e| format!("serialize tokenizer to mummu TokenizerBlock: {e}"))?;
+    Ok(mummu_format::TokenizerBlock {
+        tokenizer_json,
+        bos_id,
+        eos_ids,
+        chat_template,
+    })
+}
 
 /// How a model family's byte-level BPE pipeline is configured — the part a
 /// GGUF names by `tokenizer.ggml.pre` id instead of carrying explicitly.
@@ -156,9 +231,9 @@ fn gguf_vocab(tokens: &[GgufValue], types: &[GgufValue]) -> Result<GgufVocab, St
             TOKEN_TYPE_NORMAL => {
                 vocab.insert(text.to_string(), id);
             }
-            TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED => {
+            TOKEN_TYPE_UNKNOWN | TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED => {
                 vocab.insert(text.to_string(), id);
-                added.push((id, text.to_string(), ty == TOKEN_TYPE_CONTROL));
+                added.push((id, text.to_string(), ty != TOKEN_TYPE_USER_DEFINED));
             }
             TOKEN_TYPE_UNUSED => {} // vocab-padding entries ([PADn])
             other => return Err(format!("token {index} has unsupported type {other}")),
@@ -296,17 +371,33 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             let (tok, start) = byte_level_from_gguf(f)?;
             (tok, start, false)
         }
-        // `default` is no kind at all (see above): the merges are the
-        // evidence for byte-level BPE, and without them there is nothing
-        // to tell the kind by, so the file is refused with that reason
-        // rather than guessed at.
+        // `default` is no kind at all: infer byte-level BPE vs SentencePiece
+        // from the file's merges, scores, pre-tokenizer hint, and vocabulary
+        // markers instead of failing when a converter omits the model name.
         "default" => {
-            let merges = f.get("tokenizer.ggml.merges").and_then(GgufValue::as_array).is_some_and(|m| !m.is_empty());
-            if !merges {
-                return Err("tokenizer model 'default' names no kind, and the file lists no merges to tell byte-level BPE by".into());
+            let has_merges = f.get("tokenizer.ggml.merges").and_then(GgufValue::as_array).is_some_and(|m| !m.is_empty());
+            let has_scores = f.get("tokenizer.ggml.scores").and_then(GgufValue::as_array).is_some_and(|s| !s.is_empty());
+            let has_spm_metaspace = token_array(f, "tokens")
+                .is_ok_and(|ts| ts.iter().filter_map(GgufValue::as_str).any(|s| s.starts_with('\u{2581}')));
+            let has_byte_bpe_space = token_array(f, "tokens")
+                .is_ok_and(|ts| ts.iter().filter_map(GgufValue::as_str).any(|s| s.starts_with('\u{0120}')));
+            let explicit_pre = f.get("tokenizer.ggml.pre").and_then(GgufValue::as_str).is_some_and(|p| p != "default");
+            let is_mistral_tekken = f
+                .get("general.architecture")
+                .and_then(GgufValue::as_str)
+                .is_some_and(|a| a == "mistral3" || a.starts_with("ministral"));
+            if has_merges {
+                if !explicit_pre && !is_mistral_tekken && has_scores && has_spm_metaspace && !has_byte_bpe_space {
+                    (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, Some(gguf_merges(f)?))?, true, false)
+                } else {
+                    let (tok, start) = byte_level_from_gguf(f)?;
+                    (tok, start, false)
+                }
+            } else if has_scores && has_spm_metaspace {
+                (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, None)?, true, false)
+            } else {
+                return Err("tokenizer model 'default' names no kind, and the file lists no merges or SentencePiece scores to infer BPE/SentencePiece by".into());
             }
-            let (tok, start) = byte_level_from_gguf(f)?;
-            (tok, start, false)
         }
         // Merges the file writes out go before the pieces' scores, which may
         // then say nothing; `gemma4` has to have them.
@@ -319,8 +410,18 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
         "bert" => (word_pieces_from_gguf(f)?, true, true),
         other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, gemma4, t5 and bert are)")),
     };
-    // BERT ends a text with its separator.
-    let last = if model == "bert" { ("add_sep_token", "seperator_token_id") } else { ("add_eos_token", "eos_token_id") };
+    // BERT ends a text with its separator (llama.cpp historically spelled it
+    // `seperator_token_id`; accept the corrected spelling too).
+    let last = if model == "bert" {
+        let sep_key = if f.get("tokenizer.ggml.seperator_token_id").is_some() {
+            "seperator_token_id"
+        } else {
+            "separator_token_id"
+        };
+        ("add_sep_token", sep_key)
+    } else {
+        ("add_eos_token", "eos_token_id")
+    };
     let id = |on: bool, key: &str| -> Result<Option<(String, u32)>, String> {
         if !on {
             return Ok(None);
@@ -361,7 +462,10 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
     // used, and the split is tekken's — under the GPT-2 regex the same
     // text would merge across the case turns tekken breaks at.
     let named = f.get("tokenizer.ggml.pre").and_then(GgufValue::as_str);
-    let mistral3 = f.get("general.architecture").and_then(GgufValue::as_str) == Some("mistral3");
+    let mistral3 = f
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .is_some_and(|a| a == "mistral3" || a.starts_with("ministral"));
     let pre = match named {
         Some("default") | None if mistral3 => "tekken",
         Some(pre) => pre,
@@ -452,8 +556,11 @@ fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merge
 }
 
 /// The `WordPiece` kind. A GGUF writes a piece that starts a word as
-/// `\u{2581}word` and one that continues it bare; BERT's own files write
-/// `word` and `##word`.
+/// `\u{2581}word` and one that continues it bare (llama.cpp WPM format), OR
+/// directly in HF BERT form (`word` and `##word`). Both forms are accepted;
+/// `max_input_chars_per_word` (default 100, counted in Unicode scalar values
+/// so multi-byte scripts like Korean/Hindi are never truncated by byte length)
+/// and `BertNormalizer` flags follow BERT/nomic rules.
 fn word_pieces_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
     use tokenizers::models::wordpiece::WordPiece;
     use tokenizers::normalizers::bert::BertNormalizer;
@@ -461,23 +568,66 @@ fn word_pieces_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
 
     let (stored, added) = gguf_vocab(token_array(f, "tokens")?, token_array(f, "token_type")?)?;
     let special: std::collections::HashSet<u32> = added.iter().map(|t| t.0).collect();
+    let uses_metaspace = stored
+        .iter()
+        .any(|(text, id)| !special.contains(id) && text.starts_with('\u{2581}'));
     let mut vocab = Vocab::default();
     for (text, id) in stored {
-        let piece = match text.strip_prefix('\u{2581}') {
-            _ if special.contains(&id) => text,
-            Some(word) => word.to_string(),
-            None => format!("##{text}"),
+        let piece = if special.contains(&id) || !uses_metaspace {
+            text
+        } else if let Some(word) = text.strip_prefix('\u{2581}') {
+            word.to_string()
+        } else if text.starts_with("##") {
+            text
+        } else {
+            format!("##{text}")
         };
         vocab.insert(piece, id);
     }
     // Without the key: a vocabulary with no upper-case word is of lower-cased
-    // text.
-    let lower = flag(f, "normalizer.lowercase").unwrap_or_else(|| !vocab.iter().any(|(w, id)| !special.contains(id) && w.bytes().any(|b| b.is_ascii_uppercase())));
-    let unk = f.get("tokenizer.ggml.unknown_token_id").and_then(GgufValue::as_u64);
-    let unk = added.iter().find(|t| Some(u64::from(t.0)) == unk).ok_or("no special token at tokenizer.ggml.unknown_token_id")?;
-    let model = WordPiece::builder().vocab(vocab).unk_token(unk.1.clone()).build().map_err(|e| format!("WordPiece build: {e}"))?;
+    // text (check Unicode chars, not just ASCII).
+    let lower = flag(f, "normalizer.lowercase").unwrap_or_else(|| {
+        !vocab
+            .iter()
+            .any(|(w, id)| !special.contains(id) && w.chars().any(char::is_uppercase))
+    });
+    let clean_text = flag(f, "normalizer.clean_text").unwrap_or(true);
+    let handle_chinese_chars = flag(f, "normalizer.handle_chinese_chars").unwrap_or(true);
+    let strip_accents = flag(f, "normalizer.strip_accents");
+    let max_input_chars_per_word = f
+        .get("tokenizer.ggml.max_input_chars_per_word")
+        .and_then(GgufValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(100);
+    let unk_id = f
+        .get("tokenizer.ggml.unknown_token_id")
+        .and_then(GgufValue::as_u64);
+    let unk_text = added
+        .iter()
+        .find(|t| Some(u64::from(t.0)) == unk_id)
+        .map(|t| t.1.clone())
+        .or_else(|| {
+            vocab
+                .iter()
+                .find(|&(_, &vid)| Some(u64::from(vid)) == unk_id)
+                .map(|(w, _)| w.clone())
+        })
+        .ok_or("no token at tokenizer.ggml.unknown_token_id")?;
+    let model = WordPiece::builder()
+        .vocab(vocab)
+        .unk_token(unk_text)
+        .continuing_subword_prefix("##".into())
+        .max_input_chars_per_word(max_input_chars_per_word)
+        .build()
+        .map_err(|e| format!("WordPiece build: {e}"))?;
     let mut tok = Tokenizer::new(model);
-    tok.with_normalizer(Some(BertNormalizer::new(true, true, None, lower))).map_err(|e| format!("normalizer: {e}"))?;
+    tok.with_normalizer(Some(BertNormalizer::new(
+        clean_text,
+        handle_chinese_chars,
+        strip_accents,
+        lower,
+    )))
+    .map_err(|e| format!("normalizer: {e}"))?;
     tok.with_pre_tokenizer(Some(BertPreTokenizer));
     tok.with_decoder(Some(tokenizers::decoders::wordpiece::WordPiece::default()));
     add_and_verify_gguf_specials(&mut tok, &added)?;
@@ -1463,5 +1613,130 @@ mod tests {
         assert_eq!(proto.pieces.len(), 5);
         assert_eq!(proto.unk_id, 0);
         assert!(proto.add_dummy_prefix);
+    }
+
+    #[test]
+    fn mummu_v2_tokenizer_block_round_trips_bpe_spm_and_wordpiece() {
+        // 1. Byte-level BPE
+        let bpe = tokenizer_from_gguf(&toy_gguf()).expect("bpe builds");
+        let bpe_block = to_mummu_block(&bpe, None, vec![3], Some("<|stop|>".into())).expect("bpe block");
+        let bpe_rt = from_mummu_block(&bpe_block).expect("bpe round-trips");
+        assert_eq!(
+            bpe_rt.encode("<|stop|>ab", true).unwrap().get_ids(),
+            bpe.encode("<|stop|>ab", true).unwrap().get_ids(),
+            "BPE round-trip matches"
+        );
+
+        // 2. SentencePiece Unigram & BPE
+        for (label, bytes) in [("spm-unigram", toy_spm(SPM_MODEL_UNIGRAM)), ("spm-bpe", toy_spm_bpe())] {
+            let path = spm_file(&bytes);
+            let spm = tokenizer_from_spm(&path).expect("spm builds");
+            let _ = std::fs::remove_file(&path);
+            let block = to_mummu_block(&spm, Some(1), vec![], None).expect("spm block");
+            let rt = from_mummu_block(&block).expect("spm round-trips");
+            assert_eq!(
+                rt.encode("<s>hello", false).unwrap().get_ids(),
+                spm.encode("<s>hello", false).unwrap().get_ids(),
+                "{label} round-trip matches"
+            );
+        }
+
+        // 3. WordPiece (BERT / nomic)
+        let wp_tokens = [("[UNK]", 2), ("[CLS]", 3), ("[SEP]", 3), ("\u{2581}play", 1), ("ing", 1)];
+        let wp_gguf = toy_kind("bert", &wp_tokens, vec![("seperator_token_id", GgufValue::U32(2))]);
+        let wp = tokenizer_from_gguf(&wp_gguf).expect("wp builds");
+        let wp_block = to_mummu_block(&wp, Some(1), vec![2], None).expect("wp block");
+        let wp_rt = from_mummu_block(&wp_block).expect("wp round-trips");
+        assert_eq!(
+            wp_rt.encode("Playing", true).unwrap().get_ids(),
+            wp.encode("Playing", true).unwrap().get_ids(),
+            "WordPiece round-trip matches"
+        );
+    }
+
+    #[test]
+    fn mummu_v2_tokenizer_block_rejects_empty_and_out_of_vocab_ids() {
+        let empty = mummu_format::TokenizerBlock {
+            tokenizer_json: String::new(),
+            bos_id: None,
+            eos_ids: vec![],
+            chat_template: None,
+        };
+        assert!(from_mummu_block(&empty).unwrap_err().contains("empty"));
+
+        let bpe = tokenizer_from_gguf(&toy_gguf()).expect("bpe builds");
+        let mut block = to_mummu_block(&bpe, None, vec![3], None).expect("valid block");
+        block.bos_id = Some(9999);
+        assert!(from_mummu_block(&block).unwrap_err().contains("bos_id"));
+
+        block.bos_id = None;
+        block.eos_ids = vec![8888];
+        assert!(from_mummu_block(&block).unwrap_err().contains("eos_id"));
+    }
+
+    #[test]
+    fn mistral_default_tokenizer_infers_sentencepiece_without_merges() {
+        // A Mistral/Llama GGUF whose converter wrote model="default" without merges
+        // but with SentencePiece scores and metaspace vocabulary falls back cleanly
+        // to SentencePiece BPE instead of failing.
+        let tokens = [
+            ("<unk>", 2),
+            ("<s>", 3),
+            ("</s>", 3),
+            ("\u{2581}", 1),
+            ("a", 1),
+            ("b", 1),
+            ("ab", 1),
+            ("\u{2581}ab", 1),
+        ];
+        let scores = GgufValue::Array(
+            [0.0, 0.0, 0.0, -4.0, -5.0, -5.0, -3.0, -2.0]
+                .map(GgufValue::F32)
+                .to_vec(),
+        );
+        let f = toy_kind("default", &tokens, vec![("scores", scores), ("eos_token_id", GgufValue::U32(2))]);
+        let tok = tokenizer_from_gguf(&f).expect("default with SPM scores builds");
+        assert_eq!(tok.encode("ab ab", true).unwrap().get_ids(), &[1, 7, 7]);
+    }
+
+    #[test]
+    fn wordpiece_handles_hf_format_multilingual_korean_hindi_and_long_words() {
+        // HF-style WordPiece vocab (no U+2581 prefix, `##` continuations),
+        // TOKEN_TYPE_UNKNOWN (2) for [UNK], Korean (Hangul) + Hindi (Devanagari),
+        // and explicit max_input_chars_per_word.
+        let tokens = [
+            ("[UNK]", 2),
+            ("[CLS]", 3),
+            ("[SEP]", 3),
+            ("한", 1),
+            ("##글", 1),
+            ("नम", 1),
+            ("##स्ते", 1),
+            ("a", 1),
+            ("##a", 1),
+        ];
+        let f = toy_kind(
+            "bert",
+            &tokens,
+            vec![
+                ("separator_token_id", GgufValue::U32(2)),
+                ("normalizer.strip_accents", GgufValue::Bool(false)),
+                ("max_input_chars_per_word", GgufValue::U32(10)),
+            ],
+        );
+        let tok = tokenizer_from_gguf(&f).expect("multilingual WordPiece builds");
+        // Korean "한글" -> [CLS], "한"(3), "##글"(4), [SEP]
+        assert_eq!(tok.encode("한글", true).unwrap().get_ids(), &[1, 3, 4, 2]);
+        // Hindi "नमस्ते" (6 Unicode chars, 18 UTF-8 bytes) -> [CLS], "नम"(5), "##स्ते"(6), [SEP]
+        assert_eq!(tok.encode("नमस्ते", true).unwrap().get_ids(), &[1, 5, 6, 2]);
+        // 10-char word fits max_input_chars_per_word=10 -> splits cleanly into "a" + 9x "##a"
+        let ten_a = "a".repeat(10);
+        let ids_10 = tok.encode(ten_a.as_str(), false).unwrap().get_ids().to_vec();
+        assert_eq!(ids_10.len(), 10);
+        assert_eq!(ids_10[0], 7);
+        assert!(ids_10[1..].iter().all(|&id| id == 8));
+        // 11-char word exceeds max_input_chars_per_word=10 -> [UNK] (id 0)
+        let eleven_a = "a".repeat(11);
+        assert_eq!(tok.encode(eleven_a.as_str(), false).unwrap().get_ids(), &[0]);
     }
 }

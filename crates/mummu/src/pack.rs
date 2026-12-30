@@ -1,15 +1,15 @@
-//! Shared quantization helpers and `.mummu` v2 pack loader stub.
+//! Shared quantization helpers and `.mummu` v2 single-file zero-copy pack loader.
 //!
 //! Legacy v1 directory packs (`manifest.json`, zero-payload `header.gguf`,
-//! `q2.bin`/`q4.bin`/`q8.bin`/`f16.bin`/`f32.bin`, `FfnPartition`) have been
-//! removed (Phase 1, zero backward compatibility). Phase 2 plugs
-//! `mummu-format::MummuFile` (single-file `.mummu` v2 zero-copy `mmap`) in
-//! here.
+//! `q2.bin`/`q4.bin`/`q8.bin`/`f16.bin`/`f32.bin`, `FfnPartition`) are refused
+//! unconditionally. All runtime pack reads go through `mummu_format::MummuFile`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use burn::tensor::quantization::QuantScheme;
 use burn::tensor::TensorData;
+use mummu_format::{FORMAT_VERSION, MummuFile, PAGE_ALIGN};
 
 use mummu_num::trunc_i8;
 
@@ -77,36 +77,79 @@ impl Precision {
         out.dedup();
         Ok(out)
     }
+
+    /// Convert to the corresponding [`mummu_format::Precision`] tier.
+    #[must_use]
+    pub const fn to_format(self) -> mummu_format::Precision {
+        match self {
+            Self::Q2 => mummu_format::Precision::Q2,
+            Self::Q4 => mummu_format::Precision::Q4,
+            Self::Q8 => mummu_format::Precision::Q8,
+            Self::F16 => mummu_format::Precision::F16,
+            Self::F32 => mummu_format::Precision::F32,
+        }
+    }
+
+    /// Map a [`mummu_format::Precision`] tier to this crate's [`Precision`], if directly representable.
+    #[must_use]
+    pub const fn from_format(p: mummu_format::Precision) -> Option<Self> {
+        match p {
+            mummu_format::Precision::Q2 => Some(Self::Q2),
+            mummu_format::Precision::Q4 => Some(Self::Q4),
+            mummu_format::Precision::Q8 => Some(Self::Q8),
+            mummu_format::Precision::F16 => Some(Self::F16),
+            mummu_format::Precision::F32 => Some(Self::F32),
+            mummu_format::Precision::Q5
+            | mummu_format::Precision::Q6
+            | mummu_format::Precision::Bf16 => None,
+        }
+    }
 }
 
-/// Minimal stub manifest kept only for cross-lane compatibility with
-/// `onboard/mixture.rs` until Phase 2 wires `mummu-format::MummuFile`.
+/// Summary metadata extracted from a `.mummu` v2 manifest.
 #[derive(Debug, Clone, Default)]
 pub struct Manifest {
-    /// Cross-lane placeholder for `onboard::mixture::check_pack` (always `None`).
+    /// Cross-lane placeholder for `onboard::mixture::check_pack` (always `None` in v2).
     pub ffn_partition: Option<()>,
+    /// Model name recorded in the `.mummu` v2 manifest.
+    pub model_name: String,
+    /// Container format version (always [`FORMAT_VERSION`] = 2).
+    pub version: u32,
 }
 
-/// Stub handle where Phase 2's `mummu-format::MummuFile` loader plugs in.
+/// Zero-copy `mmap`-backed handle to a single-file `.mummu` v2 model.
 ///
 /// Legacy v1 directory packs (`manifest.json` + `header.gguf` + `*.bin`) are
 /// refused unconditionally.
-#[derive(Debug)]
 pub struct Pack {
+    /// Path to the opened `.mummu` v2 file.
     pub dir: PathBuf,
+    /// Summary manifest metadata.
     pub manifest: Manifest,
+    file: Arc<MummuFile>,
+}
+
+impl std::fmt::Debug for Pack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pack")
+            .field("path", &self.dir)
+            .field("model_name", &self.manifest.model_name)
+            .field("version", &self.manifest.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Pack {
-    /// Open a `.mummu` v2 model file.
+    /// Open and validate a single-file `.mummu` v2 model via zero-copy `mmap`.
     ///
-    /// Legacy v1 directory packs (`manifest.json` / `header.gguf`) are refused;
-    /// Phase 2 wires `mummu-format::MummuFile` zero-copy `mmap` loading here.
+    /// Verifies magic (`MUMMU\0\0\0`), version `2`, 4 KiB payload alignment,
+    /// SHA-256 `content_id`, and manifest invariants. Legacy v1 directory packs
+    /// (`manifest.json` / `header.gguf`) are refused.
     ///
     /// # Errors
-    ///
-    /// Always returns an error in Phase 1: refuses legacy v1 directory packs
-    /// and directs callers to the `.mummu` v2 single-file format.
+    /// Returns a clear error if `path` is a directory (legacy v1 pack), cannot
+    /// be opened, is not `.mummu` v2, fails SHA-256 verification, or violates
+    /// alignment/manifest invariants.
     pub fn open(path: &Path) -> Result<Self, String> {
         if path.is_dir() {
             return Err(format!(
@@ -114,10 +157,63 @@ impl Pack {
                 path.display()
             ));
         }
-        Err(format!(
-            "cannot open '{}': legacy v1 pack loader has been removed; `.mummu` v2 single-file loading (`mummu-format::MummuFile`) is wired in Phase 2",
-            path.display()
-        ))
+        let file = MummuFile::open(path).map_err(|e| {
+            format!("cannot open `.mummu` v2 file '{}': {e}", path.display())
+        })?;
+        let hdr = file.header();
+        if hdr.version != FORMAT_VERSION {
+            return Err(format!(
+                "'{}' has unsupported format version {} (expected `.mummu` v{FORMAT_VERSION})",
+                path.display(),
+                hdr.version
+            ));
+        }
+        if !hdr.payload_offset.is_multiple_of(PAGE_ALIGN) {
+            return Err(format!(
+                "'{}' payload offset {} is not aligned to {PAGE_ALIGN} bytes",
+                path.display(),
+                hdr.payload_offset
+            ));
+        }
+        file.verify_checksum().map_err(|e| {
+            format!("`.mummu` v2 checksum verification failed for '{}': {e}", path.display())
+        })?;
+        let manifest = Manifest {
+            ffn_partition: None,
+            model_name: file.manifest().model_name.clone(),
+            version: hdr.version,
+        };
+        Ok(Self {
+            dir: path.to_path_buf(),
+            manifest,
+            file: Arc::new(file),
+        })
+    }
+
+    /// Underlying zero-copy `mmap`-backed [`MummuFile`].
+    #[must_use]
+    pub const fn file(&self) -> &Arc<MummuFile> {
+        &self.file
+    }
+
+    /// Full `.mummu` v2 [`mummu_format::Manifest`].
+    #[must_use]
+    pub fn format_manifest(&self) -> &mummu_format::Manifest {
+        self.file.manifest()
+    }
+
+    /// Zero-copy `mmap` byte view for `name` at `precision`.
+    ///
+    /// # Errors
+    /// Returns an error if the tensor or precision tier is missing or out of bounds.
+    pub fn tensor_bytes(
+        &self,
+        name: &str,
+        precision: mummu_format::Precision,
+    ) -> Result<&[u8], String> {
+        self.file
+            .tensor_bytes(name, precision)
+            .map_err(|e| format!("tensor '{name}' ({precision:?}) in '{}': {e}", self.dir.display()))
     }
 }
 

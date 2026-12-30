@@ -49,6 +49,25 @@ impl WhisperConfig {
             ..crate::decode::SamplerOptions::greedy()
         }
     }
+
+    /// Timestamp-aware decoding options using the shared
+    /// [`crate::decode::SuppressAndTimestamp`] logit rule.
+    #[must_use]
+    pub fn decode_options_with_timestamps(
+        &self,
+        timestamps: crate::decode::TimestampRules,
+    ) -> crate::decode::SamplerOptions {
+        let rule = crate::decode::SuppressAndTimestamp::with_timestamps(
+            self.suppress_tokens.clone(),
+            self.begin_suppress_tokens.clone(),
+            timestamps,
+        );
+        crate::decode::SamplerOptions {
+            logprobs: true,
+            logit_rules: vec![std::sync::Arc::new(rule)],
+            ..crate::decode::SamplerOptions::greedy()
+        }
+    }
 }
 
 /// A loaded Whisper.
@@ -275,6 +294,19 @@ mod tests {
         assert!(opts.suppressed(50257, true), "begin-suppress on the first token");
         assert!(!opts.suppressed(50257, false), "EOS pickable after the first token");
         assert!(!opts.suppressed(1000, true), "ordinary text");
+
+        let ts_opts = c.decode_options_with_timestamps(crate::decode::TimestampRules {
+            timestamp_begin: 50364,
+            timestamp_end: None,
+            eos_id: 50257,
+            no_timestamps_id: Some(50363),
+            max_initial_timestamp_id: Some(50414),
+            enabled: true,
+        });
+        assert_eq!(ts_opts.temperature, 0.0);
+        assert!(ts_opts.logprobs);
+        assert!(ts_opts.adjusts_logits());
+        assert_eq!(ts_opts.logit_rules.len(), 1);
     }
 
     /// A converted Whisper (a GGUF of both halves with experts, beside its

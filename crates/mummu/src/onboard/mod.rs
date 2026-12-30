@@ -55,6 +55,7 @@ pub mod spline;
 pub mod static_step;
 pub mod styled;
 pub mod teacher;
+pub mod v2;
 pub mod voice;
 pub mod run;
 pub mod watch;
@@ -64,6 +65,10 @@ pub(crate) use mixture::check_hits;
 pub(crate) use ir::Block;
 pub use ir::Graph;
 pub use run::{GraphCache, NodeState, PleState};
+pub use v2::{
+    ExpertBank, ExpertSlot, ExpertTensorView, V2Graph, V2Lookup, V2Norm, V2Pair, V2SubMoE,
+    ZeroCopySlice, open_mummu, open_mummu_pair,
+};
 
 use std::path::Path;
 

@@ -273,6 +273,56 @@ impl TokenizerConfig {
         Ok(cfg)
     }
 
+    /// Build a [`TokenizerConfig`] from a `.mummu` v2
+    /// [`mummu_format::TokenizerBlock`].
+    ///
+    /// Resolves `bos_token` and the primary `eos_token` strings via
+    /// `id_to_token` (e.g. `|id| tok.id_to_token(id)`), populates
+    /// `added_tokens` for every resolved BOS/EOS id, and carries through
+    /// `chat_template`.
+    #[must_use]
+    pub fn from_mummu_block(
+        block: &mummu_format::TokenizerBlock,
+        id_to_token: impl Fn(u32) -> Option<String>,
+    ) -> Self {
+        let mut added_tokens: Vec<AddedTokenInfo> = Vec::new();
+        let mut push_special = |id: u32| -> Option<SpecialToken> {
+            let content = id_to_token(id)?;
+            if !added_tokens.iter().any(|a| a.id == id) {
+                added_tokens.push(AddedTokenInfo {
+                    id,
+                    content: content.clone(),
+                    special: true,
+                });
+            }
+            Some(SpecialToken {
+                content,
+                id: Some(id),
+                special: true,
+            })
+        };
+        let bos_token = block.bos_id.and_then(&mut push_special);
+        let mut eos_token = None;
+        for &eos_id in &block.eos_ids {
+            let resolved = push_special(eos_id);
+            if eos_token.is_none() {
+                eos_token = resolved;
+            }
+        }
+        added_tokens.sort_by_key(|a| a.id);
+        Self {
+            add_bos_token: block.bos_id.is_some(),
+            add_eos_token: false,
+            bos_token,
+            eos_token,
+            pad_token: None,
+            unk_token: None,
+            model_max_length: None,
+            chat_template: block.chat_template.clone(),
+            added_tokens,
+        }
+    }
+
     /// The EOS token id, if the config resolved one.
     #[must_use]
     pub fn eos_id(&self) -> Option<u32> {
@@ -996,5 +1046,27 @@ mod tests {
             "a whitespace-only .jinja is as good as no template"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn from_mummu_block_populates_specials_and_chat_template() {
+        let block = mummu_format::TokenizerBlock {
+            tokenizer_json: "{}".into(),
+            bos_id: Some(1),
+            eos_ids: vec![2, 151_645],
+            chat_template: Some("<|im_start|>{{x}}<|im_end|><tool_call>".into()),
+        };
+        let cfg = TokenizerConfig::from_mummu_block(&block, |id| match id {
+            1 => Some("<s>".into()),
+            2 => Some("</s>".into()),
+            151_645 => Some("<|im_end|>".into()),
+            _ => None,
+        });
+        assert!(cfg.add_bos_token);
+        assert_eq!(cfg.bos_id(), Some(1));
+        assert_eq!(cfg.eos_id(), Some(2));
+        assert_eq!(cfg.added_tokens.len(), 3);
+        assert_eq!(cfg.tool_call_convention(), Some(ToolCallConvention::Hermes));
+        assert!(cfg.check_eos_agrees(&[2, 151_645]).is_ok());
     }
 }

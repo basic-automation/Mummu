@@ -250,37 +250,49 @@ impl Whisper {
         self.tokenizer.encode(format!(" {}", text.trim()), false).map(|e| e.get_ids().iter().map(|&i| i as i32).collect()).unwrap_or_default()
     }
 
-    /// Greedy transcript of `pcm`, under Whisper's suppress lists; the
-    /// decoder runs with feed-forward parts `ffn` (the whole model's when it
-    /// leaves them as they are).
+    /// Greedy transcript of `pcm`, under Whisper's suppress lists via the
+    /// shared [`crate::decode::generate_loop`] + [`crate::decode::SuppressAndTimestamp`]
+    /// logit processor; the decoder runs with feed-forward parts `ffn` (the
+    /// whole model's when it leaves them as they are).
     pub fn transcribe(&self, pcm: &[f32], watch: &mut impl Watch) -> String {
         let c = &self.config;
         let mem = self.encode(self.mel(pcm), watch);
-        let mut ids = self.prompt();
-        let start = ids.len();
-        while ids.len() < (start + 128).min(c.max_target_positions) {
-            let t = Tensor::<2, Int>::from_data(TensorData::new(ids.clone(), [1, ids.len()]), &self.device);
-            let lp = self.decode(&t, &mem, watch);
-            let v = lp.dims()[2];
-            let last: Vec<f32> = lp.slice([0..1, ids.len() - 1..ids.len(), 0..v]).into_data().convert::<f32>().into_vec().unwrap_or_default();
-            let first = ids.len() == start;
-            let mut best = (f32::NEG_INFINITY, c.eos_token_id);
-            for (i, &x) in last.iter().enumerate() {
-                let id = i as u32;
-                if id > c.eos_token_id || c.suppress_tokens.contains(&id) || (first && c.begin_suppress_tokens.contains(&id)) {
-                    continue;
-                }
-                if x > best.0 {
-                    best = (x, id);
-                }
-            }
-            if best.1 == c.eos_token_id {
-                break;
-            }
-            ids.push(best.1 as i32);
+        let prompt_i32 = self.prompt();
+        let prompt: Vec<u32> = prompt_i32.iter().map(|&id| id as u32).collect();
+        let limit = 128usize.min(c.max_target_positions.saturating_sub(prompt.len()));
+        if limit == 0 {
+            return String::new();
         }
-        let out: Vec<u32> = ids[start..].iter().map(|&i| i as u32).collect();
-        self.tokenizer.decode(&out, true).map(|s| s.trim().to_string()).unwrap_or_default()
+        let rule = crate::decode::SuppressAndTimestamp::no_timestamps(
+            c.suppress_tokens.clone(),
+            c.begin_suppress_tokens.clone(),
+            c.eos_token_id,
+        );
+        let opts = crate::decode::SamplerOptions {
+            logit_rules: vec![std::sync::Arc::new(rule)],
+            ..crate::decode::SamplerOptions::greedy()
+        };
+        let mut seq: Vec<i32> = Vec::with_capacity(prompt.len() + limit);
+        let out = pollster::block_on(crate::decode::generate_loop(
+            |new_ids, _past, need_logits| {
+                seq.extend(new_ids.iter().map(|&id| id as i32));
+                if !need_logits {
+                    return None;
+                }
+                let t = Tensor::<2, Int>::from_data(TensorData::new(seq.clone(), [1, seq.len()]), &self.device);
+                let lp = self.decode(&t, &mem, watch);
+                let v = lp.dims()[2];
+                Some(lp.slice([0..1, seq.len() - 1..seq.len(), 0..v]).reshape([1, v]))
+            },
+            &prompt,
+            limit,
+            &opts,
+            |id| id == c.eos_token_id,
+            |_| std::ops::ControlFlow::Continue(()),
+            None,
+        ))
+        .expect("whisper transcribe: decode loop");
+        self.tokenizer.decode(&out.ids, true).map(|s| s.trim().to_string()).unwrap_or_default()
     }
 }
 

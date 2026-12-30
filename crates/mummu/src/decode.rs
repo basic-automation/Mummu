@@ -68,6 +68,204 @@ pub fn top_k_ids(v: &[f32], k: usize) -> Vec<u32> {
         .collect()
 }
 
+/// A composable logit processor applied to a `[vocab]` logit row before
+/// greedy argmax or top-k/top-p/temperature sampling.
+///
+/// Implementations may suppress tokens (setting logits to `f32::NEG_INFINITY`),
+/// add per-token biases, or enforce stateful alternation rules such as
+/// Whisper's timestamp / non-timestamp constraints.
+pub trait LogitRule: std::fmt::Debug + Send + Sync {
+    /// Adjust `logits` in place for the next token, given the tokens
+    /// `emitted` so far in this generation (excluding the prompt).
+    fn apply(&self, logits: &mut [f32], emitted: &[u32]);
+}
+
+/// Whisper-compatible timestamp decoding rules: enforces initial timestamp,
+/// timestamp/text alternation (timestamps appear in pairs except before EOS),
+/// non-decreasing monotonicity, and Whisper's timestamp-vs-text probability
+/// mass rule (`sum_prob(timestamps) > max_prob(text)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampRules {
+    /// First timestamp token id (e.g. `<|0.00|>` = 50364 / 50365).
+    pub timestamp_begin: u32,
+    /// Optional inclusive upper bound of timestamp token ids (defaults to vocab end).
+    pub timestamp_end: Option<u32>,
+    /// EOS token id (`<|endoftext|>` = 50257).
+    pub eos_id: u32,
+    /// Optional `<|notimestamps|>` token id, always suppressed when timestamps are active.
+    pub no_timestamps_id: Option<u32>,
+    /// Optional maximum initial timestamp token id (e.g. `timestamp_begin + max_initial_timestamp_index`).
+    pub max_initial_timestamp_id: Option<u32>,
+    /// When `true`, enforce timestamp alternation/monotonicity; when `false`,
+    /// suppress all timestamp tokens.
+    pub enabled: bool,
+}
+
+/// Composable logit rule combining per-token logit bias, permanent and
+/// first-token suppression, upper-bound suppression, and optional Whisper
+/// timestamp rules.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuppressAndTimestamp {
+    /// Token ids permanently suppressed (`-inf`).
+    pub suppress: Vec<u32>,
+    /// Token ids suppressed on the first emitted token only.
+    pub begin_suppress: Vec<u32>,
+    /// Every token id strictly above this bound is suppressed.
+    pub suppress_above: Option<u32>,
+    /// Additive per-token logit bias applied before suppression.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Optional Whisper timestamp / no-timestamp alternation rules.
+    pub timestamps: Option<TimestampRules>,
+}
+
+impl SuppressAndTimestamp {
+    /// Standard no-timestamp Whisper suppress rule: permanent suppress list,
+    /// begin-suppress list on the first emitted token, and suppression of all
+    /// special/timestamp ids above `eos_id`.
+    #[must_use]
+    pub const fn no_timestamps(suppress: Vec<u32>, begin_suppress: Vec<u32>, eos_id: u32) -> Self {
+        Self {
+            suppress,
+            begin_suppress,
+            suppress_above: Some(eos_id),
+            logit_bias: Vec::new(),
+            timestamps: None,
+        }
+    }
+
+    /// Timestamp-enabled Whisper suppress rule: permanent suppress list,
+    /// begin-suppress list, and Whisper's timestamp alternation + monotonicity
+    /// rules.
+    #[must_use]
+    pub const fn with_timestamps(
+        suppress: Vec<u32>,
+        begin_suppress: Vec<u32>,
+        timestamps: TimestampRules,
+    ) -> Self {
+        Self {
+            suppress,
+            begin_suppress,
+            suppress_above: None,
+            logit_bias: Vec::new(),
+            timestamps: Some(timestamps),
+        }
+    }
+}
+
+impl LogitRule for SuppressAndTimestamp {
+    fn apply(&self, logits: &mut [f32], emitted: &[u32]) {
+        for &(id, bias) in &self.logit_bias {
+            if let Some(slot) = logits.get_mut(id as usize)
+                && bias.is_finite()
+                && bias != 0.0
+            {
+                *slot += bias;
+            }
+        }
+        for &id in &self.suppress {
+            if let Some(slot) = logits.get_mut(id as usize) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        if emitted.is_empty() {
+            for &id in &self.begin_suppress {
+                if let Some(slot) = logits.get_mut(id as usize) {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+        }
+        if let Some(above) = self.suppress_above {
+            let start = (above as usize).saturating_add(1).min(logits.len());
+            for slot in &mut logits[start..] {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        let Some(ts) = &self.timestamps else {
+            return;
+        };
+        let ts_start = (ts.timestamp_begin as usize).min(logits.len());
+        let ts_end_excl = ts
+            .timestamp_end
+            .map_or(logits.len(), |e| (e as usize).saturating_add(1).min(logits.len()));
+        if !ts.enabled {
+            for slot in &mut logits[ts_start..ts_end_excl] {
+                *slot = f32::NEG_INFINITY;
+            }
+            return;
+        }
+        if let Some(no_ts) = ts.no_timestamps_id
+            && let Some(slot) = logits.get_mut(no_ts as usize)
+        {
+            *slot = f32::NEG_INFINITY;
+        }
+        let is_ts = |id: u32| id >= ts.timestamp_begin && ts.timestamp_end.is_none_or(|e| id <= e);
+        if emitted.is_empty() {
+            // First emitted token must be a timestamp (within optional max initial bound).
+            for slot in &mut logits[..ts_start] {
+                *slot = f32::NEG_INFINITY;
+            }
+            for slot in &mut logits[ts_end_excl..] {
+                *slot = f32::NEG_INFINITY;
+            }
+            if let Some(max_init) = ts.max_initial_timestamp_id {
+                let cut = (max_init as usize).saturating_add(1).min(ts_end_excl);
+                for slot in &mut logits[cut..ts_end_excl] {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+            return;
+        }
+        let last_was_ts = emitted.last().is_some_and(|&id| is_ts(id));
+        let penultimate_was_ts = emitted.len() < 2 || is_ts(emitted[emitted.len() - 2]);
+        if last_was_ts {
+            if penultimate_was_ts {
+                // Two timestamps in a row (or the initial opening timestamp):
+                // next token must be non-timestamp (text).
+                for slot in &mut logits[ts_start..ts_end_excl] {
+                    *slot = f32::NEG_INFINITY;
+                }
+            } else {
+                // Text followed by a closing timestamp: next token must be
+                // either an opening timestamp or EOS.
+                for (i, slot) in logits[..ts_start].iter_mut().enumerate() {
+                    if u32::try_from(i).ok() != Some(ts.eos_id) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+        // Monotonicity: timestamps never go backward; a closing timestamp inside
+        // an open segment must be strictly greater than the opening timestamp.
+        if let Some(max_ts) = emitted.iter().copied().filter(|&id| is_ts(id)).max() {
+            let min_allowed_ts = if last_was_ts && !penultimate_was_ts {
+                max_ts
+            } else {
+                max_ts.saturating_add(1)
+            };
+            let cut = (min_allowed_ts as usize).min(ts_end_excl);
+            for slot in &mut logits[ts_start..cut] {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        // Probability-mass rule: if total probability of timestamps exceeds
+        // the maximum probability of any non-timestamp token, suppress text.
+        let max_all = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if max_all.is_finite() {
+            let max_text = logits[..ts_start].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ts_sum: f64 = logits[ts_start..ts_end_excl]
+                .iter()
+                .filter(|v| v.is_finite())
+                .map(|&v| f64::from(v - max_all).exp())
+                .sum();
+            if max_text.is_finite() && ts_sum > 0.0 && ts_sum.ln() > f64::from(max_text - max_all) {
+                for slot in &mut logits[..ts_start] {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+}
+
 /// Sampling knobs for one generation. `temperature == 0` means greedy; the
 /// argmax stays on-device only while nothing alters or scores the pick —
 /// no logit adjustment (penalties, bias), no suppression, no
@@ -127,6 +325,9 @@ pub struct SamplerOptions {
     /// [`Generated::logprobs`]. Costs a vocabulary readback per token, so
     /// it is off unless asked for.
     pub logprobs: bool,
+    /// Optional composable [`LogitRule`] processors applied after penalties
+    /// and `logit_bias`, before suppression and sampling / argmax. Empty = off.
+    pub logit_rules: Vec<Arc<dyn LogitRule>>,
 }
 
 impl Default for SamplerOptions {
@@ -146,6 +347,7 @@ impl Default for SamplerOptions {
             begin_suppress: Vec::new(),
             suppress_above: None,
             logprobs: false,
+            logit_rules: Vec::new(),
         }
     }
 }
@@ -206,15 +408,17 @@ impl SamplerOptions {
         );
     }
 
-    /// Whether any knob rewrites the logits before the pick (penalties or
-    /// bias; min-p only truncates the sampled nucleus). An adjusting greedy
-    /// pick cannot use the on-device argmax or a best-only head.
+    /// Whether any knob rewrites the logits before the pick (penalties,
+    /// bias, or composable logit rules; min-p only truncates the sampled
+    /// nucleus). An adjusting greedy pick cannot use the on-device argmax or
+    /// a best-only head.
     #[must_use]
     pub fn adjusts_logits(&self) -> bool {
         self.repetition_penalty != 1.0
             || self.frequency_penalty != 0.0
             || self.presence_penalty != 0.0
             || self.logit_bias.iter().any(|&(_, b)| b != 0.0)
+            || !self.logit_rules.is_empty()
     }
 
     /// Whether the penalties need the sequence history kept.
@@ -230,6 +434,15 @@ impl SamplerOptions {
 /// is 0). Order: repetition first (multiplicative), then the additive
 /// frequency/presence penalties, then logit bias — llama.cpp's chain.
 fn adjusted_logits<'a>(logits: &'a [f32], opts: &SamplerOptions, history: &[u32]) -> Cow<'a, [f32]> {
+    adjusted_logits_with_emitted(logits, opts, history, &[])
+}
+
+fn adjusted_logits_with_emitted<'a>(
+    logits: &'a [f32],
+    opts: &SamplerOptions,
+    history: &[u32],
+    emitted: &[u32],
+) -> Cow<'a, [f32]> {
     if !opts.adjusts_logits() {
         return Cow::Borrowed(logits);
     }
@@ -263,6 +476,9 @@ fn adjusted_logits<'a>(logits: &'a [f32], opts: &SamplerOptions, history: &[u32]
         if let Some(slot) = v.get_mut(id as usize) {
             *slot += bias;
         }
+    }
+    for rule in &opts.logit_rules {
+        rule.apply(&mut v, emitted);
     }
     Cow::Owned(v)
 }
@@ -364,22 +580,32 @@ fn sample_filtered_history(
     rng: &mut Pcg32,
     allowed: impl Fn(u32) -> bool,
 ) -> Option<u32> {
+    let adjusted = adjusted_logits(logits, opts, history);
+    sample_from_adjusted(&adjusted, opts, rng, allowed)
+}
+
+fn sample_from_adjusted(
+    adjusted: &[f32],
+    opts: &SamplerOptions,
+    rng: &mut Pcg32,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<u32> {
     opts.validate();
-    assert!(!logits.is_empty(), "sample_id: empty logits");
+    assert!(!adjusted.is_empty(), "sample_id: empty logits");
     assert!(
-        logits.len() <= VOCAB_READBACK_BOUND,
+        adjusted.len() <= VOCAB_READBACK_BOUND,
         "sample_id: vocab {} exceeds the readback bound",
-        logits.len()
+        adjusted.len()
     );
     assert!(
         opts.temperature > 0.0,
         "sample_id: temperature 0 is the argmax path"
     );
 
-    let (idx, probs) = nucleus(logits, opts, history, allowed)?;
+    let (idx, probs) = nucleus_from_adjusted(adjusted, opts, allowed)?;
     let chosen = draw(&idx, &probs, rng);
     assert!(
-        (chosen as usize) < logits.len(),
+        (chosen as usize) < adjusted.len(),
         "sampled id out of the vocab"
     );
     Some(chosen)
@@ -414,13 +640,20 @@ fn nucleus(
     // row, so a bias can promote a token into it and a penalty demote one
     // out. At the defaults this is the row itself, borrowed.
     let adjusted = adjusted_logits(logits, opts, history);
-    let logits: &[f32] = &adjusted;
+    nucleus_from_adjusted(&adjusted, opts, allowed)
+}
+
+fn nucleus_from_adjusted(
+    logits: &[f32],
+    opts: &SamplerOptions,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<(Vec<u32>, Vec<f32>)> {
     // Top-k prefilter: O(vocab) partial select, then sort just the candidates.
     let k = opts.top_k.min(logits.len());
     let by_logit_desc = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]);
     let mut idx = top_k_desc(logits, k);
     idx.sort_unstable_by(by_logit_desc);
-    idx.retain(|&i| allowed(i));
+    idx.retain(|&i| logits[i as usize].is_finite() && allowed(i));
     if idx.is_empty() {
         return None;
     }
@@ -1536,6 +1769,9 @@ pub struct Picker {
     /// Tokens picked so far, EOS included: the first is the one
     /// [`SamplerOptions::begin_suppress`] applies to.
     emitted: usize,
+    /// Accepted tokens emitted in this generation (excluding prompt), kept
+    /// only while `logit_rules` is non-empty.
+    emitted_ids: Vec<u32>,
 }
 
 impl Picker {
@@ -1545,7 +1781,13 @@ impl Picker {
     #[must_use]
     pub fn new(opts: &SamplerOptions) -> Self {
         opts.validate();
-        Self { opts: opts.clone(), history: Vec::new(), accept: None, emitted: 0 }
+        Self {
+            opts: opts.clone(),
+            history: Vec::new(),
+            accept: None,
+            emitted: 0,
+            emitted_ids: Vec::new(),
+        }
     }
 
     /// The draw for the token at position `at`: a function of the seed and
@@ -1567,11 +1809,14 @@ impl Picker {
         }
     }
 
-    /// Note one accepted token in the penalty history. A no-op while no
-    /// penalty is on.
+    /// Note one accepted token in the penalty history (and emitted history for
+    /// composable logit rules). A no-op while neither is on.
     pub fn note(&mut self, id: u32) {
         if self.opts.penalizes() {
             self.history.push(id);
+        }
+        if !self.opts.logit_rules.is_empty() {
+            self.emitted_ids.push(id);
         }
     }
 
@@ -1605,7 +1850,7 @@ impl Picker {
     pub fn consults(&self) -> usize {
         if self.plain_greedy() {
             1
-        } else if self.greedy() && (self.opts.suppresses() || self.opts.logprobs) {
+        } else if self.greedy() && (self.opts.suppresses() || self.opts.logprobs || !self.opts.logit_rules.is_empty()) {
             // A veto, or a score to read off the row, can send the pick
             // anywhere in it: the whole row.
             0
@@ -1713,11 +1958,15 @@ impl Picker {
         // row whatever the pick. Penalties and bias adjust first, then
         // suppression and the constraint veto through `legal`.
         let v = read_logits(logits).await?;
+        let adjusted = adjusted_logits_with_emitted(&v, &self.opts, &self.history, &self.emitted_ids);
+        let legal_adjusted = |id: u32| {
+            adjusted.get(id as usize).is_some_and(|x| x.is_finite()) && legal(id)
+        };
         let id = if greedy {
-            best_allowed(&adjusted_logits(&v, &self.opts, &self.history), legal).ok_or_else(none_legal)?
+            best_allowed(&adjusted, legal_adjusted).ok_or_else(none_legal)?
         } else {
-            sample_filtered_history(&v, &self.opts, &self.history, &mut self.rng_at(past), legal)
-                .or_else(|| best_allowed(&adjusted_logits(&v, &self.opts, &self.history), legal))
+            sample_from_adjusted(&adjusted, &self.opts, &mut self.rng_at(past), legal_adjusted)
+                .or_else(|| best_allowed(&adjusted, legal_adjusted))
                 .ok_or_else(none_legal)?
         };
         let lp = self.opts.logprobs.then(|| log_softmax_at(&v, id as usize));
@@ -1789,12 +2038,20 @@ impl Picker {
             let row = &v[i * vocab..(i + 1) * vocab];
             let mut history = picker.history.clone();
             history.extend_from_slice(&draft[..i]);
-            let legal = |id: u32| !picker.opts.suppressed(id, picker.emitted + i == 0);
+            let mut emitted_prefix = picker.emitted_ids.clone();
+            if !picker.opts.logit_rules.is_empty() {
+                emitted_prefix.extend_from_slice(&draft[..i]);
+            }
+            let adjusted = adjusted_logits_with_emitted(row, &picker.opts, &history, &emitted_prefix);
+            let legal = |id: u32| {
+                adjusted.get(id as usize).is_some_and(|x| x.is_finite())
+                    && !picker.opts.suppressed(id, picker.emitted + i == 0)
+            };
             if picker.greedy() {
-                best_allowed(&adjusted_logits(row, &picker.opts, &history), legal)
+                best_allowed(&adjusted, legal)
             } else {
-                sample_filtered_history(row, &picker.opts, &history, &mut picker.rng_at(past + i), legal)
-                    .or_else(|| best_allowed(&adjusted_logits(row, &picker.opts, &history), legal))
+                sample_from_adjusted(&adjusted, &picker.opts, &mut picker.rng_at(past + i), legal)
+                    .or_else(|| best_allowed(&adjusted, legal))
             }
         };
         let none_legal = format!("decode step {past}: suppression rejected every token in the vocabulary");
@@ -2824,5 +3081,146 @@ mod tests {
         assert_eq!(picker.verify(rows(), 2, &[5, 6, 3], 0).await.unwrap(), (2, 2));
         assert_eq!(picker.verify(rows(), 2, &[5, 6, 2], 0).await.unwrap(), (3, 7));
         assert_eq!(picker.verify(rows(), 2, &[4, 6, 2], 0).await.unwrap(), (0, 5));
+    }
+
+    #[tokio::test]
+    async fn suppress_and_timestamp_rule_enforces_whisper_no_timestamp_semantics() {
+        let device = crate::backend::cpu_device();
+        // Vocab 6: 0..=2 text, 3 = EOS, 4..=5 timestamps/specials above EOS.
+        // Step 0: id 5 (special) and id 1 (suppress) and id 3 (begin_suppress=EOS) are blocked -> picks 2.
+        // Step 1: id 3 (EOS) is now allowed -> picks 3 and stops.
+        let rows: [[f32; 6]; 2] = [
+            [0.0, 9.0, 2.0, 8.0, 10.0, 11.0],
+            [0.0, 9.0, 1.0, 8.0, 10.0, 11.0],
+        ];
+        let rule = SuppressAndTimestamp::no_timestamps(vec![1], vec![3], 3);
+        let opts = SamplerOptions {
+            logprobs: true,
+            logit_rules: vec![Arc::new(rule)],
+            ..SamplerOptions::greedy()
+        };
+        let out = generate_loop(
+            |_ids, past, _need| {
+                let row = rows[past.min(1)];
+                Some(Tensor::<1>::from_floats(row, &device).reshape([1, 6]))
+            },
+            &[0],
+            8,
+            &opts,
+            |id| id == 3,
+            |_| ControlFlow::Continue(()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.ids, vec![2]);
+        assert_eq!(out.finish, Finish::Eos);
+        assert_eq!(out.logprobs.len(), 2, "emitted token + EOS logprob");
+        // Logprobs are computed over raw unmasked logits.
+        assert!((out.logprobs[0] - log_softmax_at(&rows[0], 2)).abs() < 1e-6);
+        assert!((out.logprobs[1] - log_softmax_at(&rows[1], 3)).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn suppress_and_timestamp_rule_enforces_whisper_timestamp_alternation_and_monotonicity() {
+        let device = crate::backend::cpu_device();
+        // Vocab 8:
+        //   0, 1 = text tokens
+        //   2 = EOS
+        //   3 = <|notimestamps|>
+        //   4..=7 = timestamps <|0.00|>, <|0.02|>, <|0.04|>, <|0.06|>
+        let ts = TimestampRules {
+            timestamp_begin: 4,
+            timestamp_end: Some(7),
+            eos_id: 2,
+            no_timestamps_id: Some(3),
+            max_initial_timestamp_id: Some(5), // initial timestamp capped at 5
+            enabled: true,
+        };
+        let rule = SuppressAndTimestamp::with_timestamps(vec![], vec![], ts);
+        let opts = SamplerOptions {
+            logit_rules: vec![Arc::new(rule)],
+            ..SamplerOptions::greedy()
+        };
+        // Step 0 (emitted=[]): must pick timestamp <= 5; id 7 (9.0) and text 0 (8.0) masked -> picks 5.
+        // Step 1 (emitted=[5]): after opening timestamp, must pick text; timestamps 6/7 masked -> picks 0.
+        // Step 2 (emitted=[5, 0]): text was last; timestamps <= 5 masked (monotonic);
+        //   timestamp 6 (5.0) beats text 1 (1.0) -> picks closing timestamp 6.
+        // Step 3 (emitted=[5, 0, 6]): after closing timestamp, must pick timestamp >= 6 or EOS (2);
+        //   text 0 (9.0) masked, EOS (2) has 6.0 > ts 6/7 (1.0) -> picks EOS (2) and stops.
+        let rows: [[f32; 8]; 4] = [
+            [8.0, 0.0, 0.0, 10.0, 1.0, 4.0, 7.0, 9.0],
+            [3.0, 1.0, 0.0, 10.0, 9.0, 9.0, 9.0, 9.0],
+            [0.5, 1.0, 0.0, 10.0, 9.0, 9.0, 5.0, 2.0],
+            [9.0, 9.0, 6.0, 10.0, 9.0, 9.0, 1.0, 1.0],
+        ];
+        let mut step_idx = 0usize;
+        let out = generate_loop(
+            |_ids, _past, _need| {
+                let row = rows[step_idx.min(3)];
+                step_idx += 1;
+                Some(Tensor::<1>::from_floats(row, &device).reshape([1, 8]))
+            },
+            &[0],
+            8,
+            &opts,
+            |id| id == 2,
+            |_| ControlFlow::Continue(()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.ids, vec![5, 0, 6], "initial ts -> text -> monotonic closing ts -> EOS");
+        assert_eq!(out.finish, Finish::Eos);
+    }
+
+    #[tokio::test]
+    async fn suppress_and_timestamp_rule_composes_with_sampling_bias_and_constraint() {
+        let device = crate::backend::cpu_device();
+        // Rule suppresses id 0 and biases id 2 by +5.0; constraint allows {1, 2}.
+        let rule = SuppressAndTimestamp {
+            suppress: vec![0],
+            logit_bias: vec![(2, 5.0)],
+            ..SuppressAndTimestamp::default()
+        };
+        let opts = SamplerOptions {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 1.0,
+            seed: 42,
+            logit_rules: vec![Arc::new(rule)],
+            ..SamplerOptions::default()
+        };
+        struct OnlyOneOrTwo(usize);
+        impl Constraint for OnlyOneOrTwo {
+            fn allows(&self, id: u32) -> bool {
+                id == 1 || id == 2
+            }
+            fn accept(&mut self, _: u32) {
+                self.0 = self.0.saturating_sub(1);
+            }
+            fn is_complete(&self) -> bool {
+                self.0 == 0
+            }
+        }
+        let mut constraint = OnlyOneOrTwo(3);
+        let out = generate_loop(
+            |_ids, _past, _need| {
+                Some(Tensor::<1>::from_floats([20.0, 0.0, 0.0, 20.0], &device).reshape([1, 4]))
+            },
+            &[0],
+            5,
+            &opts,
+            |_| false,
+            |_| ControlFlow::Continue(()),
+            Some(&mut constraint),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.finish, Finish::Complete);
+        assert_eq!(out.ids.len(), 3);
+        assert!(out.ids.iter().all(|&id| id == 1 || id == 2));
+        // With +5.0 bias on id 2 over equal base logits, id 2 dominates.
+        assert!(out.ids.contains(&2));
     }
 }

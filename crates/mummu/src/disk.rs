@@ -21,15 +21,35 @@ use crate::onboard::{Block, Graph};
 /// A resident model.
 pub struct Stored {
     pub graph: Graph,
+    /// Resident `.mummu` v2 kind-less graph when opened via [`Stored::open_mummu`].
+    pub v2: Option<Arc<crate::onboard::v2::V2Graph>>,
 }
 
 impl From<Graph> for Stored {
     fn from(graph: Graph) -> Self {
-        Self { graph }
+        Self { graph, v2: None }
     }
 }
 
 impl Stored {
+    /// Open a single-file `.mummu` v2 model via zero-copy `mmap`
+    /// (`mummu_format::MummuFile`).
+    ///
+    /// # Errors
+    /// Returns a clear error if `path` is not `.mummu` v2, fails SHA-256 or
+    /// 4 KiB page-alignment validation, lacks required curve metadata, or is a
+    /// dense model.
+    pub fn open_mummu(path: &Path, device: &Device) -> Result<Self, String> {
+        let v2 = crate::onboard::open_mummu(path, device)?;
+        let graph = v2.shell_graph();
+        Ok(Self { graph, v2: Some(Arc::new(v2)) })
+    }
+
+    /// The loaded `.mummu` v2 kind-less graph, if opened via [`Self::open_mummu`].
+    #[must_use]
+    pub fn v2(&self) -> Option<&crate::onboard::v2::V2Graph> {
+        self.v2.as_deref()
+    }
     /// Direct GGUF runtime loading has been removed; convert to `.mummu` v2 first.
     ///
     /// # Errors
