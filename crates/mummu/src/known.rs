@@ -24,10 +24,12 @@
 //! hardware, nothing about whose it is.
 //!
 //! A file an app hands over itself may also hold compiled kernels for a card
-//! ([`import_with_kernels`]).
+//! ([`import_with_kernels`]); a release ships such files beside its binary
+//! and takes them all up at startup ([`import_shipped`]), so an update's
+//! changed kernels are not compiled and raced again on the first sentence.
 
 mod kernels;
-pub use kernels::{export_with_kernels, import_with_kernels};
+pub use kernels::{export_with_kernels, import_shipped, import_with_kernels};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -3,6 +3,9 @@ target/
 **/*.rs.bk
 *.pdb
 
+# compiled kernels a release ships (made on the card, per release; see kernels/README.md)
+/kernels/*.tunes.json
+
 # gate transcripts (tools/gates.sh); the numbers go in bench/BASELINE.md
 /bench/gate-runs/
 

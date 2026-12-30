@@ -159,6 +159,39 @@ pub fn import_with_kernels(text: &str) -> Result<(Start, usize), String> {
     Ok((start, new))
 }
 
+/// Every start-up file a release shipped in `dir` — the `*.tunes.json`
+/// files directly in it, in name order — taken up as
+/// [`import_with_kernels`], each with what came of it. A release carries
+/// these beside its binary (a `kernels` folder; see `kernels/README.md` in
+/// the repository), one per model and card it was made for, so the first
+/// sentence after an update does not pay to compile and race the changed
+/// kernels again. The folder is the app's own, which is what makes taking
+/// programs from it the same trust as the binary beside it; a file found
+/// beside weights is never taken this way. No folder, or none of those
+/// files in it, is nothing to do and costs nothing. One damaged file does
+/// not stop the rest, and a file for another card or another `CubeCL`
+/// version is simply never looked up.
+pub fn import_shipped(dir: &Path) -> Vec<(std::path::PathBuf, Result<(Start, usize), String>)> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tunes.json")))
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|p| {
+            let taken = std::fs::metadata(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|m| if m.len() > super::MAX_BYTES { Err("too large for a file of known tunes".into()) } else { std::fs::read_to_string(&p).map_err(|e| e.to_string()) })
+                .and_then(|text| import_with_kernels(&text));
+            (p, taken)
+        })
+        .collect()
+}
+
 /// The entry with kernels for the card of `h`, one of the same machine first.
 fn mine<'a>(b: &'a Bundle, h: &Hardware) -> Option<(&'a Entry, &'a Kernels)> {
     let of = || b.machines.iter().filter(|e| !h.gpus.is_empty() && e.hardware.gpus == h.gpus).filter_map(|e| Some((e, e.kernels.as_ref()?)));
@@ -186,6 +219,30 @@ mod tests {
         }
         assert!(!launch_pick("knobs-v1", "1 2 3"));
         assert!(take_bundle(b"kernels".to_vec()).is_none());
+    }
+
+    /// What a release ships is taken up whole: the start-up files in name
+    /// order, a damaged one reported and passed over, anything else in the
+    /// folder left alone, and no folder at all nothing to do.
+    #[test]
+    fn shipped_files_are_taken_up_and_the_rest_left() {
+        let dir = std::env::temp_dir().join(format!("mummu-shipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(import_shipped(&dir).is_empty(), "no folder, nothing to do");
+        std::fs::create_dir_all(dir.join("nested.tunes.json")).unwrap();
+        let id = "00000000000000e1";
+        let mut b = Bundle::new(id);
+        b.machines.push(Entry::new(id, Hardware::mine().clone(), BTreeMap::new()));
+        std::fs::write(dir.join("kokoro.tunes.json"), b.text()).unwrap();
+        std::fs::write(dir.join("broken.tunes.json"), "{").unwrap();
+        std::fs::write(dir.join("notes.txt"), b.text()).unwrap();
+        std::fs::write(dir.join("tunes.json"), b.text()).unwrap();
+        let taken = import_shipped(&dir);
+        let names: Vec<String> = taken.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["broken.tunes.json", "kokoro.tunes.json"], "only the start-up files, in name order");
+        assert!(taken[0].1.is_err(), "the damaged one is reported, not fatal");
+        assert!(taken[1].1.is_ok(), "and the one after it still counts: {:?}", taken[1].1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tunes keep their meaning for a reader that knows no kernels, and the
