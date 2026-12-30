@@ -13679,6 +13679,15 @@
   to any model that needs its whole input; and the full-precision convolution path was to skip
   chunks as int8 does (not checked whether that was added). Done when Kokoro is only settings,
   weights and a list of blocks, and one other model uses each shared part.
+  29 December 2026: the Whisper leg is done. The shared transform gained a power analysis
+  (`Stft::power` / `power_tensor`, frames as one matmul — the conv path repeats the input once
+  per bin, some 770 MB of copies at a recogniser's window), and Whisper's log-mel is now one
+  shared front end (`audio::mel::LogMel`) used by the model and by the converter's differentiable
+  judge front end, which had its own basis; the host spectrogram stays as the reference a test
+  checks the device form against (written, not run). Checked and still open: streaming windows
+  are still Kokoro's alone, and the full-precision stack path still runs every chunk (the frame
+  gate reaches only the int8 kernel's plan), so the item stays open for those two and the
+  done-when.
 - [ ] **Small numerical difference in the voiced excitation.** `audio::source::harmonics` computes
   the upsampling with separate multiply and add where PyTorch uses a fused one. SNR of this piece
   against PyTorch is 68 dB, and 147 dB with the fused form. Main at `4d797cb8` still has the
