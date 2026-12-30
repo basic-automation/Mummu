@@ -2327,7 +2327,9 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
 /// nothing wants the model; the default walk and the ordinary step serve
 /// meanwhile. So are the knobs of a graph on the card, whole or split between
 /// it and the host ([`KnobTuning`]): only the served copy runs its kernels,
-/// and what a copy on the host would pick was not timed there. How a prompt is best walked depends on the knobs, so weights not
+/// and what a copy on the host would pick was not timed there. A split
+/// model's idle tune is the whole placed tune — its host threads and
+/// speculation too, which nothing else ever races for it. How a prompt is best walked depends on the knobs, so weights not
 /// tuned yet leave that race to the load that has them.
 ///
 /// # Errors
@@ -2343,8 +2345,20 @@ pub fn tune_served(
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     part_shared_picks(id);
     if crate::onboard::place::split(graph) {
+        // A split model is tuned where it serves, in idle time, like one
+        // wholly on the card: no copy elsewhere runs its kernels. Its knobs
+        // may already stand final (borrowed, or raced in an earlier load)
+        // while its host threads and speculation were never raced at all, so
+        // the idle tune is left until a whole one has landed quiet
+        // ([`split_tuned`]), not only until the knobs stand.
         let knobs = KnobTuning::new(id, &prompt, device);
-        left.knobs = (!knobs.apply(graph)).then_some(knobs);
+        left.knobs = match knobs.put_on(graph) {
+            Some((all, busy)) => {
+                knobs.quiet.set(all && busy);
+                split_idle_left(all, busy, split_tuned(id)).then_some(knobs)
+            }
+            None => None,
+        };
     } else if saved_knobs(&graph_key(id, false, device), crate::backend::runtime_name(device)).is_some() {
         PROVISIONAL.set(false);
         tune_graph_settings(graph, id, &prompt, device, true)?;
@@ -2359,6 +2373,25 @@ pub fn tune_served(
         left.step = crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err();
     }
     Ok(left)
+}
+
+/// Has a split model's whole idle tune landed on this machine, timed quiet?
+/// Its knobs standing final does not say so: they may be borrowed, and its
+/// host threads and speculation have no other race. The mark is written by
+/// [`KnobTuning::run`] when such a tune ends not provisional; a busy ending
+/// leaves it unwritten and the tune queued again.
+fn split_tuned(id: &str) -> bool {
+    crate::persist::read(&split_tuned_key(id)).is_some()
+}
+
+fn split_tuned_key(id: &str) -> String {
+    format!("split-tuned-v1-{id}-{}", crate::persist::machine_fingerprint())
+}
+
+/// Is a split model's idle tune still owed? `all`: every knob has a pick;
+/// `busy`: the picks were timed on a busy machine; `tuned`: [`split_tuned`].
+const fn split_idle_left(all: bool, busy: bool, tuned: bool) -> bool {
+    !all || busy || !tuned
 }
 
 /// Whether an idle server's race has something to go on with, chosen while the
@@ -2398,11 +2431,11 @@ impl Quiet {
     }
 }
 
-/// What is raced on the served graph itself: the knobs of one on the card,
-/// whole or split between it and the host, not yet raced there (it answers
-/// with every knob exact until they are), or every choice of [`tune_graph`] that
-/// was timed while the machine was busy (it answers with what was chosen
-/// then). Those timed on a quiet one are final.
+/// What is raced on the served graph itself: the whole placed tune of one on
+/// the card, whole or split between it and the host, not yet raced there (it
+/// answers with every knob exact until they are), or every choice of
+/// [`tune_graph`] that was timed while the machine was busy (it answers with
+/// what was chosen then). Those timed on a quiet one are final.
 #[derive(Debug)]
 pub struct KnobTuning {
     id: String,
@@ -2438,6 +2471,7 @@ impl KnobTuning {
     /// Put `graph` at the cached picks (a knob without one at exact) without
     /// timing anything. Whether that is all there is to do: picks from a busy
     /// machine are to be raced again, whatever it is now.
+    #[cfg(test)]
     fn apply(&self, graph: &mut crate::onboard::Graph) -> bool {
         match self.put_on(graph) {
             Some((all, busy)) => {
@@ -2448,8 +2482,9 @@ impl KnobTuning {
         }
     }
 
-    /// [`Self::apply`], telling apart what there is: does every knob have a
-    /// pick, and were they timed on a busy machine? `None`: auto is off.
+    /// Put `graph` at the cached picks without timing anything, telling
+    /// apart what there is: does every knob have a pick, and were they timed
+    /// on a busy machine? `None`: auto is off.
     fn put_on(&self, graph: &mut crate::onboard::Graph) -> Option<(bool, bool)> {
         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
             return None;
@@ -2486,12 +2521,18 @@ impl KnobTuning {
         let sample = kept(None).filter(|(p, _)| *p == plan).map_or_else(|| Arc::new(LmSample::new(self.prompt.clone(), LM_SAMPLE_STEPS)), |k| k.1);
         PROVISIONAL.set(false);
         crate::onboard::place::hold(graph, true);
-        let done = crate::init::interruptible(stop, || {
-            redoing(true, || if split { tune_graph_knobs(graph, &self.id, &sample, &self.device) } else { tune_placed(graph, &self.id, &sample, &self.device) })
-        });
+        // The whole placed tune, split or not: a split model's host threads
+        // and speculation are raced nowhere else, and leaving them out kept
+        // its first choices for good. Each leg reads its own saved pick
+        // first, so a redo for busy knobs does not re-race what stands.
+        let done = crate::init::interruptible(stop, || redoing(true, || tune_placed(graph, &self.id, &sample, &self.device)));
         crate::onboard::place::release(graph);
         if matches!(done, Some(Ok(_))) {
-            self.quiet.set(PROVISIONAL.take());
+            let provisional = PROVISIONAL.take();
+            self.quiet.set(provisional);
+            if split && !provisional {
+                crate::persist::write(&split_tuned_key(&self.id), "1");
+            }
         } else {
             if done.is_none() {
                 kept(Some((plan, sample)));
@@ -3533,24 +3574,6 @@ impl crate::models::CausalLm for Moving<'_> {
 
 /// Drawn texts (of [`JUDGE_CHUNK`] tokens) expert use is first measured on.
 const PLACEMENT_CHUNKS: usize = 4;
-
-fn tune_graph_knobs(
-    graph: &mut crate::onboard::Graph,
-    id: &str,
-    sample: &Arc<LmSample>,
-    device: &burn::tensor::Device,
-) -> Result<Vec<usize>, String> {
-    let knobs = graph_knobs(graph, id, device);
-    let split = crate::onboard::place::split(graph);
-    let book = (Ledger::of(id, device), ledger::KNOBS);
-    let mut knobs = LmKnobs::new(&*graph, graph_key(id, split, device), Arc::clone(sample), device.clone(), knobs, book);
-    knobs.whereabouts = crate::onboard::place::whereabouts(graph);
-    let picks = tune_knobs(&mut knobs);
-    drop(knobs);
-    // Racing the two-pass output layer made a copy of it.
-    graph.settle_head();
-    picks
-}
 
 /// One retrieval probe: a query, its candidate documents, and which of them
 /// answers it. The set is small and fixed, so a tune's sample is the same
@@ -5186,6 +5209,39 @@ mod knob_tests {
         // One this version cannot read is raced again, not trusted.
         crate::persist::write(&drafts, "garbage");
         assert!(tune_served(&mut toy(), ID, prompt, &device, || panic!("tuned")).unwrap().knobs.is_some());
+        LOAD.set(None);
+    }
+
+    /// A split model is owed its whole idle tune — host threads and
+    /// speculation, not only its knobs — even when its knobs already stand
+    /// final, and only a quiet landing of that tune settles the debt. The
+    /// split graph itself needs a card, so what is shown here is the owing
+    /// and that an idle run races the legs beyond the knobs.
+    #[test]
+    fn a_split_model_is_owed_its_whole_idle_tune() {
+        const ID: &str = "split-owed";
+        // Owed while any leg is unraced or was timed busy; settled only when
+        // the knobs stand and a whole tune has landed quiet.
+        assert!(split_idle_left(false, false, false), "nothing raced");
+        assert!(split_idle_left(true, false, false), "knobs final, the rest never raced");
+        assert!(split_idle_left(true, true, true), "timed busy");
+        assert!(!split_idle_left(true, false, true), "landed quiet");
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let fp = crate::persist::cpu_fingerprint();
+        let threads = format!("threads-graph-v3-{ID}-{fp}");
+        for key in [&threads, &split_tuned_key(ID)] {
+            crate::persist::remove(key);
+        }
+        assert!(!split_tuned(ID));
+        LOAD.set(Some(0.0));
+        let mut g = crate::onboard::toys::Toy::plain().graph(&device);
+        let knobs = KnobTuning::new(ID, &[3, 1, 4, 1, 5], &device);
+        assert!(knobs.run(&mut g, || false).unwrap().is_some());
+        assert!(crate::persist::read(&threads).is_some(), "the idle run races the host threads too");
+        assert!(!split_tuned(ID), "the mark is a split model's alone");
+        crate::persist::write(&split_tuned_key(ID), "1");
+        assert!(split_tuned(ID));
         LOAD.set(None);
     }
 
