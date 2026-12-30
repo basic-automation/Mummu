@@ -12,10 +12,11 @@
 //!
 //! - a routed layer with experts at home: the piece before it ends in the
 //!   router and its top-k; the host queues the read of route and input,
-//!   starts the residents' recorded launch behind that copy, waits only
-//!   for the copy, computes the others meanwhile and writes their sum where
-//!   the next piece adds it ([`crate::nn::early_read::EarlyFloats`]). One
-//!   transfer each way, the second only when an expert was at home;
+//!   starts the residents' and always-on experts' recorded launch behind
+//!   that copy, waits only for the copy, computes the others meanwhile and
+//!   writes their sum where the next piece adds it
+//!   ([`crate::nn::early_read::EarlyFloats`]). One transfer each way, the
+//!   second only when an expert was at home;
 //! - a sparse-attention indexer while attention is dense: its key write
 //!   is recorded with its neighbours and the host keeps the key after the
 //!   replay. Once its rows select, the recordings are remade with the
@@ -136,8 +137,12 @@ enum Part {
 /// The middle of a split layer.
 struct Split {
     node: usize,
-    /// The residents' share, `[1, hidden]`.
+    /// The residents' share with the always-on experts' added, `[1, hidden]`:
+    /// started before the host's part, so both run meanwhile.
     here: Option<Recording<Tensor<2>>>,
+    /// `here` already added the always-on experts (and the layer's bias),
+    /// so the piece behind must not add them again.
+    always_here: bool,
     /// Route and input, queued for reading before the residents replay
     /// where the device allows it ([`crate::nn::early_read::EarlyFloats`]).
     read: Option<crate::nn::early_read::EarlyFloats>,
@@ -718,7 +723,7 @@ impl Parts {
                 let behind = from.map(|n| {
                     let Some(Part::Recorded { step, split: Some(s) }) = self.parts.last() else { unreachable!("a split layer ends a recorded piece") };
                     let sent = step.output().routed.as_ref().expect("it routed");
-                    (n, sent.x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home))
+                    (n, sent.x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home), s.always_here)
                 });
                 let start = from.unwrap_or(nodes.start);
                 let live = live(g, start);
@@ -756,10 +761,10 @@ impl Parts {
                     Box::new(move || {
                         u.with(|g, st| {
                             let mut slots = slots_of(&reads);
-                            if let Some((n, x, here, home)) = &behind {
+                            if let Some((n, x, here, home, always_here)) = &behind {
                                 let node = &g.nodes[*n];
                                 let r = node.block.routed().expect("a split node routes");
-                                let y = joined(r, x, here.as_ref(), home);
+                                let y = joined(r, x, here.as_ref(), home, *always_here);
                                 let w = y.dims()[1];
                                 slots[node.output] = Some(y.reshape([1, 1, w]));
                             }
@@ -842,14 +847,16 @@ fn sent(r: &ExpertLayer, x: Tensor<2>, route: Option<Tensor<2>>, table: Option<&
     Sent { x, route, here }
 }
 
-/// A split layer's output from both sums, its always-on experts' added.
-fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
+/// A split layer's output from both sums. Its always-on experts are added
+/// here unless `always_here`: the residents' recording already ran them,
+/// beside the host's experts instead of after them.
+fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>, always_here: bool) -> Tensor<2> {
     let home = lock(home).clone();
     let sum = match here {
         Some(y) => y.clone().add(home),
         None => home.add_scalar(0.0),
     };
-    super::run::with_always(r, x.clone(), sum, true)
+    if always_here { sum } else { super::run::with_always(r, x.clone(), sum, true) }
 }
 
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
@@ -906,7 +913,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     let table = bank.and_then(|b| b.table().cloned());
     let mut steps: Vec<(Recording<Sent>, Split)> = Vec::new();
     let behind = |steps: &[(Recording<Sent>, Split)]| {
-        steps.last().map(|(step, s)| (step.output().x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home)))
+        steps.last().map(|(step, s)| (step.output().x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home), s.always_here))
     };
     for (x, made) in xs.into_iter().zip(made) {
         let (last, r2, table) = (behind(&steps), Arc::clone(&r), table.clone());
@@ -914,7 +921,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
             &device,
             Box::new(move || {
                 let x = match &last {
-                    Some((at, here, home)) => after(&x, joined(&r2, at, here.as_ref(), home)),
+                    Some((at, here, home, always_here)) => after(&x, joined(&r2, at, here.as_ref(), home, *always_here)),
                     None => x.clone().add_scalar(0.0),
                 };
                 sent(&r2, x, made.clone(), table.as_ref())
@@ -926,9 +933,9 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
         let split = Split::new(&r, 0, step.output(), &device);
         steps.push((step, split));
     }
-    let (at, here, home) = behind(&steps)?;
+    let (at, here, home, always_here) = behind(&steps)?;
     let r2 = Arc::clone(&r);
-    let mut end = settled(&device, Box::new(move || joined(&r2, &at, here.as_ref(), &home)));
+    let mut end = settled(&device, Box::new(move || joined(&r2, &at, here.as_ref(), &home, always_here)));
     Some(median(Box::new(|| {
         for (step, split) in &mut steps {
             // SAFETY: every recording reads its closure's tensors, outputs of
@@ -962,18 +969,33 @@ impl Split {
     /// `sent`.
     fn new(r: &ExpertLayer, node: usize, sent: &Sent, device: &Device) -> Self {
         let k = r.pool.top_k(r.way().top_k);
-        let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
-            let x = sent.x.clone();
+        // The always-on experts run in this recording too, beside the host's
+        // experts, not in the piece behind after them. Where there are
+        // neither residents nor always-on experts there is nothing to start.
+        let shared = r.pool.has_always(r.layer) || !r.pool.plain_always(r.layer).is_empty();
+        let bank = sent.here.clone().zip(r.pool.bank(r.layer));
+        let here = (bank.is_some() || shared).then(|| {
+            let (x, r) = (sent.x.clone(), r.clone());
             // Borrowed: these parts outlive a request, and experts sent home
             // to make room for the next prompt have to leave the card then,
             // not at the decode step that finds them gone.
-            let bank = Arc::downgrade(&bank);
-            settled(device, Box::new(move || residents(&bank.upgrade().expect("the pool holds the bank while it is recorded"), &x, &route, k)))
+            let bank = bank.map(|(route, bank)| (route, Arc::downgrade(&bank)));
+            settled(
+                device,
+                Box::new(move || {
+                    let sum = match &bank {
+                        Some((route, bank)) => residents(&bank.upgrade().expect("the pool holds the bank while it is recorded"), &x, route, k),
+                        None => x.clone().cast(burn::tensor::DType::F32).zeros_like(),
+                    };
+                    super::run::with_always(&r, x.clone(), sum, true)
+                }),
+            )
         });
+        let always_here = here.is_some();
         // Only where residents replay is there a wait to move the read
         // ahead of; without them the plain read is the same transfer.
         let read = here.is_some().then(|| crate::nn::early_read::EarlyFloats::of(&[&sent.route, &sent.x], device)).flatten();
-        Self { node, here, read, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
+        Self { node, here, always_here, read, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
     }
 
     /// The host's part of a split layer, between the piece that routed and
@@ -997,7 +1019,7 @@ impl Split {
             let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
             (read.next().expect("the route"), read.next().expect("its input"))
         });
-        // The residents start now and overlap with the host.
+        // The residents and the always-on experts start now and overlap with the host.
         if let Some(h) = &mut self.here {
             // SAFETY: it reads the routing piece's outputs, owned by these
             // parts, and the bank, owned by the pool: whoever replays saw to
@@ -1146,6 +1168,29 @@ mod tests {
         assert_eq!(pool.moves(), before + 1, "nothing changed");
         set(0);
         assert!(pool.route_undecided() && pool.moves() == before + 2);
+    }
+
+    /// A split layer's always-on experts run in the middle recording, beside
+    /// the host's experts, and the piece behind does not add them again:
+    /// with no residents the recording is theirs alone, and joining it with
+    /// the home sum gives each of them once.
+    #[test]
+    fn the_shared_expert_runs_beside_the_hosts_not_after_them() {
+        let device = crate::backend::cpu_device();
+        let g = super::super::toys::Toy::mixture().graph(&device);
+        let r = routed_rows(&g).next().expect("a routed toy");
+        assert!(r.pool.has_always(r.layer), "the toy has a shared expert");
+        let x = Tensor::<2>::ones([1, super::super::toys::HIDDEN], (&device, burn::tensor::DType::F32));
+        let sent = Sent { x: x.clone(), route: x.clone(), here: None };
+        let split = Split::new(r, 0, &sent, &device);
+        assert!(split.always_here, "the middle recording holds the shared expert");
+        let here = split.here.as_ref().expect("a recording to start").output().clone();
+        let want = super::run::with_always(r, x.clone(), x.clone().zeros_like(), true);
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("reads back");
+        assert_eq!(read(here.clone()), read(want), "the shared expert alone, once");
+        let home = Mutex::new(x.clone().mul_scalar(2.0));
+        let y = joined(r, &x, Some(&here), &home, split.always_here);
+        assert_eq!(read(y), read(here.add(x.mul_scalar(2.0))), "joined without a second shared expert");
     }
 
     /// A recording is made under a route verdict: when a race settles late,

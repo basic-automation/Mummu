@@ -2703,9 +2703,30 @@ fn best_step_way(ways: &[StepWay], times: &[f64]) -> usize {
 
 /// Thread counts a team is raced at: a region's cost per kernel does not
 /// grow with its width, so its best one can differ from that of rayon calls.
+/// One and two short of every core are in: the thread driving the card and
+/// the host's own work need somewhere to run, and on a split model every
+/// kernel waits for the slowest thread (llama.cpp on 16 cores: 16 threads
+/// 1.4 to 1.8 tok/s, 8 threads 42.6 to 46.2).
 fn team_sizes() -> impl Iterator<Item = usize> {
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(move |n| *n < all).chain([all])
+    let mut sizes: Vec<usize> = std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
+    sizes.extend([all.saturating_sub(2), all.saturating_sub(1), all]);
+    sizes.retain(|&n| n >= 1);
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes.into_iter()
+}
+
+/// Thread counts [`race_threads`] races on `all` cores: powers of two, every
+/// core, and one and two short of every core, for the driver thread and the
+/// host's work beside the pool ([`team_sizes`] says why).
+fn thread_counts(all: usize) -> Vec<usize> {
+    let mut counts: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
+    counts.extend([all.saturating_sub(2), all.saturating_sub(1), all]);
+    counts.retain(|&n| (1..=all).contains(&n));
+    counts.sort_unstable();
+    counts.dedup();
+    counts
 }
 
 /// Each arm's best time for its steps of `widths` rows after the prompt, with
@@ -3454,8 +3475,7 @@ fn race_threads(
     if defer_at_load() {
         return Ok((all, false));
     }
-    let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
-    cands.push(all);
+    let mut cands = thread_counts(all);
     // Every performance-tier boundary (big | mid | little, P | E).
     cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
         *acc += n;
@@ -6262,6 +6282,17 @@ mod device_tests {
         lend("slope-none", 200, "");
         assert_eq!(tune("slope-none", 5, false).0, 0);
         LOAD.set(None);
+    }
+
+    /// The thread races offer counts that leave cores for the driver, not
+    /// only powers of two and every core there is.
+    #[test]
+    fn thread_races_leave_cores_for_the_driver() {
+        assert_eq!(thread_counts(16), [2, 4, 8, 14, 15, 16]);
+        assert_eq!(thread_counts(8), [2, 4, 6, 7, 8]);
+        assert_eq!(thread_counts(4), [2, 3, 4]);
+        assert_eq!(thread_counts(2), [1, 2]);
+        assert_eq!(thread_counts(1), [1]);
     }
 
     /// A pick for more cores than an app has in the background runs on those
