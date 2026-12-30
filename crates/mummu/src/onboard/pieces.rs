@@ -11,10 +11,11 @@
 //! are recorded once each and replayed, and the host's part runs in between:
 //!
 //! - a routed layer with experts at home: the piece before it ends in the
-//!   router and its top-k; the host reads route and input together, starts
-//!   the residents' recorded launch, computes the others meanwhile and
-//!   writes their sum where the next piece adds it. One transfer each way,
-//!   the second only when an expert was at home;
+//!   router and its top-k; the host queues the read of route and input,
+//!   starts the residents' recorded launch behind that copy, waits only
+//!   for the copy, computes the others meanwhile and writes their sum where
+//!   the next piece adds it ([`crate::nn::early_read::EarlyFloats`]). One
+//!   transfer each way, the second only when an expert was at home;
 //! - a sparse-attention indexer while attention is dense: its key write
 //!   is recorded with its neighbours and the host keeps the key after the
 //!   replay. Once its rows select, the recordings are remade with the
@@ -137,6 +138,9 @@ struct Split {
     node: usize,
     /// The residents' share, `[1, hidden]`.
     here: Option<Recording<Tensor<2>>>,
+    /// Route and input, queued for reading before the residents replay
+    /// where the device allows it ([`crate::nn::early_read::EarlyFloats`]).
+    read: Option<crate::nn::early_read::EarlyFloats>,
     /// The share from home, `[1, hidden]`, read by the next piece.
     home: Arc<Mutex<Tensor<2>>>,
     home_is_zero: bool,
@@ -966,18 +970,33 @@ impl Split {
             let bank = Arc::downgrade(&bank);
             settled(device, Box::new(move || residents(&bank.upgrade().expect("the pool holds the bank while it is recorded"), &x, &route, k)))
         });
-        Self { node, here, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
+        // Only where residents replay is there a wait to move the read
+        // ahead of; without them the plain read is the same transfer.
+        let read = here.is_some().then(|| crate::nn::early_read::EarlyFloats::of(&[&sent.route, &sent.x], device)).flatten();
+        Self { node, here, read, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
     }
 
     /// The host's part of a split layer, between the piece that routed and
     /// the one that adds both sums.
     fn middle(&mut self, r: &ExpertLayer, sent: &Sent, device: &Device) {
-        let read = {
+        // Queue the read first where it can be queued: the copy then sits
+        // between the routing piece and the residents in stream order, the
+        // card never idles waiting for the host to wake and launch them,
+        // and waiting for the copy does not wait for the residents behind
+        // it. Elsewhere the read is waited for before they start, as it
+        // always was.
+        let queued = self.read.as_ref().map(|read| {
             let _s = crate::prof::scope("moe.route");
-            Transaction::default().register(sent.route.clone()).register(sent.x.clone()).execute()
-        };
-        let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
-        let (route, x) = (read.next().expect("the route"), read.next().expect("its input"));
+            read.queue()
+        });
+        let read_now = queued.is_none().then(|| {
+            let read = {
+                let _s = crate::prof::scope("moe.route");
+                Transaction::default().register(sent.route.clone()).register(sent.x.clone()).execute()
+            };
+            let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
+            (read.next().expect("the route"), read.next().expect("its input"))
+        });
         // The residents start now and overlap with the host.
         if let Some(h) = &mut self.here {
             // SAFETY: it reads the routing piece's outputs, owned by these
@@ -985,6 +1004,14 @@ impl Split {
             // it that no bank was replaced since ([`identity`], [`time_row`]).
             unsafe { h.replay() };
         }
+        let (route, x) = match (queued, read_now) {
+            (Some(queued), _) => {
+                let mut rows = queued.wait().expect("the route and its input read back").into_iter();
+                (rows.next().expect("the route"), rows.next().expect("its input"))
+            }
+            (None, Some(read)) => read,
+            (None, None) => unreachable!("one of the two reads ran"),
+        };
         let home = r.pool.run_away(r.layer, &x, &route);
         if home.is_none() && self.home_is_zero {
             return;
