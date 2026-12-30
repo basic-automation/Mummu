@@ -219,6 +219,43 @@ impl Sent {
     }
 }
 
+/// Decode pieces queued on the card against a pool's banks while the host
+/// is still queueing the step that holds them: a split layer's route read
+/// and residents are queued before the host has read the route, decided
+/// which experts are away and written their sum, and the pieces behind it
+/// are queued as that sum lands. An exchange in that window would change
+/// who is resident under a route already made — the card would run one set
+/// of experts, the host would cover another — so
+/// [`ExpertPool::exchange`] and [`ExpertPool::exchange_later`] defer while
+/// the count stands. Between steps nothing is held: an exchange then is
+/// ordered behind whatever the card still has by the stream and by the
+/// confirmed table write both paths make before any byte is written over.
+#[derive(Clone, Default)]
+pub struct QueuedPieces(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+/// One step's pieces being queued ([`QueuedPieces`]): dropped however the
+/// step leaves, panic included, so a failed step never bars exchanges for
+/// good.
+#[must_use]
+pub struct QueuedGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl QueuedPieces {
+    fn begin(&self) -> QueuedGuard {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        QueuedGuard(std::sync::Arc::clone(&self.0))
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for QueuedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Wait for writes of [`super::kquant_gpu::write_rows`].
 fn confirmed(done: Vec<Tensor<1>>) -> Result<(), String> {
     if done.is_empty() {
@@ -509,13 +546,33 @@ impl ExpertPool {
         Ok(())
     }
 
+    /// Pieces of a decode step are being queued against this pool's banks
+    /// until the guard is dropped: no expert changes places meanwhile
+    /// ([`QueuedPieces`]). Held for the whole host side of a step recorded
+    /// in parts, and while a row is timed as such a step runs it.
+    pub fn queueing_pieces(&self) -> QueuedGuard {
+        self.queued.begin()
+    }
+
+    /// Are pieces queued against this pool's banks now
+    /// ([`Self::queueing_pieces`])?
+    #[must_use]
+    pub fn pieces_queued(&self) -> bool {
+        self.queued.any()
+    }
+
     /// Make `experts` the residents of `layer`, as many as there are now, by
     /// writing the arriving ones over the leaving ones: nothing is allocated
     /// and nothing that reads the bank has to be made again. Only between
     /// steps. The bytes written; `None`: the row holds no native bank of that
     /// size, or a write failed, and the row holds nothing
-    /// ([`Self::set_resident`] is the way then).
+    /// ([`Self::set_resident`] is the way then). `None` also while pieces
+    /// are queued ([`QueuedPieces`]): nothing changed, ask again between
+    /// steps.
     pub fn exchange(&self, layer: usize, experts: &[u16]) -> Option<u64> {
+        if self.pieces_queued() {
+            return None;
+        }
         let bank = self.bank(layer)?;
         if bank.table().is_none() || !bank.launches() {
             return None;
@@ -557,8 +614,14 @@ impl ExpertPool {
     /// `swaps` stop being served and the bytes of the arriving ones are
     /// started over theirs: those serve from the next call on, and run at
     /// home until then. Only between steps. The rows a write failed in hold
-    /// nothing afterwards; they are named.
+    /// nothing afterwards; they are named. While pieces are queued
+    /// ([`QueuedPieces`]) the whole call is deferred: `before` is handed
+    /// back untouched — its experts are not served yet either — and no swap
+    /// is sent, so the caller asks again between steps with what it got.
     pub fn exchange_later(&self, before: Option<Sent>, swaps: &[Swap]) -> (Vec<usize>, Option<Sent>) {
+        if self.pieces_queued() {
+            return (Vec::new(), before);
+        }
         let mut lost = Vec::new();
         let mut touched: Vec<(usize, Arc<RowBank>)> = Vec::new();
         if let Some(sent) = before {
@@ -1036,5 +1099,36 @@ mod tests {
             let y = pool.run_routed_device(0, choice, xt.clone(), false, &|x| pool.run_layer(0, x, &routing));
             close(read(y), "raced");
         });
+    }
+}
+
+#[cfg(test)]
+mod queued_tests {
+    use super::*;
+
+    /// While pieces are queued no expert changes places, by either path,
+    /// and what was on its way is handed back untouched; the bar lifts
+    /// when the last guard drops, a failed step's included.
+    #[test]
+    fn experts_are_not_exchanged_while_pieces_are_queued() {
+        let pool = ExpertPool::new(vec![Vec::<Arc<dyn ExpertExec>>::new()]);
+        assert!(!pool.pieces_queued());
+        let guard = pool.queueing_pieces();
+        assert!(pool.pieces_queued());
+        assert!(pool.exchange(0, &[]).is_none(), "deferred, not exchanged");
+        let (lost, sent) = pool.exchange_later(None, &[Swap { row: 0, out: 0, into: 1 }]);
+        assert!(lost.is_empty() && sent.is_none(), "no swap sent, nothing lost");
+        // A second step's pieces, and one that fails while queueing.
+        let inner = pool.queueing_pieces();
+        drop(inner);
+        assert!(pool.pieces_queued(), "the first step still queues");
+        drop(guard);
+        assert!(!pool.pieces_queued());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _queued = pool.queueing_pieces();
+            panic!("a step that fails while its pieces are queued");
+        }));
+        assert!(failed.is_err());
+        assert!(!pool.pieces_queued(), "a failed step bars nothing for good");
     }
 }

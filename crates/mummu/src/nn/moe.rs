@@ -1222,6 +1222,9 @@ pub struct ExpertPool {
     /// Disk-tier read-ahead ([`Self::prefetch_ahead`]): experts advised
     /// and bytes advised, over the pool's life.
     prefetched: [std::sync::atomic::AtomicU64; 2],
+    /// Decode pieces queued against this pool's banks, while the host is
+    /// still queueing the step ([`super::residency::QueuedPieces`]).
+    pub(super) queued: super::residency::QueuedPieces,
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
@@ -1314,6 +1317,7 @@ impl ExpertPool {
             kept: std::sync::atomic::AtomicU64::new(0),
             card_uses: std::sync::Mutex::default(),
             prefetched: Default::default(),
+            queued: Default::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
