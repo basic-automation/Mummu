@@ -10797,12 +10797,23 @@
   2026.** 512 tokens 1.5 to 2.0 s, 4,096 tokens 13.8 to 19.6 s. First suspect: `run_homes_each` from
   #228, which spreads one expert's rows over the threads. Compare with it undone. An earlier loss of
   about 5 s (15.2 to 15.8 s at 15:37 on 23 Dec, 20 s at 20:08) was never explained either.
-- [ ] **Hand a lone request's whole prompt to the model at once.** mummu-serve feeds 1,024 tokens at
+- [x] **Hand a lone request's whole prompt to the model at once.** mummu-serve feeds 1,024 tokens at
   a time, so experts lent to the card can go up four times for one prompt. Reading by layers was
   faster for repeated 4,096-token prompts in all eight comparisons of 25 Dec 2026: Qwen4-35B 11 to
   13 s against 19 to 46, Qwen3.6-35B 13 to 18 against 20 to 26. Conditions: a saved point where two
   prompts with the same beginning part, a stopped request still ends early, and the piece length
-  keeps its meaning. The two changes it waited for (#239, #253) are on main.
+  keeps its meaning. The two changes it waited for (#239, #253) are on main. Done 29 Dec 2026: a
+  lone admission hands over the whole prompt where the graph is split between card and memory
+  (`CausalLm::lone_prompt_span`), bounded by half the card's free memory priced at eight f32 rows
+  a token for the lanes waiting between layers; the layer-at-a-time walk still cuts it into the
+  placement's pieces, so the piece and its reserve keep their meaning and lent experts go up once
+  a layer. The saved parting point still cuts the span, and a stopped request ends at the next
+  node of the walk (its cancel rides the checkpoint every node asks, pool threads included), not
+  at the span's end. Beside live sequences and on a graph whole on the card the raced piece
+  stands. Left, stated plainly: a non-truncatable chat read whole keeps only its parting point
+  and its end, not the interval points piece-by-piece reading took; the other drivers (captured
+  one-chat, speculative, pictures) still feed pieces; and the timing itself — a 4,096-token
+  prompt on a split 35B against the figures above — is release testing, not measured here.
 - [ ] **Settle which way auto picks for each prompt size on the 35B files.** The race compares
   experts at home, lending from 16 rows on, and lending all. A quiet run before #228 read a repeated
   4,096-token prompt of Qwen3.6-35B in 5.2 s with experts lent from 16 rows on, 6.3 s with all lent

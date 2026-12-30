@@ -82,7 +82,7 @@ pub(super) struct Job {
     pub joined: bool,
     /// Raised when the request's client hangs up: a job still waiting for a
     /// slot is dropped unadmitted, and one being admitted stops its prefill
-    /// before the next chunk (see `Thread::admit`).
+    /// at the next node of its walk (see `Thread::admit`).
     pub cancel: Cancel,
 }
 
@@ -422,7 +422,7 @@ impl Thread {
     /// would run on this thread, and every live sequence in the batch would
     /// wait through it for nobody (on 2026-10-05, ten minutes per abandoned
     /// 4,800-token prompt). One that hangs up DURING its prefill stops it
-    /// before the next chunk.
+    /// at the next node of its walk.
     fn admit(&mut self, job: Job) -> Option<Job> {
         if abandoned(&job) {
             return None;
