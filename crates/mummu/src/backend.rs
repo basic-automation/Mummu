@@ -50,6 +50,13 @@ pub fn gpu_device() -> burn::tensor::Device {
 /// the discovered file (the container image pins one beside its models)
 /// keeps its say, and test builds keep the shared project cache, since
 /// their own cache folder is a per-process temporary one.
+///
+/// The unbounded race left below has a cost on a card that has never seen
+/// the model: with no bound there is no short circuit, so every autotune
+/// candidate compiles before the first answer (Kokoro's first sentence
+/// 133 s, 85 of them compiling losers). CubeCL 0.11.0-pre.3 has no setting
+/// to answer with the default candidate and race later; the upstream ask
+/// is written up in `docs/upstream-cubecl-autotune.md`.
 pub fn configure_runtime() {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
     {
@@ -2088,6 +2095,10 @@ mod tests {
         let class = |x| cubecl_runtime::tune::anchor(x, None, None, None);
         assert_eq!((class(33), class(47), class(64)), (64, 64, 64));
         assert!(matches!(CubeClRuntimeConfig::get().autotune.level, AutotuneLevel::Full));
+        // The short circuit itself stays enabled: it is the missing bound
+        // above that keeps it from firing, not a second switch
+        // (`docs/upstream-cubecl-autotune.md`).
+        assert!(!CubeClRuntimeConfig::get().autotune.disable_short_circuit);
     }
 
     /// The kernels live under Mummu's cache folder wherever the process was
