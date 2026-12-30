@@ -189,6 +189,29 @@ pub(crate) fn note(key: &str, value: &str) {
     }
 }
 
+/// The cached bytes for `key`, if any: [`read`] for packed binary forms
+/// (int8 layouts), too large and too exact for text.
+#[must_use]
+pub fn read_bytes(key: &str) -> Option<Vec<u8>> {
+    std::fs::read(path(key)).ok()
+}
+
+/// Store `value` under `key` (best effort, atomic): [`write`] for bytes.
+pub fn write_bytes(key: &str, value: &[u8]) {
+    if crate::init::stopped() {
+        return;
+    }
+    let p = path(key);
+    let Some(d) = p.parent() else { return };
+    if std::fs::create_dir_all(d).is_err() {
+        return;
+    }
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, value).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// A short key for this machine's CPU (core types, count, order,
 /// instruction sets): tunes keyed by it are redone on different hardware. How
 /// many of its cores the process may use just now is not in it: whoever

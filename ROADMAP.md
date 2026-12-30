@@ -12656,9 +12656,15 @@
   and run only the vocoder on new combinations. The front end was 3 to 7 s a sentence on the 10a
   when this was proposed, before tuning; measure its share again first. Reusing pitch or vocoder
   output for repeated words is a further guess that needs the recogniser check.
-- [ ] **Weights already packed on disk.** Loading rebuilds the int8 layout every time (about 2 s
+- [x] **Weights already packed on disk.** Loading rebuilds the int8 layout every time (about 2 s
   when proposed, 1.15 s on a quiet PC now). Storing the packed form or mapping it from the converted
   file is the main lever on loading time; same work as the loading item in the processor group.
+  Done 2026-12-29 (M-826, untested until release testing): the packed int8 conv form
+  (`QConv1d::encode`/`decode`, checksummed, shape-checked) is kept in Mummu's cache under the
+  weights identity + site + calibration hash, written when a load builds it and read back on later
+  loads through `QuantSite::quantise_packed` — the shared path, so the processor group's loading
+  item is the same work landed once. A stale, torn or wrong-shape file falls through to a rebuild.
+  Not yet measured: the load-time saving on a real Kokoro file.
 - [ ] **Speak ahead while idle.** Synthesize likely next lines on the slow cores while the phone is
   idle. Not built. It costs battery and memory, so it needs the memory work first and a limit chosen
   by Mummu.
