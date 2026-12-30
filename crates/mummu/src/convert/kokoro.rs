@@ -1376,37 +1376,17 @@ impl Watch for Probe {
 }
 
 /// Whisper's front end as tensor ops, differentiable: 24 kHz samples to
-/// its log-mel `[1, 80, 3000]` (linear resampling to 16 kHz, then
-/// [`crate::audio::mel::log_mel`]'s STFT, filters, `log10` and clamp).
+/// its log-mel `[1, 80, 3000]` (linear resampling to 16 kHz, then the
+/// shared [`crate::audio::mel::LogMel`]).
 pub struct MelFront {
-    /// `[402, 1, 400]`: windowed cos | sin.
-    basis: Tensor<3>,
-    /// `[80, 201]`.
-    filters: Tensor<2>,
+    mel: crate::audio::mel::LogMel,
     device: Device,
 }
-
-const MEL_FFT: usize = 400;
-const MEL_HOP: usize = 160;
 
 impl MelFront {
     #[must_use]
     pub fn new(n_mels: usize, device: &Device) -> Self {
-        let bins = MEL_FFT / 2 + 1;
-        let win: Vec<f32> = (0..MEL_FFT).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / MEL_FFT as f64).cos()) as f32).collect();
-        let mut b = vec![0.0f32; 2 * bins * MEL_FFT];
-        for k in 0..bins {
-            for i in 0..MEL_FFT {
-                let a = std::f64::consts::TAU * ((k * i) % MEL_FFT) as f64 / MEL_FFT as f64;
-                b[k * MEL_FFT + i] = win[i] * a.cos() as f32;
-                b[(bins + k) * MEL_FFT + i] = win[i] * a.sin() as f32;
-            }
-        }
-        Self {
-            basis: Tensor::from_data(TensorData::new(b, [2 * bins, 1, MEL_FFT]), device),
-            filters: Tensor::from_data(TensorData::new(crate::audio::mel::mel_filters(n_mels), [n_mels, bins]), device),
-            device: device.clone(),
-        }
+        Self { mel: crate::audio::mel::LogMel::new(n_mels, device), device: device.clone() }
     }
 
     /// 24 kHz → 16 kHz by linear interpolation (sample `n` at `1.5 n`).
@@ -1432,25 +1412,7 @@ impl MelFront {
     /// Log-mel `[1, n_mels, 3000]` of 16 kHz samples (padded or cut to 30 s).
     #[must_use]
     pub fn log_mel(&self, x: Tensor<1>) -> Tensor<3> {
-        let n = crate::audio::mel::N_SAMPLES;
-        let l = x.dims()[0].min(n);
-        let x = x.slice([0..l]);
-        let x = if l < n { Tensor::cat(vec![x, Tensor::<1>::zeros([n - l], &self.device)], 0) } else { x };
-        let pad = MEL_FFT / 2;
-        let idx: Vec<i32> = (1..=pad).rev().chain(0..n).chain((0..pad).map(|i| n - 2 - i)).map(|i| i as i32).collect();
-        let m = idx.len();
-        let src = x.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &self.device)).reshape([1, 1, m]);
-        let spec = conv1d(src, self.basis.clone(), None, ConvOptions::new([MEL_HOP], [0], [1], 1)); // [1, 402, 3001]
-        let bins = MEL_FFT / 2 + 1;
-        let frames = crate::audio::mel::N_FRAMES;
-        let re = spec.clone().slice([0..1, 0..bins, 0..frames]);
-        let im = spec.slice([0..1, bins..2 * bins, 0..frames]);
-        let power = (re.clone() * re + im.clone() * im).reshape([bins, frames]);
-        let mel = self.filters.clone().matmul(power).clamp_min(1e-10).log() / std::f64::consts::LN_10;
-        let top = mel.clone().max().detach();
-        let [nm, _] = mel.dims();
-        let floor = top.sub_scalar(8.0).reshape([1, 1]).repeat_dim(0, nm).repeat_dim(1, frames);
-        ((mel.max_pair(floor) + 4.0) / 4.0).reshape([1, nm, frames])
+        self.mel.forward_tensor(x)
     }
 }
 

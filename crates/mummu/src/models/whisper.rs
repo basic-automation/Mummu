@@ -14,9 +14,9 @@
 
 use std::path::Path;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
 
-use crate::audio::mel::{N_FRAMES, log_mel, mel_filters};
+use crate::audio::mel::LogMel;
 use crate::import::{ImportError, required_file};
 use crate::onboard::Graph;
 
@@ -79,7 +79,7 @@ pub struct Whisper {
     pub decoder: Graph,
     tokenizer: tokenizers::Tokenizer,
     device: Device,
-    mel_filters: Vec<f32>,
+    mel: LogMel,
 }
 
 fn f32s<const D: usize>(t: Tensor<D>) -> Vec<f32> {
@@ -105,19 +105,13 @@ impl Whisper {
             Some(path) => crate::onboard::onboard_pair_gguf(&path, device).map_err(|reason| parse(path, reason))?,
             None => crate::onboard::onboard_pair(dir, device)?,
         };
-        let mel_filters = mel_filters(config.num_mel_bins);
-        Ok(Self { config, encoder, decoder, tokenizer, device: device.clone(), mel_filters })
+        let mel = LogMel::new(config.num_mel_bins, device);
+        Ok(Self { config, encoder, decoder, tokenizer, device: device.clone(), mel })
     }
 
     /// Log-mel features `[1, n_mels, frames]` of 16 kHz mono `pcm`.
     fn mel(&self, pcm: &[f32]) -> Tensor<3> {
-        let n_mels = self.config.num_mel_bins;
-        let mel = log_mel(pcm, &self.mel_filters, n_mels);
-        Tensor::<1>::from_data(
-            TensorData::new(mel, [n_mels * N_FRAMES]),
-            (&self.device, crate::backend::float_dtype(&self.device)),
-        )
-        .reshape([1, n_mels, N_FRAMES])
+        self.mel.forward(pcm)
     }
 
     /// Encoder output `[1, frames/2, d]` for 16 kHz mono `pcm` (≤ 30 s; the
