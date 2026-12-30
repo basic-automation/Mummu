@@ -12052,7 +12052,16 @@
     into fixed page-locked memory and reads the host's sum from there. That saves 31 to 32 launches
     a token, about 2 ms, plus at most 1 ms from cheaper round trips. CubeCL waits at the end of a
     stream, so the host's read would also wait for the residents unless it can poll a flag the card
-    writes on the way; no such call exists in CubeCL or Mummu yet.
+    writes on the way; no such call exists in CubeCL or Mummu yet. Checked 29 Dec 2026: pinned
+    CubeCL still exposes neither its stream nor a buffer over outside memory, and a read issued
+    from another thread is synchronised against the recording's stream, so the mailbox cannot be
+    built from Mummu's side today; the flag is the upstream wish recorded below. What could be
+    done without it is: the read of route and input is now queued before the residents replay
+    (`EarlyFloats`, CUDA only), so the card goes routing, copy, residents with no idle stop for
+    the host's wake-up, and the host waits only for the copy's fence before computing at home.
+    The residents still replay as their own recording, so the 31 to 32 launches are not saved
+    and this stays open; whether the idle stop was worth anything, and the placement prices
+    measured through the same middle, are release testing.
   - [ ] **Stage b: the next pieces are queued ahead.** The card waits on a flag that the host sets
     once its sum is written. Worth 0 to 2 ms, only if the card is seen idle between pieces. A host
     that fails before setting the flag would hang the card, so every error path must release it, and
