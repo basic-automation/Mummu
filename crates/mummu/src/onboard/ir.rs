@@ -101,15 +101,22 @@ impl Routed {
     }
 
     /// What the pool's kernels choose this layer's experts by: `route`, the
-    /// choice made for the rows of the call, or its own router. `None`: they
-    /// do not know what its router does to the scores.
+    /// choice made for the rows of the call, or its own router, whose score
+    /// and bias they compute whatever they are. `None`: an expert is taken
+    /// out of its choice, which only the host masks.
     ///
     /// # Panics
     /// It follows another layer and `route` is `None`.
     #[must_use]
     pub fn choice<'a>(&'a self, pool: &ExpertPool, route: Option<&'a Tensor<2>>) -> Option<Choice<'a>> {
         match &self.by {
-            By::Router(r) => r.gate.plain().map(|shares| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), shares }),
+            By::Router(r) => r.gate.on_card().then(|| Choice::Router {
+                router: &r.linear,
+                k: pool.top_k(self.top_k),
+                shares: r.gate.shares(),
+                score: r.gate.score,
+                bias: r.gate.bias.as_ref().map(burn::module::Param::val),
+            }),
             By::Block { .. } => Some(Choice::Made(route.expect("a layer that follows is given the choice of its rows"))),
         }
     }
@@ -127,10 +134,11 @@ impl Routed {
     }
 
     /// Can `device` run this layer without the host having to choose: the
-    /// choice comes to it, or its router is there and one the kernels know.
+    /// choice comes to it, or its router is there, its score and bias being
+    /// ones the kernels compute.
     #[must_use]
     pub fn chosen_on(&self, device: &burn::tensor::Device) -> bool {
-        self.router().is_none_or(|r| r.gate.plain().is_some() && r.linear.weight.val().device() == *device)
+        self.router().is_none_or(|r| r.gate.on_card() && r.linear.weight.val().device() == *device && r.gate.bias.as_ref().is_none_or(|b| b.val().device() == *device))
     }
 }
 

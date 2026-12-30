@@ -368,7 +368,7 @@ mod tests {
                 (t, e) => ((t * 31 + e * 17) % 23) as f32 / 7.0 + if e == 0 { 1.0 } else { 0.0 },
             })
             .collect();
-        let route = moe_route(Tensor::from_data(TensorData::new(logits, [tokens, n]), &device), k, crate::nn::Shares::Renormalized);
+        let route = moe_route(Tensor::from_data(TensorData::new(logits, [tokens, n]), &device), k, crate::nn::Shares::Renormalized, crate::nn::Score::Softmax, None);
         let r = host(route.clone());
         let mut by_expert = vec![(Vec::new(), Vec::new()); n];
         for t in 0..tokens {

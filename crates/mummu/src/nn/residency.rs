@@ -358,7 +358,7 @@ fn prompt_on_card(bank: &Arc<RowBank>, choice: Choice<'_>, xt: &Tensor<2>) -> Op
     /// Arm 0 routes on the host; the others are the tiles' levels.
     fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>) -> Option<(super::launch::Config, f64)> {
         race_prompt(t, &bank.device, arms, "a prompt's experts routed by the host, or on the card by tiles", &|a| {
-            Cores::of(a).and_then(|cores| card(bank, choice, xt, cores)).map_or_else(|| host(bank, choice, xt), |y| y.0)
+            Cores::of(a).and_then(|cores| card(bank, choice.clone(), xt, cores)).map_or_else(|| host(bank, choice.clone(), xt), |y| y.0)
         })
     }
     let level = tiles_level(bank);
@@ -375,8 +375,8 @@ fn prompt_on_card(bank: &Arc<RowBank>, choice: Choice<'_>, xt: &Tensor<2>) -> Op
     // A made choice costs neither arm a router.
     let kernel = if matches!(choice, Choice::Made(_)) { "moe-prompt-made-v1" } else { "moe-prompt-route-v2" };
     let shape = prompt_shape(kernel, bank, banks, tokens, k, level);
-    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, choice, xt), || {
-        let router = if let Choice::Router { router, shares, .. } = choice { Some((router.clone(), shares)) } else { None };
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, choice.clone(), xt), || {
+        let router = if let Choice::Router { router, shares, score, bias, .. } = &choice { Some(((*router).clone(), *shares, *score, bias.clone())) } else { None };
         let (bank, device, arms) = (Arc::downgrade(bank), bank.device.clone(), arms.clone());
         Later {
             bytes: (tokens * k * (3 * banks[0].out() + 3 * hidden) * 4) as u64,
@@ -393,7 +393,7 @@ fn prompt_on_card(bank: &Arc<RowBank>, choice: Choice<'_>, xt: &Tensor<2>) -> Op
                     .collect();
                 let xt = Tensor::from_data(TensorData::new(v, [tokens, hidden]), (&device, crate::backend::float_dtype(&device)));
                 let made = made_up(tokens, bank.len(), k, tokens, &device);
-                let choice = router.as_ref().map_or(Choice::Made(&made), |(router, shares)| Choice::Router { router, k, shares: *shares });
+                let choice = router.as_ref().map_or(Choice::Made(&made), |(router, shares, score, bias)| Choice::Router { router, k, shares: *shares, score: *score, bias: bias.clone() });
                 race(t, &arms, &bank, choice, &xt)
             }),
         }
@@ -1005,14 +1005,14 @@ mod tests {
         let xt = fill(tokens, hidden, 37) / 20.0;
         let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
 
-        let choice = Choice::Router { router: &router, k, shares: crate::nn::Shares::Renormalized };
+        let choice = Choice::Router { router: &router, k, shares: crate::nn::Shares::Renormalized, score: crate::nn::Score::Softmax, bias: None };
         let routing = crate::nn::moe::softmax_route(&router, xt.clone(), n, k, true);
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
         let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
         let want = read(ExpertPool::run_each_resident(&xt, &active, &execs));
         let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
         let uses: Vec<u64> = routing.per_expert.iter().map(|r| r.0.len() as u64).collect();
-        assert!(pool.run_prompt_on_card(0, choice, &xt).is_none(), "tiles round, and nobody allowed it");
+        assert!(pool.run_prompt_on_card(0, choice.clone(), &xt).is_none(), "tiles round, and nobody allowed it");
         let _ = pool.take_uses();
 
         let p = Arc::new(crate::flex::switches::Profile::default());
@@ -1023,7 +1023,7 @@ mod tests {
                 let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(peak > 0.0 && worst <= 4e-3 * peak, "{what}: {worst} of {peak}");
             };
-            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, choice, &xt));
+            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, choice.clone(), &xt));
             for _ in 0..2 {
                 close(read(judged().expect("a whole row of tiles")), "routed on the card");
             }

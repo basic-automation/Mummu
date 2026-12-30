@@ -623,11 +623,18 @@ pub(crate) fn write_rows(into: &Tensor<2, Int>, new: Tensor<2, Int>, at: usize) 
 }
 
 /// Router logits `[t, e]` → device routing `[t, 2k]` (weights, then ids as
-/// f32): softmax, top-k and the weights `shares` says, in one kernel.
+/// f32): `score`, top-k by the scores with `bias` added for the choice
+/// alone, and the weights `shares` says, in one kernel.
 #[must_use]
-pub fn moe_route(logits: Tensor<2>, k: usize, shares: super::Shares) -> Tensor<2> {
+pub fn moe_route(logits: Tensor<2>, k: usize, shares: super::Shares, score: super::Score, bias: Option<Tensor<1>>) -> Tensor<2> {
     let l = logits.cast(burn::tensor::FloatDType::F32);
-    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, shares.code()))
+    // Without a bias the logits stand in for it, unread: making a tensor to
+    // say nothing would cost a launch's worth of bookkeeping a layer.
+    let (b, biased) = match bias {
+        Some(b) => (b.to_device(&l.device()).cast(burn::tensor::FloatDType::F32), 1),
+        None => (l.clone().reshape([l.dims()[0] * l.dims()[1]]), 0),
+    };
+    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), b.into_dispatch(), k, shares.code(), score.code(), biased))
 }
 
 /// Do the grouped kernels ([`moe_swiglu`], [`super::moe_tiles_gpu`],
@@ -751,11 +758,13 @@ pub trait KQuantGpuOps: Backend {
     /// `into`'s rows from `at` on become `new` (both u32), in place. `[1]`,
     /// so that there is something to wait for.
     fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self>;
-    /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k softmax
-    /// weights ([`super::Shares::code`]) then the k expert
-    /// ids as f32 (exact below 2^24). One plane per row, nothing leaves the
-    /// device (llama.cpp's fused `topk_moe`).
-    fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self>;
+    /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k weights
+    /// ([`super::Shares::code`]) of the [`super::Score::code`] scores, the
+    /// choice by those with `bias [e]` added when `biased`, then the k
+    /// expert ids as f32 (exact below 2^24). One plane per row, nothing
+    /// leaves the device (llama.cpp's fused `topk_moe`).
+    #[allow(clippy::too_many_arguments)]
+    fn kq_moe_route(logits: FloatTensor<Self>, bias: FloatTensor<Self>, k: usize, norm: u32, score: u32, biased: u32) -> FloatTensor<Self>;
     /// Grouped GEMV over an expert bank (`w`/`w2` = every expert's blocks
     /// stacked, `[e·out, words]`) indexed by `route`'s device ids.
     /// `epi` 3: `x [t, in]` → `[t·k, out]`, slot `(i, s)` =
@@ -1047,7 +1056,7 @@ pub(super) mod cube_impl {
 
     /// [`KQuantGpuOps::kq_moe_route`]: one plane per router row.
     #[cube(launch_unchecked)]
-    fn moe_route_kernel(logits: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] norm: u32) {
+    fn moe_route_kernel(logits: &Tensor<f32>, bias: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] norm: u32, #[comptime] score: u32, #[comptime] biased: u32) {
         let r = usize::cast_from(CUBE_POS_X);
         let lane = usize::cast_from(UNIT_POS_X);
         let ne_u = comptime!(ne as usize);
@@ -1064,33 +1073,52 @@ pub(super) mod cube_impl {
             m = f32::max(m, v);
             i += 32;
         }
-        let mx = plane_max(m);
-        let mut sum = 0.0f32;
-        let mut i = lane;
-        while i < ne_u {
-            let e = f32::exp(p[i] - mx);
-            p[i] = e;
-            sum += e;
-            i += 32;
-        }
-        let tot = plane_sum(sum);
-        let mut i = lane;
-        while i < ne_u {
-            p[i] = p[i] / tot;
-            i += 32;
+        if comptime!(score == 0) {
+            let mx = plane_max(m);
+            let mut sum = 0.0f32;
+            let mut i = lane;
+            while i < ne_u {
+                let e = f32::exp(p[i] - mx);
+                p[i] = e;
+                sum += e;
+                i += 32;
+            }
+            let tot = plane_sum(sum);
+            let mut i = lane;
+            while i < ne_u {
+                p[i] = p[i] / tot;
+                i += 32;
+            }
+        } else {
+            // Each on its own; a very negative logit overflows the
+            // exponential to a score of nothing, as on the host.
+            let mut i = lane;
+            while i < ne_u {
+                p[i] = 1.0f32 / (1.0f32 + f32::exp(-p[i]));
+                i += 32;
+            }
         }
         let orow = r * out.stride(0);
         let mut wsum = 0.0f32;
         let mut picked = Array::<f32>::new(comptime!(k as usize));
         #[unroll]
         for j in 0..kk {
-            // Lane-local best (lowest index on ties), then the plane's.
+            // Lane-local best (lowest index on ties), then the plane's. The
+            // bias is for the choice alone: the weight is the bare score.
             let mut bv = f32::new(-2.0);
+            if comptime!(biased == 1) {
+                // A biased score can sit below any bound the bare ones have.
+                bv = f32::new(-3.0e38);
+            }
             let mut bi = 0usize;
             let mut i = lane;
             while i < ne_u {
-                if p[i] > bv {
-                    bv = p[i];
+                let mut key = p[i];
+                if comptime!(biased == 1) {
+                    key += bias[i];
+                }
+                if key > bv {
+                    bv = key;
                     bi = i;
                 }
                 i += 32;
@@ -1099,11 +1127,16 @@ pub(super) mod cube_impl {
             let cand = select(bv == best, u32::cast_from(bi), 0xFFFF_FFFFu32);
             let win = plane_min(cand);
             let wi = usize::cast_from(win);
-            if lane == wi % 32 {
-                p[wi] = f32::new(-1.0);
+            if comptime!(biased == 1) {
+                picked[j] = plane_max(select(lane == wi % 32, p[wi], f32::new(-3.0e38)));
+            } else {
+                picked[j] = best;
             }
-            picked[j] = best;
-            wsum += best;
+            if lane == wi % 32 {
+                // Out of the choice for good, bias or none.
+                p[wi] = if comptime!(biased == 1) { f32::new(-3.0e38) } else { f32::new(-1.0) };
+            }
+            wsum += picked[j];
             if lane == 0 {
                 out[orow + kk + j] = f32::cast_from(win);
             }
@@ -1704,23 +1737,30 @@ pub(super) mod cube_impl {
             out
         }
 
-        fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self> {
+        fn kq_moe_route(logits: FloatTensor<Self>, bias: FloatTensor<Self>, k: usize, norm: u32, score: u32, biased: u32) -> FloatTensor<Self> {
             let logits = into_contiguous(logits);
+            let bias = into_contiguous(bias);
             let [t, e] = logits.meta.shape().dims::<2>();
             let client = logits.client.clone();
             let out = empty_device::<R, f32>(client.clone(), logits.device.clone(), Shape::new([t, 2 * k]));
             assert!(k <= e, "{k} of {e} experts");
-            // SAFETY: rows of `e` logits and `2k` answers, all the kernel reads.
+            assert!(biased == 0 || bias.meta.shape().num_elements() == e, "a bias an expert");
+            // SAFETY: rows of `e` logits, a bias the kernel reads only when
+            // `biased` (then `e` long, else the logits themselves stand in),
+            // and `2k` answers: all the kernel reads.
             unsafe {
                 moe_route_kernel::launch_unchecked::<R>(
                     &client,
                     CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
                     CubeDim::new_1d(32),
                     logits.into_tensor_arg(),
+                    bias.into_tensor_arg(),
                     out.clone().into_tensor_arg(),
                     u32::try_from(e).expect("experts fit u32"),
                     u32::try_from(k).expect("k fits u32"),
                     norm,
+                    score,
+                    biased,
                 );
             }
             out
@@ -1970,13 +2010,16 @@ mod fusion_impl {
         desc: CustomOpIr,
         k: usize,
         norm: u32,
+        score: u32,
+        biased: u32,
         _b: core::marker::PhantomData<B>,
     }
     impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for MoeRoute<B1> {
         fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
-            let ([l_ir], [out_ir]) = self.desc.as_fixed();
+            let ([l_ir, b_ir], [out_ir]) = self.desc.as_fixed();
             let l = handles.get_float_tensor::<B1>(l_ir);
-            let y = B1::kq_moe_route(l, self.k, self.norm);
+            let b = handles.get_float_tensor::<B1>(b_ir);
+            let y = B1::kq_moe_route(l, b, self.k, self.norm, self.score, self.biased);
             handles.register_float_tensor::<B1>(&out_ir.id, y);
         }
     }
@@ -2021,14 +2064,14 @@ mod fusion_impl {
     }
 
     impl<B: FusionBackend + KQuantGpuOps> KQuantGpuOps for Fusion<B> {
-        fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self> {
+        fn kq_moe_route(logits: FloatTensor<Self>, bias: FloatTensor<Self>, k: usize, norm: u32, score: u32, biased: u32) -> FloatTensor<Self> {
             let client = logits.client.clone();
             let t = logits.shape[0];
             let stream = StreamId::current();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([t, 2 * k]), DType::F32);
-            let desc = CustomOpIr::new("mummu_moe_route", &[logits.into_ir()], &[o]);
+            let desc = CustomOpIr::new("mummu_moe_route", &[logits.into_ir(), bias.into_ir()], &[o]);
             client
-                .register(stream, OperationIr::Custom(desc.clone()), MoeRoute::<B> { desc, k, norm, _b: core::marker::PhantomData })
+                .register(stream, OperationIr::Custom(desc.clone()), MoeRoute::<B> { desc, k, norm, score, biased, _b: core::marker::PhantomData })
                 .output()
         }
 
@@ -2357,8 +2400,8 @@ pub(crate) mod tests {
         let (g, u, d) = (gb.members(), ub.members(), db.members());
         let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
         for norm in [false, true] {
-            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, if norm { crate::nn::Shares::Renormalized } else { crate::nn::Shares::Scores });
-            let ones = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, crate::nn::Shares::Ones).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, if norm { crate::nn::Shares::Renormalized } else { crate::nn::Shares::Scores }, crate::nn::Score::Softmax, None);
+            let ones = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, crate::nn::Shares::Ones, crate::nn::Score::Softmax, None).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
             let rv: Vec<f32> = route.clone().into_data().convert::<f32>().try_into_vec().unwrap();
             assert!(ones[..k].iter().all(|w| w.to_bits() == 1f32.to_bits()) && ones[k..] == rv[k..], "the same choice, each whole");
             let m = logits.iter().copied().fold(f32::MIN, f32::max);
@@ -2403,6 +2446,56 @@ pub(crate) mod tests {
             for (a, b) in want.iter().zip(&y) {
                 assert!((a - b).abs() <= 1e-4 * scale, "combined {a} vs {b}");
             }
+        }
+    }
+
+    /// Sigmoid routing with a bias on the choice, on the card: the bias
+    /// chooses, the bare sigmoid weighs, and a bias past the bare scores'
+    /// range neither hides its expert nor lets a chosen one be chosen again.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_moe_route_sigmoid_with_a_bias() {
+        let device = crate::backend::cuda_device();
+        let (e, k) = (40usize, 4usize);
+        let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
+        // One expert lifted into the choice by its bias alone, one sunk out
+        // of it, the rest spread past the scores' own range.
+        let mut bias: Vec<f32> = (0..e).map(|i| ((i * 17 % 23) as f32 - 11.0) / 4.0).collect();
+        bias[3] = 5.0;
+        bias[7] = -5.0;
+        let score = |i: usize| 1.0f64 / (1.0 + (-f64::from(logits[i])).exp());
+        let mut order: Vec<usize> = (0..e).collect();
+        order.sort_by(|&a, &b| (score(b) + f64::from(bias[b])).total_cmp(&(score(a) + f64::from(bias[a]))).then(a.cmp(&b)));
+        let top = &order[..k];
+        assert!(top.contains(&3) && !top.contains(&7), "the bias is what chooses: {top:?}");
+        for shares in [crate::nn::Shares::Scores, crate::nn::Shares::Renormalized, crate::nn::Shares::Ones] {
+            let route = moe_route(
+                Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device),
+                k,
+                shares,
+                crate::nn::Score::Sigmoid,
+                Some(Tensor::<1>::from_data(TensorData::new(bias.clone(), [e]), &device)),
+            );
+            let rv: Vec<f32> = route.into_data().convert::<f32>().try_into_vec().unwrap();
+            let s: f64 = top.iter().map(|&i| score(i)).sum();
+            for (j, &i) in top.iter().enumerate() {
+                assert_eq!(rv[k + j] as usize, i, "{shares:?} slot {j} expert");
+                let want = match shares {
+                    crate::nn::Shares::Scores => score(i),
+                    crate::nn::Shares::Renormalized => score(i) / s,
+                    crate::nn::Shares::Ones => 1.0,
+                };
+                assert!((f64::from(rv[j]) - want).abs() <= 1e-6, "{shares:?} slot {j} weight {} vs {want}", rv[j]);
+            }
+        }
+        // Without the bias the same kernel chooses by the bare scores.
+        let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, crate::nn::Shares::Scores, crate::nn::Score::Sigmoid, None);
+        let rv: Vec<f32> = route.into_data().convert::<f32>().try_into_vec().unwrap();
+        let mut bare: Vec<usize> = (0..e).collect();
+        bare.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+        for (j, &i) in bare[..k].iter().enumerate() {
+            assert_eq!(rv[k + j] as usize, i, "bare slot {j} expert");
+            assert!((f64::from(rv[j]) - score(i)).abs() <= 1e-6, "bare slot {j} weight {} vs {}", rv[j], score(i));
         }
     }
 

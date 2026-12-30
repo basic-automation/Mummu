@@ -1549,7 +1549,7 @@ pub(crate) mod tests {
                     for with in [None, Some(&*beside)] {
                         let want: Vec<f64> = want.iter().zip(&more).zip(&plus).map(|((w, m), p)| w + if with.is_some() { *m } else { 0.0 } + f64::from(*p)).collect();
                         for made in [Some(Choice::Made(&route)), None].into_iter().take(if j == whole.len() { 2 } else { 1 }) {
-                            let got = values(bank.framed(made, with, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
+                            let got = values(bank.framed(made.clone(), with, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
                             let d = apart(&got, &want);
                             assert!(d < 1e-4, "{mix:?} gated {gated} {act:?} {c3:?}, choice {j}, chosen {}, beside {}: {d:.2e}", made.is_some(), with.is_some());
                         }
