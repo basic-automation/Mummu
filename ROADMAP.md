@@ -9253,10 +9253,16 @@
   busy PC (interrupted ten times, finished in the eleventh piece, compared again afterwards), but
   every setting ended at its default there and a 35B was never tried; its run on Qwen4-35B went into
   a timing session that did not happen.
-- [ ] **Kokoro's busy tunes are never redone while idle.** The idle redo covers language models
+- [x] **Kokoro's busy tunes are never redone while idle.** The idle redo covers language models
   only: a speech tune made on a busy machine is used as saved. Weight placement and precision levels
   kept from a busy moment were also outside #218; #224 handles placement timings. Next step: let the
-  voice join the same idle list.
+  voice join the same idle list. Done 2026-12-29: the voice is on `init`'s background queue, its
+  idle list — a busy-marked tune no longer counts as finished there, a background tune goes over
+  provisional (busy or borrowed) picks instead of finding them settled, and `Kokoro::poll_tune`
+  queues the redo in a quiet moment between utterances (one look a minute, as a served graph's
+  idle races) and switches when it lands; a redo timed busy again stays owed. Not yet shown live
+  busy-then-quiet on a real voice file, and the thread count a busy tune raced is not re-raced in
+  the background (untimed there, as for language models) — release testing.
 - [x] **Every machine tunes Kokoro once more after an update.** When options change, the saved key
   changes (`knobs-v24` on main) and every model is tuned again; on a phone that is the long
   background tune, with safe defaults meanwhile. The first tune also covers all core limits Android

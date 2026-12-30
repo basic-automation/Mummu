@@ -1115,6 +1115,14 @@ pub(crate) fn borrowed(id: &str) -> bool {
     saved_knobs(id, "").is_some_and(|c| !c.from.is_empty())
 }
 
+/// Were the picks of the knobs tuned under `id` timed on a busy machine?
+/// They serve as they are, and are raced again when the machine is quiet
+/// ([`KnobTuning`] for a served graph; [`crate::init`]'s background queue
+/// for the voice, which no server idles).
+pub(crate) fn busy_picks(id: &str) -> bool {
+    saved_knobs(id, "").is_some_and(|c| c.busy)
+}
+
 /// Do the borrowed `picks` hold here? Judged once together, then timed once
 /// against every knob exact: they stand unless that is clearly faster.
 fn picks_hold<M: AutoModel>(m: &mut M, knobs: &[Knob], picks: &[usize], quant: Option<&[bool]>) -> Result<bool, String> {
@@ -2146,7 +2154,7 @@ fn tune_graph_full(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
-    let redo = redo_borrowed(&graph_key(id, crate::onboard::place::split(graph), device));
+    let redo = redo_provisional(&graph_key(id, crate::onboard::place::split(graph), device));
     let picks = redoing(redo, || tune_graph_settings(graph, id, &prompt, device, false))?;
     // On the knobs as picked: the prefill arms decide what a row costs.
     if let Some(race) = BatchRace::start(graph, id, &prompt, device).filter(|r| !r.quiet.waits()) {
@@ -2386,7 +2394,7 @@ impl Quiet {
             return false;
         }
         *looked = Some(std::time::Instant::now());
-        !crate::known::restricted() && !machine_busy()
+        quiet_now()
     }
 }
 
@@ -3890,11 +3898,13 @@ pub fn file_id(path: &std::path::Path) -> String {
     id
 }
 
-/// Is this the background tune of weights whose picks under `id` were
-/// borrowed? Then it goes over them, instead of finding them settled.
-fn redo_borrowed(id: &str) -> bool {
+/// Is this the background tune of weights whose picks under `id` are only
+/// provisional — borrowed, or timed on a busy machine? Then it goes over
+/// them, instead of finding them settled. A load in front of somebody never
+/// does: it answers with them as they are.
+fn redo_provisional(id: &str) -> bool {
     let background = std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) || BG_POOL.with(|p| p.borrow().is_some());
-    REDO.get() || background && borrowed(id)
+    REDO.get() || background && (borrowed(id) || busy_picks(id))
 }
 
 /// How [`tune`] left a model.
@@ -3933,6 +3943,9 @@ thread_local! {
 pub(crate) fn background_queue(id: &str) -> crate::init::Stop {
     let stop = crate::init::Stop::default();
     if let Ok(mut b) = background().lock() {
+        // A tune of the same weights again (a busy one redone): the last
+        // one's landing is not this one's.
+        b.done.remove(id);
         b.pending.insert(id.to_string(), Arc::clone(&stop));
     }
     stop
@@ -3970,6 +3983,14 @@ pub(crate) fn with_background_pool<T>(pool: Arc<rayon::ThreadPool>, f: impl FnOn
 #[must_use]
 pub fn tune_ready(weights_id: &str) -> bool {
     background().lock().is_ok_and(|b| b.done.contains(weights_id))
+}
+
+/// The landed background tune of `weights_id` has been taken up: a later
+/// [`tune_ready`] is a later tune's.
+pub(crate) fn tune_seen(weights_id: &str) {
+    if let Ok(mut b) = background().lock() {
+        b.done.remove(weights_id);
+    }
 }
 
 pub(crate) fn background_pending(weights_id: &str) -> bool {
@@ -4022,7 +4043,7 @@ fn tune_sample<M: AutoModel>(m: &mut M, cpu: bool, calibrate: bool) -> Result<Tu
         m.set_pool(Some(Arc::clone(p)));
     }
     let _pool = TunePool(TUNE_POOL.replace(bg.clone()));
-    let redo = redo_borrowed(&m.weights_id());
+    let redo = redo_provisional(&m.weights_id());
     let (on, reference) = if calibrate {
         redoing(redo, || calibrate_with_reference(m, &ckey))?
     } else {
@@ -4051,8 +4072,8 @@ fn tune_sample<M: AutoModel>(m: &mut M, cpu: bool, calibrate: bool) -> Result<Tu
     // may be busy with another model.
     rayon::spawn_broadcast(|_| crate::flex::empty_heap());
     crate::flex::give_back();
-    // Borrowed picks serve until the background has gone over them.
-    let waits = bg.is_none() && background_pending(&m.weights_id()) && borrowed(&m.weights_id());
+    // Provisional picks serve until the background has gone over them.
+    let waits = bg.is_none() && background_pending(&m.weights_id()) && (borrowed(&m.weights_id()) || busy_picks(&m.weights_id()));
     Ok(if waits { Tuned::Deferred } else { Tuned::Done })
 }
 
@@ -4175,6 +4196,11 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
         crate::persist::write(key, &j);
     }
     Ok((on, Some(base)))
+}
+
+/// Is this a time a timing can be trusted, as far as one look says?
+pub(crate) fn quiet_now() -> bool {
+    !crate::known::restricted() && !machine_busy()
 }
 
 /// Is the machine too loaded for a timing to be trusted: other processes keep
@@ -5064,6 +5090,22 @@ mod knob_tests {
         c.picks.pop();
         crate::persist::write(&key("carried-lacking"), &serde_json::to_string(&c).unwrap());
         assert_eq!(tune("carried-lacking"), [1, 1], "knob 1 is new");
+    }
+
+    /// Busy picks are gone over by a background tune (the voice's idle
+    /// list), never by a load in front of somebody; quiet picks are final
+    /// in both.
+    #[test]
+    fn busy_picks_are_redone_in_the_background_only() {
+        let id = "busy-voice-picks";
+        for busy in [true, false] {
+            let c = serde_json::json!({ "state": null, "picks": [], "busy": busy, "loss": 0.0 });
+            crate::persist::write(&format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint()), &c.to_string());
+            assert_eq!(busy_picks(id), busy);
+            assert!(!redo_provisional(id), "a load answers with them as they are");
+            let pool = std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+            assert_eq!(with_background_pool(pool, || redo_provisional(id)), busy, "busy {busy}");
+        }
     }
 
     /// A choice from a busy machine is on an idle server's list whatever the
