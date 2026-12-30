@@ -12617,7 +12617,13 @@
 - [ ] **Unrecorded steps are not protected from a failed allocation.** #239 covers the recorded way
   of writing: it stops at the error, frees memory, reads the chat again and continues without lost
   or repeated words. The ordinary step, used by several chats at once, still has to get the same.
-  The price is one extra wait a token, meant to be timed and not yet done.
+  The price is one extra wait a token, meant to be timed and not yet done. (29 Dec 2026: the
+  ordinary drivers now get the same protection — `decode::secured` asks the device after every
+  unrecorded forward (prefill, plain and verify steps, and the constrained loop), and on a missing
+  allocation frees room beside the weights, reads the chat again from its history and retries, up
+  to the recorded step's tries; nothing is emitted from a forward that did not land. Still open for
+  the timing: what the extra wait a token costs several chats at once on a card is unmeasured, and
+  the drafter's own forwards and the lazy head are not yet covered.)
 - [ ] **Failed allocations of 4,096-token prompts should be the exception.** Last clean check: main
   b4bc1b16 of 26 Dec 2026, Qwen4-35B through the server, four rounds with 0 retries, 0 failed
   allocations and 6 of 6 answers right, at one prompt length of about 3,400 tokens. Repeat on the

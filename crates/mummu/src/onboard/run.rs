@@ -2307,6 +2307,10 @@ impl CausalLm for Graph {
         self.eos.contains(&id)
     }
 
+    fn make_room_after_failure(&self) -> bool {
+        super::place::make_room_after_failure(self)
+    }
+
     /// Wider than the default where auto picked that and the card has the room.
     fn prompt_piece(&self) -> usize {
         let usual = crate::decode::prefill_chunk_len();

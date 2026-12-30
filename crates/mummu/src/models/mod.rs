@@ -141,6 +141,15 @@ pub trait CausalLm {
         None
     }
 
+    /// A forward found no room on the card: free what can go (kept states,
+    /// then experts home) so the step can run again beside the weights.
+    /// Whether anything went. The ordinary decode drivers call this and
+    /// read the chat again, as the recorded step does (#239); a model with
+    /// nothing to free keeps the default.
+    fn make_room_after_failure(&self) -> bool {
+        false
+    }
+
     /// Full decode: prefill once, then one token per step, stopping at EOS,
     /// `max_tokens`, or a `Break` from `on_token` (streaming + cooperative
     /// cancellation). Greedy (`temperature == 0`) keeps the argmax on-device.
@@ -464,20 +473,28 @@ where
     let len = prompt_ids.len();
     let mut recorder = reuse.map(|r| r.recorder(len, crate::decode::prefill_chunk_len(), &cache));
     let piece = crate::reuse::prompt_piece(model, recorder.as_ref());
+    // Every token fed so far, so a step that finds no room can read the
+    // chat again from it ([`crate::decode::secured`]).
+    let mut fed: Vec<u32> = prompt_ids[..start].to_vec();
     let out = crate::decode::generate_loop_from(
         |ids, past, need_logits| {
-            let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, len, &mut cache, device);
-            let out = if need_logits {
-                Some(model.forward(ids, past, &mut cache, device))
-            } else {
-                model.forward_advance(ids, past, &mut cache, device);
-                None
-            };
-            if let Some(r) = recorder.as_mut()
-                && past < len
-            {
-                r.at(past + ids.len(), len, &cache);
-            }
+            let rebuild = fed.clone();
+            let out = crate::decode::secured(model, device, &mut cache, &rebuild, |cache| {
+                let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, len, cache, device);
+                let out = if need_logits {
+                    Some(model.forward(ids, past, cache, device))
+                } else {
+                    model.forward_advance(ids, past, cache, device);
+                    None
+                };
+                if let Some(r) = recorder.as_mut()
+                    && past < len
+                {
+                    r.at(past + ids.len(), len, cache);
+                }
+                out
+            });
+            fed.extend_from_slice(ids);
             out
         },
         prompt_ids,
