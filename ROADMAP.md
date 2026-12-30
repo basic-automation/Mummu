@@ -15181,6 +15181,14 @@
   the shared expert with the processor's experts, starting the next layer's copies during the
   present one, and the thread count in the race with cores left free for the driver. Next: check
   each on main and strike what exists.
+  - Checked 2026-12-29 (M-886). The shared expert did not overlap in a split decode step: it ran
+    in the piece behind, after the processor's experts. It now runs in the residents' recording,
+    started before the host's part, so the two overlap; a prompt or a batch still adds it after
+    the routed sum. The thread races offered only powers of two and every core; they now also
+    race one and two short of every core, leaving the driver somewhere to run — whether either
+    wins on the 35B is release testing. Copies are started between steps and serve from the next
+    call (`exchange_later`), so they overlap the following step, but no copy for the next layer
+    starts during the present one; that leg alone keeps this open.
 - [x] **How it runs experts split between processor and card (21 December, commit e1d0e16, read
   only).** "24 layers of processor experts" says where the weights live, not where they always run.
   For one token the experts of layers 0 to 23 run on the processor, but that is only 0.44 GB; for 32
