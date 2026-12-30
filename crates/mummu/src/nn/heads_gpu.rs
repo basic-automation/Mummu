@@ -6,11 +6,22 @@
 //! a join for `rotate_half` among them), each a pass over the prompt's rows
 //! in memory and a trip through the host's queue. The arithmetic is the same
 //! f32 one; [`heads`] races the two per shape.
+//!
+//! The kernel is portable — wgpu (Vulkan/DX12/Metal, so Mali included) as
+//! well as CUDA. Its one reduction, the norm's sum over a head, meets in
+//! shared memory rather than a `plane_sum`: a plane is the device's
+//! subgroup, whose width is 32 on CUDA but not everywhere (a Radeon's 64
+//! already mixes two rows in `kq_gemv_kernel`), so a plane reduction over a
+//! 32-lane row is a wrong answer waiting for a different card. See
+//! `docs/kernel-carry-over.md` for the rest of the kernels.
 
 use burn::backend::Backend;
+use burn::backend::Wgpu;
 use burn::backend::backend_extension;
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
+#[cfg(feature = "vulkan-spirv")]
+use burn::backend::Vulkan;
 use burn::backend::tensor::FloatTensor;
 use burn::nn::RmsNorm;
 use burn::tensor::{DType, Device, Tensor};
@@ -18,10 +29,11 @@ use burn::tensor::{DType, Device, Tensor};
 use super::launch::{self, Config, Later, Shape, Timer};
 use super::rope::apply_rope;
 
-/// Can `device` run the kernel for heads of width `hd`?
+/// Can `device` run the kernel for heads of width `hd`? CUDA and wgpu
+/// alike; the host keeps the tensor ops.
 #[must_use]
 pub fn supported(device: &Device, hd: usize) -> bool {
-    super::kquant_gpu::supported(device) && hd.is_multiple_of(8)
+    (super::kquant_gpu::supported(device) || super::linear::is_wgpu(device)) && hd.is_multiple_of(8)
 }
 
 /// One projection's rows `y [t, n · hd]` f32 (before its bias) on their way
@@ -121,7 +133,11 @@ pub fn heads(rows: Rows) -> Tensor<4> {
     rows.run(c[0] == 1)
 }
 
-#[backend_extension(Cuda: cfg(feature = "cuda"))]
+#[backend_extension(
+    Wgpu,
+    Vulkan: cfg(feature = "vulkan-spirv"),
+    Cuda: cfg(feature = "cuda"),
+)]
 /// The prompt's head kernel.
 pub trait HeadsGpuOps: Backend {
     /// See [`Rows`]; `has`: bit 0 a bias, 1 a norm, 2 `RoPE`.
@@ -129,7 +145,6 @@ pub trait HeadsGpuOps: Backend {
     fn prompt_heads(y: FloatTensor<Self>, bias: FloatTensor<Self>, gamma: FloatTensor<Self>, cos: FloatTensor<Self>, sin: FloatTensor<Self>, heads: usize, eps: f32, has: u32) -> FloatTensor<Self>;
 }
 
-#[cfg(feature = "cuda")]
 mod cube_impl {
     use super::HeadsGpuOps;
     use burn::backend::tensor::FloatTensor;
@@ -137,7 +152,7 @@ mod cube_impl {
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device};
     use cubecl::prelude::*;
 
-    /// Planes of a workgroup, one head of one row each.
+    /// Rows of a workgroup, one head of one prompt row each, 32 lanes wide.
     const PLANES: usize = 8;
 
     /// Four values of a head after bias and norm.
@@ -166,12 +181,18 @@ mod cube_impl {
         let half = comptime!(hd / 8);
         let id = usize::cast_from(CUBE_POS_X) * PLANES + usize::cast_from(UNIT_POS_Y);
         let lane = usize::cast_from(UNIT_POS_X);
-        if id < n * t {
-            let (r, h) = (id / n, id % n);
-            let at = r * (y.stride(0) / 4);
-            let mut rms = 1.0f32;
-            if comptime!(has & 2 != 0) {
-                let mut sum = 0.0f32;
+        let (r, h) = (id / n, id % n);
+        let at = r * (y.stride(0) / 4);
+        let mut rms = 1.0f32;
+        if comptime!(has & 2 != 0) {
+            // The lanes' partial sums meet in shared memory, not a
+            // `plane_sum`: a plane is the subgroup, 32 wide on CUDA and
+            // not everywhere, and this row is 32 lanes by construction.
+            // Every unit reaches the barrier — a row past the end
+            // contributes zero — since a barrier some units skip is not
+            // one a Vulkan device owes anybody.
+            let mut sum = 0.0f32;
+            if id < n * t {
                 let mut i = lane;
                 while i < words {
                     let v = value(y, bias, at, h * words + i, has);
@@ -179,8 +200,18 @@ mod cube_impl {
                     sum += v.extract(0usize) + v.extract(1usize) + v.extract(2usize) + v.extract(3usize);
                     i += 32;
                 }
-                rms = f32::sqrt(plane_sum(sum) / f32::cast_from(hd) + eps);
             }
+            let mut partials = Shared::<[f32]>::new_slice(comptime!(PLANES * 32));
+            let row = usize::cast_from(UNIT_POS_Y) * 32;
+            partials[row + lane] = sum;
+            sync_cube();
+            let mut total = 0.0f32;
+            for j in 0..32usize {
+                total += partials[row + j];
+            }
+            rms = f32::sqrt(total / f32::cast_from(hd) + eps);
+        }
+        if id < n * t {
             let mut i = lane;
             while i < words {
                 let mut v = value(y, bias, at, h * words + i, has);
@@ -236,7 +267,7 @@ mod cube_impl {
     }
 }
 
-#[cfg(all(feature = "fusion", feature = "cuda"))]
+#[cfg(feature = "fusion")]
 mod fusion_impl {
     use super::HeadsGpuOps;
     use burn::backend::tensor::FloatTensor;
@@ -275,25 +306,33 @@ mod fusion_impl {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
 
-    /// The kernel is the tensor ops to f32 rounding: with and without bias,
-    /// norm and `RoPE`, for heads narrower and wider than a plane's words.
+    /// The gate admits wgpu beside CUDA and keeps the host on tensor ops.
     #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_prompt_heads_match_the_tensor_ops() {
-        let device = crate::backend::cuda_device();
+    fn wgpu_is_supported_and_the_host_is_not() {
+        assert!(supported(&crate::backend::wgpu_device(), 128));
+        assert!(!supported(&crate::backend::wgpu_device(), 100));
+        assert!(!supported(&crate::backend::cpu_device(), 128));
+    }
+
+    /// The kernel is the tensor ops to f32 rounding: with and without bias,
+    /// norm and `RoPE`, for heads narrower and wider than a row's words.
+    /// Run on wgpu as well as CUDA: the norm's reduction is shared memory
+    /// precisely so a subgroup that is not 32 wide (Mali, a Radeon) still
+    /// answers, and only a run on such a device proves it.
+    fn prompt_heads_match_the_tensor_ops(device: &Device) {
         let fill = |n: usize, by: usize| TensorData::new((0..n).map(|i| ((i * by % 211) as f32 - 100.0) / 60.0).collect::<Vec<_>>(), [n]);
         for (heads, hd, t) in [(12usize, 128usize, 33usize), (3, 64, 130), (2, 24, 7), (2, 256, 19)] {
-            let (cos, sin) = crate::nn::rope::rope_tables(t, 5, hd, 1e4, &device);
+            let (cos, sin) = crate::nn::rope::rope_tables(t, 5, hd, 1e4, device);
             for has in 0..8 {
                 let rows = Rows {
-                    y: Tensor::<1>::from_data(fill(t * heads * hd, 37), &device).reshape([t, heads * hd]),
-                    bias: (has & 1 != 0).then(|| Tensor::from_data(fill(heads * hd, 53), &device)),
-                    norm: (has & 2 != 0).then(|| (Tensor::from_data(fill(hd, 71), &device), 1e-5)),
+                    y: Tensor::<1>::from_data(fill(t * heads * hd, 37), device).reshape([t, heads * hd]),
+                    bias: (has & 1 != 0).then(|| Tensor::from_data(fill(heads * hd, 53), device)),
+                    norm: (has & 2 != 0).then(|| (Tensor::from_data(fill(hd, 71), device), 1e-5)),
                     rope: (has & 4 != 0).then(|| (cos.clone(), sin.clone())),
                     heads,
                 };
@@ -305,5 +344,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_prompt_heads_match_the_tensor_ops() {
+        prompt_heads_match_the_tensor_ops(&crate::backend::cuda_device());
+    }
+
+    #[test]
+    #[ignore = "needs a wgpu device"]
+    fn wgpu_prompt_heads_match_the_tensor_ops() {
+        prompt_heads_match_the_tensor_ops(&crate::backend::wgpu_device());
     }
 }

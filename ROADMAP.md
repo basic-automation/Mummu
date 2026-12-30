@@ -12739,7 +12739,18 @@
     another Mali chip calls its speed very bad.
   - [ ] **What carries over.** Many of the newest kernels were built and tested only for CUDA. Find
     out which ones Mali can run, and repair faults in the shared code so other Vulkan devices gain
-    too.
+    too. (29 Dec 2026: audited in `docs/kernel-carry-over.md`. Nearly every gate funnels through
+    `kquant_gpu::supported`, and behind it the kernels reduce with `plane_sum` over 32-lane rows —
+    a plane is the subgroup, 64 wide on a Radeon, where `kq_gemv_kernel` already sums two rows
+    into one, so ungating without reworking reductions trades a missing kernel for a wrong one,
+    and the races time kernels without checking answers. The repair that carries is
+    `packed_gemv`'s: partials in shared memory behind `sync_cube`. First kernel repaired:
+    `heads_gpu` — its one `plane_sum` is shared memory now, every unit reaches the barrier, the
+    gate admits wgpu beside CUDA and the per-shape race still decides; parity test written for
+    wgpu beside the CUDA one, not run. Order for the rest in the doc: `gdn_gpu`, `packed_gpu`'s
+    one reduction, `full_gpu`'s gate (no plane ops, gate only), `kquant_gpu`, then the shuffle
+    kernels; tensor-core tiles stay CUDA extras. Item stays open: nothing has run on Mali, and
+    the first run on a new device should be the parity test, not a chat.)
   - [ ] **How the phone is shared.** Stretches of up to 28 minutes with breaks of at least 6, only
     while the other lane has released the phone; the work paused on 26 Dec before its turn came.
 - [ ] **llama.cpp on the phone's graphics chip for comparison.** The build failed because the Vulkan
