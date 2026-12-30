@@ -202,6 +202,19 @@ http-body = "1"
 # fallback renderer for checkpoints with no hardcoded family renderer.
 hf-chat-template = "1.0.0"
 
+# v2 AESB / MoE^2 / runtime foundation crates (see neon-plan.md):
+# - splimes: irregular-grid linear/quadratic/cubic/poly splines on CPU (rayon) & GPU (wgpu 30)
+# - curvo: pure-Rust NURBS & B-spline modeling/fitting
+# - faer: pure-Rust SIMD linear algebra (SVD, ridge regression, Procrustes bridges)
+# - petgraph: pathway DAGs (with skip hops), natural expert clustering, op_graph fusion
+# - sysinfo + nvml-wrapper: cross-platform consumer-first memory/thermal/GPU telemetry
+splimes = { version = "1.3", default-features = false, features = ["gpu", "serde"] }
+curvo = "0.5"
+faer = "0.24"
+petgraph = "0.8"
+sysinfo = "0.39"
+nvml-wrapper = "0.13"
+
 [profile.release]
 # Thin LTO: inference is GPU-kernel-bound, so fat LTO's extra minutes per link
 # buy almost nothing here while tripling the verify-loop cost. Revisit against

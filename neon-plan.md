@@ -250,3 +250,11 @@ v2 carries zero v1 backward compatibility. Every legacy v1 feature is either scr
   - **Capsule Overlays (`onboard/lora.rs`, `onboard/finetune.rs`):** Unify LoRA hot-swap into `.mummu` capsule overlays with first-class `Bridge`; on-device fine-tuning exports portable expert capsules directly.
 - **KEEP AS-IS:**
   - Zero optimization env vars CI gate (`tests/env_policy.rs`), single fixed device stream (`home.rs`), hardware/L2/VRAM/sysmon telemetry + no-iGPU-for-1-token-decode, fast-core CPU thread pools & Rayon grain races (`flex/grain.rs`), `gdn.rs` `recurrence_raced`, prompt-piece chunking, grammar/JSON constraints (`constrain.rs`), continuous static batching (`batch.rs`), RAG (`rag.rs`), and `mummu-serve` APIs + supervisor backstop.
+
+### 2.4 Shared Crate Stack (Avoiding Double Work)
+- **`splimes` (`basic-automation/splimes`, `1.3`, MIT, `wgpu 30` + `rayon`, behind `convert`):** Irregularly sampled linear, quadratic, cubic, and polynomial (degree 1–8) spline interpolation on CPU & GPU — directly powers non-uniform skip-hop pathway curves and gap refitting.
+- **`curvo` (`0.5`, behind `convert`):** Pure-Rust NURBS and B-spline curve fitting/evaluation.
+- **`faer` (`0.24`, behind `convert`):** Pure-Rust SIMD SVD, ridge regression, and Procrustes/low-rank `Bridge` fitting (zero BLAS/Fortran).
+- **`petgraph` (`0.8`):** Norm-aware pathway DAGs (with residual skip hops), natural expert clustering ($E$), and compiler-style `op_graph` fusion.
+- **`sysinfo` (`0.39`) + `nvml-wrapper` (`0.13`):** Cross-platform RAM/swap/CPU/thermal and safe NVIDIA GPU telemetry for sub-second consumer-first yield.
+- **Already in `Cargo.lock`:** `bytemuck`, `memmap2`, `gemm`, `rayon`, `sha2`.

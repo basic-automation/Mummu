@@ -49,7 +49,7 @@ jinja-template = ["dep:hf-chat-template"]
 # Converting a dense model into a mixture of experts (crate::convert): trains
 # the router and the experts by back-propagation, so it needs burn's autodiff
 # and optimisers. Off by default: nothing that runs a model needs either.
-convert = ["burn/optim"]
+convert = ["burn/optim", "dep:faer", "dep:splimes", "dep:curvo"]
 # Render `prof`'s folded stacks to flame-graph SVGs (pulls inferno, the pure
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
@@ -89,8 +89,15 @@ burn-fusion = { workspace = true, optional = true }
 burn-ir = { workspace = true, optional = true }
 derive-new = { workspace = true, optional = true }
 mummu-num = { workspace = true }
+mummu-format = { workspace = true }
 mummu-mix = { workspace = true }
 mummu-schedule = { workspace = true }
+petgraph = { workspace = true }
+sysinfo = { workspace = true }
+nvml-wrapper = { workspace = true }
+faer = { workspace = true, optional = true }
+splimes = { workspace = true, optional = true }
+curvo = { workspace = true, optional = true }
 hf-chat-template = { workspace = true, optional = true }
 wgpu = { workspace = true }
 # Pins the CUDA API level cubecl-cuda binds (driver + NVRTC, loaded at
