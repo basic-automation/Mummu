@@ -11,6 +11,7 @@ pub mod gdn;
 pub(crate) mod grain;
 pub mod insitu;
 pub mod kernels;
+pub mod ragged;
 pub mod registry;
 pub mod switches;
 pub mod team;

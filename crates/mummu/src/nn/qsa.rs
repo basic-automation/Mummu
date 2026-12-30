@@ -151,6 +151,13 @@ impl QsaIndexer {
         self.top_k + self.ratio - 1
     }
 
+    /// The most cells a query keeps under an optional `top_k` override
+    /// (auto-tune lever from [`super::static_kv::AttentionPolicy`]).
+    #[must_use]
+    pub fn keep_with(&self, top_k_override: Option<usize>) -> usize {
+        top_k_override.unwrap_or(self.top_k) + self.ratio - 1
+    }
+
     /// Append the raw keys of `t` new tokens and pool every block they
     /// complete. `k` is `[t, dim]` row-major.
     pub fn push_keys(&self, k: &[f32], state: &mut QsaState) {
@@ -192,22 +199,38 @@ impl QsaIndexer {
     /// every row keeps every visible cell (dense attention is exact).
     #[must_use]
     pub fn select_host(&self, q: &[f32], k: &[f32], t: usize, past: usize, state: &mut QsaState) -> Option<Vec<f32>> {
+        self.select_host_top_k(q, k, t, past, state, None)
+    }
+
+    /// [`Self::select_host`] with an optional runtime `top_k` override.
+    #[must_use]
+    pub fn select_host_top_k(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        t: usize,
+        past: usize,
+        state: &mut QsaState,
+        top_k_override: Option<usize>,
+    ) -> Option<Vec<f32>> {
         let (d, h, r) = (self.dim, self.heads, self.ratio);
+        let top_k = top_k_override.unwrap_or(self.top_k);
+        let keep = top_k + r - 1;
         self.settle(state);
         assert_eq!(state.len(d), past, "qsa: indexer cache holds {} tokens, past is {past}", state.len(d));
         self.push_keys(k, state);
         let n_kv = past + t;
-        if n_kv <= self.keep() {
+        if n_kv <= keep {
             return None;
         }
         let scale = 1.0 / f32_from_usize(d).sqrt();
-        let n_top = self.top_k / r;
+        let n_top = top_k / r;
         let mut mask = vec![DROPPED; t * n_kv];
         let turns = turns(self.rope_dim, self.theta);
         let pooled = &state.pooled[..];
         let select = |(i, row): (usize, &mut [f32])| {
             let p = past + i;
-            if p < self.keep() {
+            if p < keep {
                 row[..=p].fill(0.0);
                 return;
             }
@@ -275,12 +298,29 @@ impl QsaIndexer {
     /// # Panics
     /// A batch other than 1, or a state that does not hold `past` tokens.
     pub fn select(&self, x: &Tensor<3>, past: usize, state: &mut QsaState) -> Option<Tensor<4>> {
+        self.select_top_k(x, past, state, None)
+    }
+
+    /// [`Self::select`] with an optional runtime `top_k` override, enabling
+    /// auto-tune / [`super::static_kv::AttentionPolicy`] to tune sparse KV
+    /// block retention dynamically without rebuilding the indexer.
+    ///
+    /// # Panics
+    /// As [`Self::select`].
+    pub fn select_top_k(
+        &self,
+        x: &Tensor<3>,
+        past: usize,
+        state: &mut QsaState,
+        top_k_override: Option<usize>,
+    ) -> Option<Tensor<4>> {
         let [b, t, _] = x.dims();
         assert_eq!(b, 1, "qsa: batch 1 only");
         let read = |y: Tensor<3>| y.into_data().convert::<f32>().try_to_vec::<f32>().expect("qsa read back");
         let k = super::linear(&self.k_proj, x.clone());
         let n_kv = past + t;
-        if n_kv <= self.keep() {
+        let keep = self.keep_with(top_k_override);
+        if n_kv <= keep {
             // Dense is exact: only the keys are needed, and for later rows.
             // They are read whenever as many wait as are here already, so a
             // long answer reads a handful of times.
@@ -292,7 +332,7 @@ impl QsaIndexer {
         }
         let k = read(k);
         let q = read(super::linear(&self.q_proj, x.clone()));
-        let m = self.select_host(&q, &k, t, past, state)?;
+        let m = self.select_host_top_k(&q, &k, t, past, state, top_k_override)?;
         let device: Device = x.device();
         let dtype = crate::backend::float_dtype(&device);
         Some(Tensor::<2>::from_data(TensorData::new(m, [t, n_kv]), (&device, dtype)).reshape([1, 1, t, n_kv]))
@@ -534,5 +574,26 @@ mod tests {
             assert_eq!(recorded.len(8), past + 1);
             assert!(ix.select(&row, past, &mut now).is_none(), "row {past} is dense");
         }
+    }
+
+    #[test]
+    fn select_top_k_override_adjusts_sparse_block_budget() {
+        let mut rng = Rng(0xCAFE_4242);
+        let ix = indexer(&mut rng, 2, 8, 4, 16);
+        let device = crate::backend::cpu_device();
+        let n = 32;
+        let x = Tensor::<3>::from_data(TensorData::new(rng.vec(n * 8), [1, n, 8]), &device);
+
+        // Tighter top_k override (4 = 1 block) keeps fewer cells than default (16 = 4 blocks).
+        let (mut st_tight, mut st_default) = (QsaState::default(), QsaState::default());
+        let m_tight = ix.select_top_k(&x, 0, &mut st_tight, Some(4)).expect("sparse under top_k=4");
+        let m_default = ix.select_top_k(&x, 0, &mut st_default, None).expect("sparse under top_k=16");
+        let vt = m_tight.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let vd = m_default.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let kept_last = |v: &[f32]| v[(n - 1) * n..].iter().filter(|&&x| x == 0.0).count();
+        // Last row p = 31 (tail = 32, wait: (31+1)/4*4 = 32 so tail is empty and all 8 blocks are complete):
+        // top_k=4 keeps 4 cells; top_k=16 keeps 16 cells.
+        assert_eq!(kept_last(&vt), 4);
+        assert_eq!(kept_last(&vd), 16);
     }
 }

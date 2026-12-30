@@ -61,7 +61,44 @@ pub fn supported(device: &Device) -> bool {
 /// above. Before this, such a device dequantized every expert to f32.
 #[must_use]
 pub fn blocks_supported(device: &Device) -> bool {
-    supported(device) || format!("{device:?}").contains("Wgpu") || format!("{device:?}").contains("Vulkan")
+    let dbg = format!("{device:?}");
+    supported(device)
+        || dbg.contains("Wgpu")
+        || dbg.contains("Vulkan")
+        || dbg.contains("Metal")
+        || (cfg!(feature = "rocm") && (dbg.contains("Rocm") || dbg.contains("Hip")))
+}
+
+/// Kernel code for the unified 2-bit ternary precision tier ([`mummu_format::Precision::Q2`]):
+/// 32 values per block, laid out as 1 f32 scale word followed by 2 packed `u32` words
+/// (2 bits per weight, LSB-first, decoding `(code - 1) * d`).
+pub const Q2_CODE: u32 = 10;
+
+/// Kernel code for a `.mummu` v2 [`mummu_format::Precision`] tier.
+///
+/// `Q2` maps to [`Q2_CODE`] (unified 2-bit ternary, no bespoke legacy path);
+/// `Q4`/`Q5`/`Q6`/`Q8` map to their default block codes (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`);
+/// `F16`/`Bf16`/`F32` map to `7`/`8`/`9`.
+#[must_use]
+pub const fn precision_code(precision: mummu_format::Precision) -> u32 {
+    use mummu_format::Precision;
+    match precision {
+        Precision::Q2 => Q2_CODE,
+        Precision::Q4 => 0,
+        Precision::Q5 => 1,
+        Precision::Q6 => 2,
+        Precision::Q8 => 3,
+        Precision::F16 => 7,
+        Precision::Bf16 => 8,
+        Precision::F32 => 9,
+    }
+}
+
+/// Whether `width` is a valid ragged expert width (`0`, `2^a`, or `2^a + 2^b` with `width >= 2`),
+/// including non-32-padded power-of-2 tile widths (e.g. `2, 3, 4, 6, 8, 12, 16, 24`).
+#[must_use]
+pub const fn is_valid_ragged_width(width: usize) -> bool {
+    mummu_format::ExpertWidth::is_valid(width)
 }
 
 /// The kernel's comptime code for a kind.
@@ -99,6 +136,7 @@ pub(super) const fn block_words(code: u32) -> usize {
         5 => 6,
         7 | 8 => 16,
         9 => 32,
+        Q2_CODE => 3,
         _ => 9,
     }
 }
@@ -160,6 +198,12 @@ fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
                 v[j + 16] = crate::gguf::MXFP4_VALUES[usize::from(c >> 4)].cast_unsigned();
             }
             words_into(&v, &mut to[1..]);
+        }
+        Q2_CODE => {
+            // Unified 2-bit ternary block (32 values): f16 scale widened to f32 bits,
+            // followed by 8 bytes (2 u32 words) of packed 2-bit codes `(code - 1) * d`.
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            words_into(&b[2..10], &mut to[1..3]);
         }
         _ => {
             to[0] = f16_bits_to_f32_bits(&b[0..2]);
@@ -342,7 +386,10 @@ impl GpuWeight {
     /// multiple of 32. Only the framed kernels read a weight so; the GEMV
     /// and dequantize kernels here do not.
     pub(super) fn of_words(words: Tensor<2, Int>, code: u32, out: usize, inp: usize) -> Self {
-        debug_assert!(matches!(code, 6..=8) && inp % 32 == 0, "floats in blocks of 32");
+        debug_assert!(
+            matches!(code, 6..=10) && (inp % 32 == 0 || is_valid_ragged_width(inp)),
+            "floats/Q2 in blocks of 32 or valid ragged power-of-2 tile width"
+        );
         Self { words, code, out, inp }
     }
 
@@ -805,6 +852,15 @@ pub(super) mod cube_impl {
     pub(in crate::nn) fn flat(w: &Tensor<u32>, blk: usize, t: usize, #[comptime] code: u32) -> u32 {
         if comptime!(code == 3 || code == 6) {
             w[blk + 1 + t]
+        } else if comptime!(code == 10) {
+            // Unified 2-bit ternary: 4 two-bit codes in byte `t % 4` of word `1 + t / 4`,
+            // each decoding `(code - 1)` as a signed i8 byte (`(c + 255) & 0xFF`).
+            let b = byte(w[blk + 1 + t / 4], u32::cast_from(t % 4));
+            let c0 = ((b & 3u32) + 255u32) & 0xFFu32;
+            let c1 = (((b >> 2u32) & 3u32) + 255u32) & 0xFFu32;
+            let c2 = (((b >> 4u32) & 3u32) + 255u32) & 0xFFu32;
+            let c3 = (((b >> 6u32) & 3u32) + 255u32) & 0xFFu32;
+            c0 | (c1 << 8u32) | (c2 << 16u32) | (c3 << 24u32)
         } else {
             // Low nibbles are values 0..16, high ones 16..32.
             let half = u32::cast_from(t / 4 * 4);
@@ -2628,6 +2684,32 @@ mod layout_tests {
             let mut got = vec![0; block_words(code)];
             lay_block(code, &b, &mut got);
             assert_eq!(got, want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn q2_precision_and_ragged_widths_are_recognized() {
+        use mummu_format::Precision;
+        assert_eq!(precision_code(Precision::Q2), Q2_CODE);
+        assert_eq!(block_words(Q2_CODE), 3);
+        assert_eq!(block_values(Q2_CODE), 32);
+
+        // Lay out a 10-byte Q2 block (f16 scale + 8 bytes of 2-bit codes) into 3 device u32 words.
+        let scale_bits = half::f16::from_f32(0.5).to_bits().to_le_bytes();
+        let mut raw = [0u8; 10];
+        raw[0..2].copy_from_slice(&scale_bits);
+        raw[2..10].copy_from_slice(&[0xE4, 0x55, 0xAA, 0x00, 0x1B, 0x6C, 0x93, 0xFF]);
+        let mut got = [0u32; 3];
+        lay_block(Q2_CODE, &raw, &mut got);
+        assert_eq!(got[0], 0.5f32.to_bits());
+        assert_eq!(got[1], u32::from_le_bytes([0xE4, 0x55, 0xAA, 0x00]));
+        assert_eq!(got[2], u32::from_le_bytes([0x1B, 0x6C, 0x93, 0xFF]));
+
+        for w in [0usize, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 384] {
+            assert!(is_valid_ragged_width(w), "width {w} must be valid");
+        }
+        for bad in [1usize, 7, 11, 14, 15, 28] {
+            assert!(!is_valid_ragged_width(bad), "width {bad} must be rejected");
         }
     }
 

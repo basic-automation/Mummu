@@ -63,6 +63,8 @@ pub mod fresh;
 pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
+pub mod op_fusion;
+pub mod ragged_gpu;
 pub mod attn_gpu;
 pub mod full_gpu;
 pub mod early_read;

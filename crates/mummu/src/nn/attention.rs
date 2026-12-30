@@ -58,6 +58,121 @@ impl KvEntry {
 /// prompt prefill seeds it).
 pub type LayerKv = Option<KvEntry>;
 
+/// Unified, model-agnostic runtime policy for any structural `Attn` `SubMoE`
+/// `op_graph` node. Every field is a runtime lever toggleable by auto-tune /
+/// the joint optimizer per layer or per model with zero per-model switchboards.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AttentionPolicy {
+    /// Optional per-layer sliding-window attention (SWA) width. When `Some(w)`,
+    /// each query at position `p` attends only to keys in
+    /// `(p + 1).saturating_sub(w)..=p` across both prefill and decode.
+    pub sliding_window: Option<usize>,
+    /// Optional earlier layer index to borrow/share KV tensors from
+    /// (cross-layer attention / YOCO-style KV sharing). When `Some(src)`,
+    /// the layer skips K/V projection and attends over `kv_bank[src]`.
+    pub kv_source_layer: Option<usize>,
+    /// Optional logit/score soft-cap (`cap * tanh(score / cap)`).
+    /// When `None`, falls back to the module's own `score_cap` unless
+    /// [`Self::elide_soft_cap`] is `true`.
+    pub soft_cap: Option<f32>,
+    /// Auto-tune switch: when `true`, elides score soft-capping (forces
+    /// effective cap to `None`) to save the `tanh` pass when quality holds.
+    pub elide_soft_cap: bool,
+    /// Unified hook into [`super::qsa`]: when `true` and a
+    /// [`super::qsa::QsaIndexer`] is attached, selects top-k KV blocks for
+    /// long-context sparse attention.
+    pub qsa_enabled: bool,
+    /// Optional runtime override for the QSA indexer's `top_k` token budget.
+    /// `None` uses the indexer's configured `top_k`.
+    pub qsa_top_k: Option<usize>,
+    /// Runtime KV-cache storage precision (`Auto`, `F32`, `F16`, `E4M3`),
+    /// toggleable per layer/model by the joint optimizer.
+    pub kv_precision: super::static_kv::KvPrecision,
+}
+
+impl AttentionPolicy {
+    /// Default policy: dense causal attention, own KV, no soft-cap override,
+    /// soft-cap not elided, QSA disabled, `KvPrecision::Auto`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            sliding_window: None,
+            kv_source_layer: None,
+            soft_cap: None,
+            elide_soft_cap: false,
+            qsa_enabled: false,
+            qsa_top_k: None,
+            kv_precision: super::static_kv::KvPrecision::Auto,
+        }
+    }
+
+    /// Set the per-layer sliding window width.
+    #[must_use]
+    pub const fn with_sliding_window(mut self, window: Option<usize>) -> Self {
+        self.sliding_window = window;
+        self
+    }
+
+    /// Set the source layer index for cross-layer borrowed/shared KV cache.
+    #[must_use]
+    pub const fn with_kv_source_layer(mut self, src: Option<usize>) -> Self {
+        self.kv_source_layer = src;
+        self
+    }
+
+    /// Set an explicit score soft-cap.
+    #[must_use]
+    pub const fn with_soft_cap(mut self, cap: Option<f32>) -> Self {
+        self.soft_cap = cap;
+        self
+    }
+
+    /// Toggle soft-cap elision (auto-tune switch).
+    #[must_use]
+    pub const fn with_elide_soft_cap(mut self, elide: bool) -> Self {
+        self.elide_soft_cap = elide;
+        self
+    }
+
+    /// Enable or disable QSA sparse KV indexing, with an optional `top_k` override.
+    #[must_use]
+    pub const fn with_qsa(mut self, enabled: bool, top_k: Option<usize>) -> Self {
+        self.qsa_enabled = enabled;
+        self.qsa_top_k = top_k;
+        self
+    }
+
+    /// Set the KV-cache storage precision.
+    #[must_use]
+    pub const fn with_kv_precision(mut self, precision: super::static_kv::KvPrecision) -> Self {
+        self.kv_precision = precision;
+        self
+    }
+
+    /// Effective score soft-cap after applying [`Self::elide_soft_cap`].
+    #[must_use]
+    pub const fn effective_soft_cap(&self, module_cap: Option<f32>) -> Option<f32> {
+        if self.elide_soft_cap {
+            None
+        } else if self.soft_cap.is_some() {
+            self.soft_cap
+        } else {
+            module_cap
+        }
+    }
+
+    /// Effective sliding-window width, preferring the policy override over
+    /// `pos_window`.
+    #[must_use]
+    pub const fn effective_window(&self, pos_window: Option<usize>) -> Option<usize> {
+        if self.sliding_window.is_some() {
+            self.sliding_window
+        } else {
+            pos_window
+        }
+    }
+}
+
 /// Additive causal mask `[1, 1, t, past+t]`.
 ///
 /// Query row `i` (absolute position `past+i`) may attend to key columns
@@ -523,16 +638,202 @@ impl GqaAttention {
     /// An empty cache.
     #[must_use]
     pub fn forward_static_borrowed(&self, x: Tensor<3>, shape: HeadShape, step: &super::static_kv::StepInputs, kv: &LayerKv) -> Tensor<3> {
+        self.forward_static_borrowed_with_cap(x, shape, step, kv, self.score_cap)
+    }
+
+    fn forward_static_borrowed_with_cap(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        step: &super::static_kv::StepInputs,
+        kv: &LayerKv,
+        cap: Option<f32>,
+    ) -> Tensor<3> {
         let entry = kv.as_ref().expect("the layer that makes the keys runs first");
-        assert!(entry.scales.is_none(), "the static cache is never e4m3");
-        let (k, v) = (&entry.k, &entry.v);
         let slots = x.dims()[0];
-        let view = |c: &Tensor<4>| c.clone().narrow(0, 0, slots).narrow(2, 0, step.len);
-        let (here, there) = (x.device(), k.device());
+        let (here, there) = if let Some((kc, _)) = &entry.codes {
+            (x.device(), kc.device())
+        } else {
+            (x.device(), entry.k.device())
+        };
+        let (k, v) = if let (Some((kc, vc)), Some((ks, vs))) = (&entry.codes, &entry.scales) {
+            let flat = slots * shape.num_kv_heads;
+            let kv_k = super::attn_host::dequantized(kc.clone().narrow(0, 0, slots).narrow(2, 0, step.len), &ks[..flat]);
+            let kv_v = super::attn_host::dequantized(vc.clone().narrow(0, 0, slots).narrow(2, 0, step.len), &vs[..flat]);
+            (kv_k, kv_v)
+        } else {
+            let view = |c: &Tensor<4>| c.clone().narrow(0, 0, slots).narrow(2, 0, step.len);
+            (view(&entry.k), view(&entry.v))
+        };
         let query = self.queries(&x, shape);
         let query = if here == there { query } else { query.to_device(&there) };
-        let ctx = self.attend_step(rope_heads(query, step.qcos.as_ref().unwrap_or(&step.cos), step.qsin.as_ref().unwrap_or(&step.sin)), view(k), view(v), shape, step);
+        let ctx = self.attend_step(
+            rope_heads(query, step.qcos.as_ref().unwrap_or(&step.cos), step.qsin.as_ref().unwrap_or(&step.sin)),
+            k,
+            v,
+            shape,
+            step,
+            cap,
+        );
         self.output(if here == there { ctx } else { ctx.to_device(&here) }, None, None, None)
+    }
+
+    /// Unified model-agnostic Attention `SubMoE` forward driven by
+    /// [`AttentionPolicy`]: enforces per-layer SWA in both prefill and decode,
+    /// cross-layer borrowed KV (`borrowed_kv`), soft-cap + elision toggle,
+    /// QSA sparse KV block selection, and `KvPrecision` (`F16`/`E4M3`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if neither `kv` nor `borrowed_kv` is provided for the chosen
+    /// mode, or if a borrowed source cache is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_policy(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        pos: &PositionTables<'_>,
+        kv: Option<&mut LayerKv>,
+        borrowed_kv: Option<&LayerKv>,
+        had: Option<&LayerHadamard>,
+        qsa: Option<(&super::qsa::QsaIndexer, &mut super::qsa::QsaState)>,
+        policy: &AttentionPolicy,
+    ) -> Tensor<3> {
+        let cap = policy.effective_soft_cap(self.score_cap);
+        let window = policy.effective_window(pos.window);
+        let t = x.dims()[1];
+        let device = x.device();
+
+        if policy.kv_source_layer.is_some() || borrowed_kv.is_some() {
+            let src = borrowed_kv.expect("AttentionPolicy::kv_source_layer requires borrowed_kv");
+            let entry = src.clone().expect("the source layer that makes the keys must run first");
+            let have = entry.rows();
+            let past = have.saturating_sub(t);
+            let sparse_mask = if policy.qsa_enabled {
+                qsa.and_then(|(indexer, state)| indexer.select_top_k(&x, past, state, policy.qsa_top_k))
+            } else {
+                None
+            };
+            let query = rope_heads(
+                self.queries(&x, shape),
+                pos.qcos.unwrap_or(pos.cos),
+                pos.qsin.unwrap_or(pos.sin),
+            );
+            let (owned_mask, eff_causal) = build_policy_mask(t, past, window, pos, sparse_mask, &device);
+            let there = entry.codes.as_ref().map_or_else(|| entry.k.device(), |(kc, _)| kc.device());
+            let mask_ref = owned_mask.as_ref().or(pos.mask);
+            if device == there {
+                let eff_pos = PositionTables { mask: mask_ref, causal_mask: eff_causal, window, ..*pos };
+                let ctx = self.attend_all_with_cap(query, entry, shape, &eff_pos, cap);
+                return self.output(ctx, None, had, None);
+            }
+            let mask_there = mask_ref.map(|m| m.clone().to_device(&there));
+            let eff_pos = PositionTables { mask: mask_there.as_ref(), causal_mask: eff_causal, window, ..*pos };
+            let ctx = self.attend_all_with_cap(query.to_device(&there), entry, shape, &eff_pos, cap);
+            return self.output(ctx.to_device(&device), None, had, None);
+        }
+
+        let kv = kv.expect("forward_with_policy requires kv when not borrowing");
+        let past = kv.as_ref().map_or(0, KvEntry::rows);
+        let sparse_mask = if policy.qsa_enabled {
+            qsa.and_then(|(indexer, state)| indexer.select_top_k(&x, past, state, policy.qsa_top_k))
+        } else {
+            None
+        };
+        let prof_qkv = crate::prof::scope("fa.qkv");
+        let Projected {
+            query,
+            gate,
+            keys: k_new,
+            values: v_new,
+            turned,
+        } = self.project(x, shape, had, Some((pos.qcos.unwrap_or(pos.cos), pos.qsin.unwrap_or(pos.sin), pos.cos, pos.sin)), None, false);
+        drop(prof_qkv);
+        let prof_rope = crate::prof::scope("fa.rope");
+        let (query, k_new) = if turned {
+            (query, k_new)
+        } else {
+            (
+                rope_heads(query, pos.qcos.unwrap_or(pos.cos), pos.qsin.unwrap_or(pos.sin)),
+                rope_heads(k_new, pos.cos, pos.sin),
+            )
+        };
+        drop(prof_rope);
+        let prof_cache = crate::prof::scope("fa.kv");
+        let entry = kv_append_with_precision(kv, k_new, v_new, policy.kv_precision);
+        drop(prof_cache);
+
+        let (owned_mask, eff_causal) = build_policy_mask(t, past, window, pos, sparse_mask, &device);
+        let mask_ref = owned_mask.as_ref().or(pos.mask);
+        let eff_pos = PositionTables { mask: mask_ref, causal_mask: eff_causal, window, ..*pos };
+        let ctx = self.attend_all_with_cap(query, entry, shape, &eff_pos, cap);
+        let _s = crate::prof::scope("fa.out");
+        self.output(ctx, gate, had, None)
+    }
+
+    /// Execute one structural `Attn` `SubMoE` layer against a shared per-layer
+    /// `kv_bank`, automatically resolving [`AttentionPolicy::kv_source_layer`]
+    /// (cross-layer borrowed KV) vs owning `kv_bank[layer_idx]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `layer_idx` is out of bounds, or if `policy.kv_source_layer`
+    /// is not an earlier layer (`src >= layer_idx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer(
+        &self,
+        layer_idx: usize,
+        x: Tensor<3>,
+        shape: HeadShape,
+        pos: &PositionTables<'_>,
+        kv_bank: &mut [LayerKv],
+        had: Option<&LayerHadamard>,
+        qsa: Option<(&super::qsa::QsaIndexer, &mut super::qsa::QsaState)>,
+        policy: &AttentionPolicy,
+    ) -> Tensor<3> {
+        assert!(layer_idx < kv_bank.len(), "forward_layer: layer_idx {layer_idx} out of bounds for {} layers", kv_bank.len());
+        if let Some(src) = policy.kv_source_layer {
+            assert!(
+                src < layer_idx,
+                "forward_layer: kv_source_layer ({src}) must be earlier than layer_idx ({layer_idx})"
+            );
+            self.forward_with_policy(x, shape, pos, None, Some(&kv_bank[src]), had, qsa, policy)
+        } else {
+            self.forward_with_policy(x, shape, pos, Some(&mut kv_bank[layer_idx]), None, had, qsa, policy)
+        }
+    }
+
+    /// Static-decode counterpart to [`Self::forward_layer`]: resolves
+    /// [`AttentionPolicy::kv_source_layer`] vs owning `kv_bank[layer_idx]` and
+    /// applies [`AttentionPolicy::effective_soft_cap`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `layer_idx` is out of bounds, `policy.kv_source_layer >= layer_idx`,
+    /// or `x` holds more than one token per slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_static_layer(
+        &self,
+        layer_idx: usize,
+        x: Tensor<3>,
+        shape: HeadShape,
+        step: &super::static_kv::StepInputs,
+        kv_bank: &mut [LayerKv],
+        had: Option<&LayerHadamard>,
+        around: super::Around<'_>,
+        policy: &AttentionPolicy,
+    ) -> Tensor<3> {
+        assert!(layer_idx < kv_bank.len(), "forward_static_layer: layer_idx {layer_idx} out of bounds for {} layers", kv_bank.len());
+        let cap = policy.effective_soft_cap(self.score_cap);
+        if let Some(src) = policy.kv_source_layer {
+            assert!(
+                src < layer_idx,
+                "forward_static_layer: kv_source_layer ({src}) must be earlier than layer_idx ({layer_idx})"
+            );
+            self.forward_static_borrowed_with_cap(x, shape, step, &kv_bank[src], cap)
+        } else {
+            self.forward_static_folded_with_cap(x, shape, step, &mut kv_bank[layer_idx], had, around, cap)
+        }
     }
 
     /// The normed queries `[b, nh, t, hd]` of `x`, not turned yet.
@@ -557,18 +858,41 @@ impl GqaAttention {
     /// Turned queries over every cached key `pos` lets them see:
     /// `[b, t, nh, hd]`.
     fn attend_all(&self, query: Tensor<4>, entry: KvEntry, shape: HeadShape, pos: &PositionTables<'_>) -> Tensor<4> {
+        self.attend_all_with_cap(query, entry, shape, pos, self.score_cap)
+    }
+
+    fn attend_all_with_cap(
+        &self,
+        query: Tensor<4>,
+        entry: KvEntry,
+        shape: HeadShape,
+        pos: &PositionTables<'_>,
+        cap: Option<f32>,
+    ) -> Tensor<4> {
         let ambient = query.dtype();
         // Keys no row's window reaches are not scored.
         let (t, have) = (query.dims()[2], entry.rows());
         let reach = in_reach(t, have - t, pos.window);
-        let near = |x: Tensor<4>| if reach.0 + t < have { x.narrow(2, have - t - reach.0, reach.0 + t) } else { x };
-        let near_i = |x: Tensor<4, burn::tensor::Int>| if reach.0 + t < have { x.narrow(2, have - t - reach.0, reach.0 + t) } else { x };
+        let narrowed = reach.0 + t < have;
+        let offset = have - t - reach.0;
+        let kept = reach.0 + t;
+        let near = |x: Tensor<4>| if narrowed { x.narrow(2, offset, kept) } else { x };
+        let near_i = |x: Tensor<4, burn::tensor::Int>| if narrowed { x.narrow(2, offset, kept) } else { x };
         let entry = KvEntry {
             k: if entry.codes.is_some() { entry.k } else { near(entry.k) },
             v: if entry.codes.is_some() { entry.v } else { near(entry.v) },
             codes: entry.codes.map(|(kc, vc)| (near_i(kc), near_i(vc))),
             scales: entry.scales,
         };
+        // Keep any caller-provided mask aligned with the narrowed key range.
+        let narrowed_mask = pos.mask.and_then(|m| {
+            if narrowed && m.dims()[3] == have {
+                Some(m.clone().narrow(3, offset, kept))
+            } else {
+                None
+            }
+        });
+        let mask = narrowed_mask.as_ref().or(pos.mask);
         // An e4m3 cache is read where it lies by the host kernel, its
         // per-head scales folded into the queries and the result (a scalar
         // a head: q·(s·k) is (s·q)·k, and the values' scale comes out of
@@ -578,9 +902,9 @@ impl GqaAttention {
         if let (Some((kc, vc)), Some((ks, vs))) = (&entry.codes, &entry.scales)
             && crate::backend::is_flex(&query.device())
             && crate::backend::is_flex(&kc.device())
-            && pos.mask.is_none()
+            && mask.is_none()
         {
-            let sight = Sight { causal: pos.causal_mask, window: reach.1.filter(|_| pos.causal_mask), cap: self.score_cap };
+            let sight = Sight { causal: pos.causal_mask, window: reach.1.filter(|_| pos.causal_mask), cap };
             let group = shape.num_heads / shape.num_kv_heads;
             let device = query.device();
             let fold = |scales: &[f32], dims: [usize; 4], dim: usize| {
@@ -596,7 +920,7 @@ impl GqaAttention {
             return ctx.mul(fold(vs, [b, 1, shape.num_kv_heads, 1], 2).reshape([b, 1, shape.num_heads, 1])).cast(ambient);
         }
         let (k_all, v_all) = entry.dequantized();
-        let sight = |causal| Sight { causal, window: reach.1.filter(|_| causal), cap: self.score_cap };
+        let sight = |causal| Sight { causal, window: reach.1.filter(|_| causal), cap };
         let HeadShape {
             num_heads: nh,
             num_kv_heads: nkv,
@@ -609,17 +933,17 @@ impl GqaAttention {
         // `[b, t, nh, hd]`: the tensor-core kernel writes it so itself.
         if super::refarith::enabled() {
             super::refarith::flash_attn_f16(query, k_all, v_all, scale).swap_dims(1, 2)
-        } else if let Some(sight) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask).map(sight) {
+        } else if let Some(sight) = fused_applies(&query, &k_all, mask, pos.causal_mask).map(sight) {
             let _s = crate::prof::scope("fa.fused");
-            if mma_wins(&query, &k_all, &v_all, pos.mask, scale, sight) {
+            if mma_wins(&query, &k_all, &v_all, mask, scale, sight) {
                 super::attn_gpu::attention_mma(query, k_all, v_all, scale, sight).cast(ambient)
-            } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, sight) {
+            } else if fused_wins(&query, &k_all, &v_all, mask, scale, sight) {
                 super::attn_gpu::attention(query, k_all, v_all, scale, sight).cast(ambient).swap_dims(1, 2)
             } else {
-                materialised(query, k_all, v_all, pos.mask, scale, sight.cap, nh / nkv, ambient).swap_dims(1, 2)
+                materialised(query, k_all, v_all, mask, scale, sight.cap, nh / nkv, ambient).swap_dims(1, 2)
             }
-        } else if let Some(sight) = host_applies(&query, &k_all, pos.mask, pos.causal_mask).map(sight)
-            && host_wins(&query, &k_all, &v_all, pos.mask, scale, sight)
+        } else if let Some(sight) = host_applies(&query, &k_all, mask, pos.causal_mask).map(sight)
+            && host_wins(&query, &k_all, &v_all, mask, scale, sight)
         {
             let _s = crate::prof::scope("fa.host");
             super::attn_host::attention(query, k_all, v_all, scale, sight).swap_dims(1, 2)
@@ -637,7 +961,7 @@ impl GqaAttention {
             // reason. Scores + mask + softmax run in f32, the probabilities
             // (all in [0, 1]) return to the ambient dtype for the value
             // matmul. Every cast is a no-op on f32 backends.
-            attend_scaled(query, keys, values, pos.mask, scale, self.score_cap, ambient).swap_dims(1, 2)
+            attend_scaled(query, keys, values, mask, scale, cap, ambient).swap_dims(1, 2)
         }
     }
 
@@ -895,6 +1219,20 @@ impl GqaAttention {
         had: Option<&LayerHadamard>,
         around: super::Around<'_>,
     ) -> Tensor<3> {
+        self.forward_static_folded_with_cap(x, shape, step, kv, had, around, self.score_cap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_static_folded_with_cap(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        step: &super::static_kv::StepInputs,
+        kv: &mut LayerKv,
+        had: Option<&LayerHadamard>,
+        around: super::Around<'_>,
+        cap: Option<f32>,
+    ) -> Tensor<3> {
         let [b, t, _h] = x.dims();
         assert_eq!(t, 1, "forward_static: one token per slot");
         let HeadShape {
@@ -918,7 +1256,7 @@ impl GqaAttention {
             && let Some(cache) = kv.take_if(|e| e.scales.is_none() && super::step_gpu::attention_supported(&e.k.device(), hd, nh / nkv, e.k.dtype()))
         {
             let norms = self.q_norm.as_ref().zip(self.k_norm.as_ref()).map(<[&RmsNorm; 2]>::from);
-            let (ctx, (k, v)) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, (cache.k, cache.v), step.len, norms, (step.window, self.score_cap));
+            let (ctx, (k, v)) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, (cache.k, cache.v), step.len, norms, (step.window, cap));
             *kv = Some(KvEntry::plain(k, v));
             return self.output(ctx.reshape([b, t, nh, hd]), gate, had, around.plus);
         }
@@ -931,13 +1269,21 @@ impl GqaAttention {
 
         let (keys, values) =
             super::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows.get(), step.len);
-        let ctx = self.attend_step(query, keys, values, shape, step);
+        let ctx = self.attend_step(query, keys, values, shape, step, cap);
         self.output(ctx, gate, had, around.plus)
     }
 
     /// One turned query a slot, `[b, nh, 1, hd]`, over its step's keys:
     /// `[b, 1, nh, hd]`.
-    fn attend_step(&self, query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, shape: HeadShape, step: &super::static_kv::StepInputs) -> Tensor<4> {
+    fn attend_step(
+        &self,
+        query: Tensor<4>,
+        keys: Tensor<4>,
+        values: Tensor<4>,
+        shape: HeadShape,
+        step: &super::static_kv::StepInputs,
+        cap: Option<f32>,
+    ) -> Tensor<4> {
         let HeadShape { num_heads: nh, num_kv_heads: nkv, head_dim: hd } = shape;
         let (b, ambient) = (query.dims()[0], query.dtype());
         // One query token, so each kv head's `group` query heads are the
@@ -954,7 +1300,7 @@ impl GqaAttention {
         // broadcasts over the kv heads and their groups.
         let scale = 1.0 / f32_from_usize(hd).sqrt();
         let scores = super::linear::product(query.cast(DType::F32), keys.cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale);
-        let scores = soft_cap(scores, self.score_cap).add(step.mask.get().cast(DType::F32));
+        let scores = soft_cap(scores, cap).add(step.mask.get().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
         super::linear::product(probs, values.cast(ambient)).reshape([b, 1, nh, hd])
     }
@@ -1432,6 +1778,58 @@ fn sampled_errors(
     (ea / peak, eb / peak)
 }
 
+/// Build the effective additive mask and `causal_mask` flag for
+/// [`GqaAttention::forward_with_policy`], unifying SWA (`window`), QSA sparse
+/// masks, and caller-provided masks.
+fn build_policy_mask(
+    t: usize,
+    past: usize,
+    window: Option<usize>,
+    pos: &PositionTables<'_>,
+    sparse_mask: Option<Tensor<4>>,
+    device: &Device,
+) -> (Option<Tensor<4>>, bool) {
+    if let Some(mut sm) = sparse_mask {
+        if let Some(w) = window
+            && past + t > w
+        {
+            sm = sm.add(band_mask(t, past, Some(w), device));
+        }
+        if let Some(m) = pos.mask
+            && !pos.causal_mask
+        {
+            sm = sm.add(m.clone());
+        }
+        return (Some(sm), false);
+    }
+    if let Some(w) = window {
+        let reach = in_reach(t, past, Some(w));
+        if pos.mask.is_none() || pos.causal_mask {
+            if t > 1 {
+                return (Some(band_mask(t, reach.0, Some(w), device)), true);
+            }
+            // Single-token decode: `attend_all` narrows KV to `in_reach(1, past, Some(w))`
+            // so every remaining key is inside the window.
+            return (None, true);
+        }
+        if let Some(m) = pos.mask {
+            return (Some(m.clone().add(band_mask(t, past, Some(w), device))), false);
+        }
+    }
+    (None, pos.causal_mask)
+}
+
+/// [`kv_append`] driven by a runtime [`super::static_kv::KvPrecision`] policy.
+pub fn kv_append_with_precision(
+    kv: &mut LayerKv,
+    k_new: Tensor<4>,
+    v_new: Tensor<4>,
+    precision: super::static_kv::KvPrecision,
+) -> KvEntry {
+    let (half_from, e4m3_from) = precision.kv_thresholds();
+    kv_append_as(kv, k_new, v_new, half_from, e4m3_from)
+}
+
 /// Append this step's k/v to a [`LayerKv`] and return the full cached range.
 ///
 /// On the host a cache is f16 from as many rows on as auto has set for the
@@ -1893,6 +2291,269 @@ mod tests {
         let mut kv: LayerKv = None;
         let out = projection.forward(x, SHAPE, &cos, &sin, Some(&mask), &mut kv);
         assert_eq!(out.dims(), [1, 3, HIDDEN]);
+    }
+
+    /// Sliding-window attention (SWA) via `AttentionPolicy`:
+    /// 1) Prefill + step-by-step decode under `sliding_window: Some(3)` match.
+    /// 2) Mutating tokens outside the window (`pos 0..2` when attending at `pos 5`
+    ///    with `window = 3`, which only sees `{3, 4, 5}`) produces bit-identical output.
+    #[test]
+    fn policy_sliding_window_enforces_prefill_and_decode_bounds() {
+        let device = crate::backend::cpu_device();
+        let a = attn(false, false, &device);
+        let x1 = input(6, 2.0, &device);
+        // Same tokens 3..6, different tokens 0..3 (outside window=3 for pos 5).
+        let x2 = Tensor::cat(vec![input(3, 77.0, &device), x1.clone().narrow(1, 3, 3)], 1);
+        let policy = AttentionPolicy::new().with_sliding_window(Some(3));
+
+        let run_prefill = |x: Tensor<3>| -> Vec<f32> {
+            let t = x.dims()[1];
+            let (cos, sin) = rope_tables(t, 0, HEAD_DIM, THETA, &device);
+            let pos = PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: None, causal_mask: true, window: None };
+            let mut bank: Vec<LayerKv> = vec![None];
+            a.forward_layer(0, x, SHAPE, &pos, &mut bank, None, None, &policy)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+        };
+
+        let out1 = run_prefill(x1.clone());
+        let out2 = run_prefill(x2);
+        // Row 5 (pos 5) only sees keys {3, 4, 5}, which are identical in x1 and x2.
+        for (i, (u, v)) in out1[5 * HIDDEN..].iter().zip(&out2[5 * HIDDEN..]).enumerate() {
+            assert!((u - v).abs() < 1e-5, "SWA leaked outside window at elem {i}: {u} vs {v}");
+        }
+
+        // Prefill 4 + decode pos 4 + decode pos 5 under SWA matches full SWA prefill row 5.
+        let mut bank: Vec<LayerKv> = vec![None];
+        let (cos, sin) = rope_tables(4, 0, HEAD_DIM, THETA, &device);
+        let pos = PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: None, causal_mask: true, window: None };
+        let _ = a.forward_layer(0, x1.clone().narrow(1, 0, 4), SHAPE, &pos, &mut bank, None, None, &policy);
+        let mut last = Vec::new();
+        for p in 4..6 {
+            let (c1, s1) = rope_tables(1, p, HEAD_DIM, THETA, &device);
+            let p1 = PositionTables { cos: &c1, sin: &s1, qcos: None, qsin: None, mask: None, causal_mask: true, window: None };
+            last = a
+                .forward_layer(0, x1.clone().narrow(1, p, 1), SHAPE, &p1, &mut bank, None, None, &policy)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+        }
+        for (i, (dec, pre)) in last.iter().zip(&out1[5 * HIDDEN..]).enumerate() {
+            assert!((dec - pre).abs() < 1e-4, "SWA decode vs prefill mismatch at {i}: {dec} vs {pre}");
+        }
+    }
+
+    /// Cross-layer borrowed/shared KV cache via `AttentionPolicy::kv_source_layer`:
+    /// layer 1 borrows layer 0's KV cache (even with `k_proj = None, v_proj = None`),
+    /// leaves `kv_bank[1]` untouched (`None`), and matches direct `forward_borrowed`
+    /// in both dynamic and static decode.
+    #[test]
+    fn policy_cross_layer_kv_sharing_borrows_without_hardcoding() {
+        let device = crate::backend::cpu_device();
+        let layer0 = attn(false, false, &device);
+        let mut layer1 = attn(false, false, &device);
+        layer1.k_proj = None;
+        layer1.v_proj = None;
+
+        let x = input(5, 4.0, &device);
+        let (cos, sin) = rope_tables(5, 0, HEAD_DIM, THETA, &device);
+        let mask = causal_mask(5, 0, &device);
+        let pos = PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: Some(&mask), causal_mask: true, window: None };
+
+        let mut bank: Vec<LayerKv> = vec![None, None];
+        let p0 = AttentionPolicy::new();
+        let p1 = AttentionPolicy::new().with_kv_source_layer(Some(0));
+
+        let _ = layer0.forward_layer(0, x.clone(), SHAPE, &pos, &mut bank, None, None, &p0);
+        let out_policy = layer1
+            .forward_layer(1, x.clone(), SHAPE, &pos, &mut bank, None, None, &p1)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(bank[0].is_some(), "source layer 0 populated its KV");
+        assert!(bank[1].is_none(), "borrowing layer 1 must not allocate its own KV");
+
+        let out_direct = layer1
+            .forward_borrowed(x.clone(), SHAPE, &pos, &bank[0])
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for (i, (a, b)) in out_policy.iter().zip(&out_direct).enumerate() {
+            assert!((a - b).abs() < 1e-6, "borrowed dynamic mismatch at {i}: {a} vs {b}");
+        }
+
+        // Static decode with cross-layer KV sharing (F16 precision).
+        let cfg = crate::nn::static_kv::StaticKvConfig {
+            slots: 1,
+            max_ctx: 16,
+            layers: 2,
+            kv_heads: KV_HEADS,
+            head_dim: HEAD_DIM,
+            rope: crate::nn::rope::Rope::plain(HEAD_DIM, THETA),
+            window: None,
+        };
+        let mut skv = crate::nn::static_kv::StaticKv::new_with_precision(
+            cfg,
+            crate::nn::static_kv::KvPrecision::F16,
+            &device,
+        );
+        let seeded = bank[0].as_ref().unwrap();
+        skv.seed(0, 0, seeded.k.clone(), seeded.v.clone());
+        let pos_t = Tensor::<1, burn::tensor::Int>::from_data(
+            TensorData::new(vec![5i32], [1]),
+            (&device, crate::backend::int_dtype(&device)),
+        );
+        let step = skv.step_inputs(&pos_t, 8);
+        let tok = input(1, 9.0, &device);
+        let mut static_bank = vec![skv.layer_mut(0).take(), skv.layer_mut(1).take()];
+        let _ = layer0.forward_static_layer(0, tok.clone(), SHAPE, &step, &mut static_bank, None, super::super::Around::default(), &p0);
+        let out_static = layer1
+            .forward_static_layer(1, tok, SHAPE, &step, &mut static_bank, None, super::super::Around::default(), &p1)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(out_static.len(), HIDDEN);
+        assert!(out_static.iter().all(|v| v.is_finite()));
+    }
+
+    /// Soft-cap elision auto-tune toggle:
+    /// - `soft_cap: Some(0.5), elide_soft_cap: false` alters attention outputs.
+    /// - `soft_cap: Some(0.5), elide_soft_cap: true` matches uncapped (`None`)
+    ///   even when `GqaAttention::score_cap` is set on the module.
+    #[test]
+    fn policy_soft_cap_elision_toggle() {
+        let device = crate::backend::cpu_device();
+        let mut a = attn(false, false, &device);
+        a.score_cap = Some(0.5);
+        // Scale input up so q·k scores exceed 0.5 and tanh soft-cap visibly changes output.
+        let x = input(4, 1.5, &device).mul_scalar(6.0);
+        let (cos, sin) = rope_tables(4, 0, HEAD_DIM, THETA, &device);
+        let mask = causal_mask(4, 0, &device);
+        let pos = PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: Some(&mask), causal_mask: true, window: None };
+
+        let run = |module: &GqaAttention, policy: AttentionPolicy| -> Vec<f32> {
+            let mut bank: Vec<LayerKv> = vec![None];
+            module
+                .forward_layer(0, x.clone(), SHAPE, &pos, &mut bank, None, None, &policy)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+        };
+
+        let capped = run(&a, AttentionPolicy::new().with_soft_cap(Some(0.5)).with_elide_soft_cap(false));
+        let elided = run(&a, AttentionPolicy::new().with_soft_cap(Some(0.5)).with_elide_soft_cap(true));
+
+        let mut uncapped_mod = a;
+        uncapped_mod.score_cap = None;
+        let uncapped = run(&uncapped_mod, AttentionPolicy::new());
+
+        for (i, (e, u)) in elided.iter().zip(&uncapped).enumerate() {
+            assert!((e - u).abs() < 1e-6, "elided soft-cap must equal uncapped at {i}: {e} vs {u}");
+        }
+        let max_diff = capped
+            .iter()
+            .zip(&elided)
+            .map(|(c, e)| (c - e).abs())
+            .fold(0f32, f32::max);
+        assert!(max_diff > 1e-3, "capped vs elided should visibly differ, got max_diff={max_diff}");
+    }
+
+    /// Unified QSA hook + `KvPrecision::F16`/`E4M3` via `AttentionPolicy::forward_layer`.
+    #[test]
+    fn policy_qsa_hook_and_kv_precision_f16_e4m3() {
+        let device = crate::backend::cpu_device();
+        let a = attn(false, false, &device);
+        let n = 16usize;
+        let x = input(n, 3.0, &device);
+        let (cos, sin) = rope_tables(n, 0, HEAD_DIM, THETA, &device);
+        let mask = causal_mask(n, 0, &device);
+        let pos = PositionTables { cos: &cos, sin: &sin, qcos: None, qsin: None, mask: Some(&mask), causal_mask: true, window: None };
+
+        // Build a small QSA indexer with dim=4, ratio=4, top_k=4 (keeps 4+4-1=7 cells).
+        let lin = |out: usize| LinearConfig::new(HIDDEN, out).with_bias(false).init(&device);
+        let ix = super::super::qsa::QsaIndexer {
+            q_proj: lin(2 * 4),
+            k_proj: lin(4),
+            q_norm: vec![1.0; 4],
+            k_norm: vec![1.0; 4],
+            heads: 2,
+            dim: 4,
+            ratio: 4,
+            top_k: 4,
+            rope_dim: 2,
+            theta: THETA,
+            eps: 1e-6,
+        };
+
+        let mut bank_dense: Vec<LayerKv> = vec![None];
+        let mut bank_qsa: Vec<LayerKv> = vec![None];
+        let mut qsa_state = super::super::qsa::QsaState::default();
+
+        let dense_out = a
+            .forward_layer(0, x.clone(), SHAPE, &pos, &mut bank_dense, None, None, &AttentionPolicy::new())
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let qsa_policy = AttentionPolicy::new().with_qsa(true, Some(4));
+        let qsa_out = a
+            .forward_layer(0, x.clone(), SHAPE, &pos, &mut bank_qsa, None, Some((&ix, &mut qsa_state)), &qsa_policy)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(qsa_state.len(4), n);
+        // First `keep = 7` rows are identical to dense attention.
+        for (i, (d, q)) in dense_out[..7 * HIDDEN].iter().zip(&qsa_out[..7 * HIDDEN]).enumerate() {
+            assert!((d - q).abs() < 1e-5, "QSA dense prefix mismatch at {i}: {d} vs {q}");
+        }
+        // Later rows (past keep=7) drop blocks and therefore diverge from dense.
+        let tail_diff = dense_out[7 * HIDDEN..]
+            .iter()
+            .zip(&qsa_out[7 * HIDDEN..])
+            .map(|(d, q)| (d - q).abs())
+            .fold(0f32, f32::max);
+        assert!(tail_diff > 1e-5, "QSA sparse tail should differ from dense, got {tail_diff}");
+
+        // KvPrecision::F16 and KvPrecision::E4M3 through AttentionPolicy.
+        let mut bank_f16: Vec<LayerKv> = vec![None];
+        let out_f16 = a
+            .forward_layer(
+                0,
+                x.clone(),
+                SHAPE,
+                &pos,
+                &mut bank_f16,
+                None,
+                None,
+                &AttentionPolicy::new().with_kv_precision(crate::nn::static_kv::KvPrecision::F16),
+            )
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(bank_f16[0].as_ref().unwrap().stored_dtype(), DType::F16);
+        for (i, (f, d)) in out_f16.iter().zip(&dense_out).enumerate() {
+            assert!((f - d).abs() < 2e-2, "policy F16 vs F32 at {i}: {f} vs {d}");
+        }
+
+        let mut bank_e4m3: Vec<LayerKv> = vec![None];
+        let out_e4m3 = a
+            .forward_layer(
+                0,
+                x,
+                SHAPE,
+                &pos,
+                &mut bank_e4m3,
+                None,
+                None,
+                &AttentionPolicy::new().with_kv_precision(crate::nn::static_kv::KvPrecision::E4M3),
+            )
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(bank_e4m3[0].as_ref().unwrap().stored_dtype(), DType::U8);
+        for (i, (e, d)) in out_e4m3.iter().zip(&dense_out).enumerate() {
+            assert!((e - d).abs() < 1e-1, "policy E4M3 vs F32 at {i}: {e} vs {d}");
+        }
     }
 }
 

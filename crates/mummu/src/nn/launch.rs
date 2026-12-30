@@ -15,8 +15,8 @@
 //! module only knows a shape's numbers and a variant's ([`Config`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 /// One way to launch a kernel, in the kernel's own terms.
 pub type Config = [u32; 3];
@@ -57,9 +57,128 @@ struct Noted {
     later: Later,
 }
 
+/// One entry in the unified kernel race table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RaceRecord {
+    /// Winning (or hardware-prior) launch configuration.
+    pub config: Config,
+    /// Measured latency in milliseconds (`None` for persisted/prior entries).
+    pub latency_ms: Option<f64>,
+    /// `true` when empirically raced or loaded from persisted race results;
+    /// `false` when synthesized from hardware priors.
+    pub measured: bool,
+    /// Monotonic table generation when this entry was recorded.
+    pub generation: u64,
+}
+
+/// Thread-safe unified kernel race table backed by `RwLock<HashMap<Shape, RaceRecord>>`.
+///
+/// Collapses all per-site race caches behind one read-mostly table with
+/// deterministic hardware-prior fallbacks and atomic stale-cache invalidation.
+pub struct RaceTable {
+    entries: RwLock<HashMap<Shape, RaceRecord>>,
+    generation: AtomicU64,
+}
+
+impl Default for RaceTable {
+    fn default() -> Self {
+        Self { entries: RwLock::new(HashMap::new()), generation: AtomicU64::new(1) }
+    }
+}
+
+impl RaceTable {
+    /// Deterministic hardware prior for any legacy or v2 kernel [`Shape`],
+    /// used when a site has not yet been raced.
+    #[must_use]
+    pub fn prior_for_shape(shape: &Shape) -> Config {
+        let gpu = {
+            let d = shape.device.to_ascii_lowercase();
+            d.contains("cuda") || d.contains("vulkan") || d.contains("wgpu") || d.contains("metal") || d.contains("rocm")
+        };
+        if shape.kernel.starts_with("attention-") || shape.kernel.starts_with("host-attention-") {
+            if gpu { [4, 32, 1] } else { [1, 64, 0] }
+        } else if shape.kernel.starts_with("gdn-") {
+            if gpu { [1, 4, 0] } else { [1, 1, 0] }
+        } else if shape.kernel.starts_with("kq-tiles-") || shape.kernel.starts_with("kq-swiglu-") {
+            if gpu { [4, 4, 1] } else { [32, 8, 0] }
+        } else if shape.kernel.starts_with("kq-gemv-") || shape.kernel.starts_with("packed-gemv-") {
+            if gpu { [4, 2, 0] } else { [16, 4, 0] }
+        } else if gpu {
+            [4, 2, 0]
+        } else {
+            [1, 0, 0]
+        }
+    }
+
+    /// Fast read-only lookup for a recorded winner.
+    #[must_use]
+    pub fn get(&self, shape: &Shape) -> Option<RaceRecord> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(shape)
+            .copied()
+    }
+
+    /// Look up the recorded winner for `shape`, or synthesize its hardware prior.
+    #[must_use]
+    pub fn get_or_prior(&self, shape: &Shape) -> RaceRecord {
+        if let Some(rec) = self.get(shape) {
+            return rec;
+        }
+        RaceRecord {
+            config: Self::prior_for_shape(shape),
+            latency_ms: None,
+            measured: false,
+            generation: self.generation(),
+        }
+    }
+
+    /// Insert or update a measured race winner in the unified table.
+    pub fn record(&self, shape: Shape, config: Config, latency_ms: Option<f64>) -> RaceRecord {
+        let rec = RaceRecord {
+            config,
+            latency_ms,
+            measured: true,
+            generation: self.generation(),
+        };
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(shape, rec);
+        rec
+    }
+
+    /// Clear all cached entries and bump the generation counter (stale-cache recovery).
+    pub fn invalidate_all(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Snapshot all measured entries as `(persisted_key, formatted_config)`.
+    #[must_use]
+    pub fn measured_entries(&self) -> Vec<(String, String)> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, r)| r.measured)
+            .map(|(s, r)| (s.key(), format!("{} {} {}", r.config[0], r.config[1], r.config[2])))
+            .collect()
+    }
+
+    /// Current generation counter.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Default)]
 struct State {
-    picks: HashMap<Shape, Config>,
     /// Raced for the first time since it was asked last, over a default that
     /// was launched and lost.
     changed: bool,
@@ -73,13 +192,15 @@ struct State {
 
 type Stop = fn() -> bool;
 
-/// The picks of a process.
+/// The picks of a process, routed through the unified [`RaceTable`].
 #[derive(Default)]
 pub struct Launches {
     later: AtomicBool,
     /// Set while [`Self::settle`] runs: racing is allowed, until this says to
     /// stop.
     settling: Mutex<Option<Stop>>,
+    /// Unified read-mostly kernel race table.
+    table: RaceTable,
     state: Mutex<State>,
 }
 
@@ -371,8 +492,8 @@ impl Launches {
 
     /// The pick for `shape`, if this machine has raced it.
     fn known(&self, shape: &Shape) -> Option<Config> {
-        if let Some(&c) = self.state().picks.get(shape) {
-            return Some(c);
+        if let Some(rec) = self.table.get(shape) {
+            return Some(rec.config);
         }
         if self.state().defaults.contains_key(shape) {
             return None;
@@ -380,14 +501,14 @@ impl Launches {
         let v = crate::persist::read(&shape.key())?;
         let v: Vec<u32> = v.split_whitespace().map_while(|n| n.parse().ok()).collect();
         let c = Config::try_from(v).ok()?;
-        self.state().picks.insert(shape.clone(), c);
+        self.table.record(shape.clone(), c, None);
         Some(c)
     }
 
-    fn record(&self, shape: &Shape, c: Config) {
+    fn record(&self, shape: &Shape, c: Config, latency_ms: Option<f64>) {
         crate::persist::write(&shape.key(), &format!("{} {} {}", c[0], c[1], c[2]));
+        self.table.record(shape.clone(), c, latency_ms);
         let mut s = self.state();
-        s.picks.insert(shape.clone(), c);
         s.times.remove(shape);
         s.changed |= s.defaults.remove(shape).is_some_and(|d| d != c);
     }
@@ -398,8 +519,8 @@ impl Launches {
         }
         let wait = self.later.load(Ordering::Relaxed);
         if !wait || self.settling().is_some() {
-            if let Some((c, _)) = now(&Timer::new(self, shape)) {
-                self.record(shape, c);
+            if let Some((c, ms)) = now(&Timer::new(self, shape)) {
+                self.record(shape, c, Some(ms));
                 return (c, true);
             }
         }
@@ -415,6 +536,22 @@ impl Launches {
             }
         }
         (default, false)
+    }
+
+    /// Unified race-site helper that eliminates per-site default/now/later
+    /// boilerplate by deriving the fallback from [`RaceTable::prior_for_shape`].
+    fn pick_unified(&self, shape: &Shape, now: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>, later: impl FnOnce() -> Later) -> (Config, bool) {
+        self.pick(shape, || RaceTable::prior_for_shape(shape), now, later)
+    }
+
+    /// Invalidate all in-memory race entries and pending timings (stale-cache recovery).
+    fn invalidate_all(&self) {
+        self.table.invalidate_all();
+        let mut s = self.state();
+        s.times.clear();
+        s.defaults.clear();
+        s.noted.clear();
+        s.changed = false;
     }
 
     fn settle(&self, room: u64, quiet: bool, stop: Stop) -> Settled {
@@ -443,8 +580,8 @@ impl Launches {
             // Dropped if it panics: a race that fails is not tried again.
             let timer = Timer::new(self, &n.shape);
             match (n.later.race)(&timer) {
-                Some((c, _)) => {
-                    self.record(&n.shape, c);
+                Some((c, ms)) => {
+                    self.record(&n.shape, c, Some(ms));
                     raced += 1;
                 }
                 None if timer.gave_way.get() => {
@@ -502,15 +639,53 @@ pub fn pick(shape: &Shape, default: impl FnOnce() -> Config, now: &dyn Fn(&Timer
 pub fn pick_now(shape: &Shape, race: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>) -> Option<Config> {
     let p = process();
     p.known(shape).or_else(|| {
-        let (c, _) = race(&Timer::new(p, shape))?;
-        p.record(shape, c);
+        let (c, ms) = race(&Timer::new(p, shape))?;
+        p.record(shape, c, Some(ms));
         Some(c)
     })
 }
 
+/// Unified race-site entry point using the table's hardware prior as the
+/// immediate fallback when `race_later(true)` is active.
+pub fn pick_unified(shape: &Shape, now: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>, later: impl FnOnce() -> Later) -> (Config, bool) {
+    process().pick_unified(shape, now, later)
+}
+
+/// Look up the recorded winner for `shape` or its hardware prior without racing.
+#[must_use]
+pub fn pick_or_prior(shape: &Shape) -> RaceRecord {
+    let p = process();
+    if let Some(c) = p.known(shape) {
+        return p.table.get(shape).unwrap_or(RaceRecord {
+            config: c,
+            latency_ms: None,
+            measured: true,
+            generation: p.table.generation(),
+        });
+    }
+    p.table.get_or_prior(shape)
+}
+
+/// Record a race winner directly into the unified race table and persist it.
+pub fn record_winner(shape: &Shape, config: Config, latency_ms: f64) {
+    process().record(shape, config, Some(latency_ms));
+}
+
+/// Invalidate all in-memory kernel picks (for stale-cache recovery) and bump
+/// the table generation counter.
+pub fn invalidate_all() {
+    process().invalidate_all();
+}
+
+/// Current generation counter of the unified race table.
+#[must_use]
+pub fn generation() -> u64 {
+    process().table.generation()
+}
+
 /// The picks this process has used or raced, by the key they are saved under.
 pub(crate) fn picks() -> Vec<(String, String)> {
-    process().state().picks.iter().map(|(s, c)| (s.key(), format!("{} {} {}", c[0], c[1], c[2]))).collect()
+    process().table.measured_entries()
 }
 
 /// This machine's pick for `shape`, when it has one.
@@ -826,5 +1001,27 @@ mod tests {
         assert_eq!(l.settle(10, true, || false), Settled { raced: 0, changed: false, done: true });
         assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false));
         assert_eq!(l.state().noted.len(), 1, "noted again");
+    }
+
+    #[test]
+    fn unified_race_table_prior_record_and_invalidate() {
+        let l = Launches::default();
+        let s = Shape { kernel: "attention-v1", device: "Cuda(0)".into(), dims: [64, 4, 1, 128, 16, 0, 0, 0] };
+
+        let prior = l.table.get_or_prior(&s);
+        assert!(!prior.measured);
+        assert_eq!(prior.config, [4, 32, 1]);
+
+        let rec = l.table.record(s.clone(), [8, 64, 2], Some(0.35));
+        assert!(rec.measured);
+        assert_eq!(rec.config, [8, 64, 2]);
+        assert_eq!(rec.latency_ms, Some(0.35));
+        assert_eq!(l.table.get(&s), Some(rec));
+
+        let generation = l.table.generation();
+        l.invalidate_all();
+        assert_eq!(l.table.generation(), generation + 1);
+        assert_eq!(l.table.get(&s), None);
+        assert!(!l.table.get_or_prior(&s).measured);
     }
 }
