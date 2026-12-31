@@ -16,9 +16,18 @@
 //! consumer can offer a "re-tune GPU kernels" action instead of shipping a bad
 //! tune to a user forever. The cache is the environment database under the
 //! root [`crate::backend::configure_runtime`] settles — `cubecl` under
-//! Mummu's own cache folder, unless a `cubecl.toml` / `burn.toml` names a
-//! path of its own — so the path reported here is the one in force, not
-//! `CubeCL`'s working-directory default recomputed after the fact.
+//! Mummu's own cache folder, unless a `cubecl.toml` / `burn.toml` names an
+//! explicit directory of its own — so the path reported here is the one in
+//! force, not `CubeCL`'s working-directory default recomputed after the fact.
+//!
+//! It is also the automatic half of the repair: a persisted pick that is
+//! measured underperforming on a quiet machine ([`note_underperformance`])
+//! clears the cache and leaves a marker the next process consumes at
+//! startup, before any GPU client opens the database, so the re-tune
+//! actually happens instead of the bad pick being believed again. And it
+//! owns cold-cache timing hygiene for the host races in [`crate::auto`]:
+//! [`evict_llc`] before a memory-bound candidate is timed, never before a
+//! decode probe, which is measured warm because decode runs warm.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -65,6 +74,14 @@ pub struct TuneCacheReport {
     pub files: usize,
     /// Total bytes of those files.
     pub bytes: u64,
+    /// Are picks persisted at all? `CUBECL_AUTOTUNE_CACHE=0` (or
+    /// `disable_cache` in a config file) turns persistence off: every
+    /// process re-tunes, and there is no stale pick to clear.
+    pub enabled: bool,
+    /// Is the root under Mummu's own cache folder ([`crate::persist::dir`]),
+    /// where Mummu can find and clear it? An explicit directory named in a
+    /// config file, and a test build's shared project cache, are not.
+    pub mummu_owned: bool,
 }
 
 impl TuneCacheReport {
@@ -90,6 +107,19 @@ pub fn autotune_cache_dir() -> PathBuf {
     cubecl_environment::environment::root()
 }
 
+/// Are autotune picks persisted, as settled for this process?
+/// `CUBECL_AUTOTUNE_CACHE` is `CubeCL`'s own switch (`0`/`false`/`off`
+/// disables the persistent cache, the in-memory one still tunes once per
+/// process); it is read through the settled configuration, so a config
+/// file's `disable_cache` counts too, and the answer is the one in force
+/// rather than the variable re-read after the fact.
+#[must_use]
+pub fn autotune_cache_enabled() -> bool {
+    use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
+    crate::backend::configure_runtime();
+    !CubeClRuntimeConfig::get().autotune.disable_cache
+}
+
 /// Measure the persisted cache without changing it. A missing directory is
 /// not an error — it means nothing has been tuned yet.
 ///
@@ -102,7 +132,8 @@ pub fn autotune_cache_dir() -> PathBuf {
 pub fn autotune_cache_report() -> Result<TuneCacheReport, TuneError> {
     let dir = autotune_cache_dir();
     let (files, bytes) = measure(&dir, 0)?;
-    Ok(TuneCacheReport { dir, files, bytes })
+    let mummu_owned = dir.starts_with(crate::persist::dir());
+    Ok(TuneCacheReport { dir, files, bytes, enabled: autotune_cache_enabled(), mummu_owned })
 }
 
 /// Delete the persisted autotune cache, returning what was removed.
@@ -123,12 +154,24 @@ pub fn clear_autotune_cache() -> Result<TuneCacheReport, TuneError> {
         debug_assert!(report.is_empty(), "an absent cache cannot hold files");
         return Ok(report);
     }
-    // Remove the active environment's database file and its sqlite sidecars,
-    // never the root itself: a root somebody named in a config file could be
-    // a folder with other things in it, and a recursive delete here would
-    // take them too. (The file is `<root>/<name>.db` — `default.db` unless
-    // another environment was chosen; an earlier stem match on
-    // "environment" removed nothing at all.)
+    let removed = clear_settled_cache()?;
+    debug_assert!(
+        removed || report.is_empty(),
+        "a non-empty cache should have had a database to remove"
+    );
+    Ok(report)
+}
+
+/// Remove the active environment's database file and its sqlite sidecars,
+/// never the root itself: a root somebody named in a config file could be
+/// a folder with other things in it, and a recursive delete here would
+/// take them too. (The file is `<root>/<name>.db` — `default.db` unless
+/// another environment was chosen; an earlier stem match on
+/// "environment" removed nothing at all.) Whether anything was removed.
+/// The configuration must already be settled: this is the half of
+/// [`clear_autotune_cache`] that [`crate::backend::configure_runtime`]
+/// can call from inside settling it, where asking again would deadlock.
+fn clear_settled_cache() -> Result<bool, TuneError> {
     let db = cubecl_environment::environment::path();
     let mut removed = false;
     for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -143,11 +186,181 @@ pub fn clear_autotune_cache() -> Result<TuneCacheReport, TuneError> {
             }
         }
     }
-    debug_assert!(
-        removed || report.is_empty(),
-        "a non-empty cache should have had a database to remove"
-    );
-    Ok(report)
+    Ok(removed)
+}
+
+/// How much slower than expected a persisted pick may read before it is
+/// the pick, not the moment: the contended tune that motivated this
+/// module cost 21–27 % of decode throughput, and [`crate::auto`]'s races
+/// treat a 15 % gap as clear of drift. Inside that, noise; past it, on a
+/// quiet machine, stale.
+pub const UNDERPERFORM_GAP: f64 = 0.15;
+
+/// What a persisted pick's measured performance says to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retune {
+    /// As expected, or better: the pick stands.
+    Healthy,
+    /// Slower than expected, but the machine was busy: contention
+    /// explains it, and clearing the cache would only re-tune into the
+    /// same contention. Measure again when quiet.
+    Contended,
+    /// Slower than expected on a quiet machine: the pick was timed
+    /// contended, or the machine changed under it. Clear and re-tune.
+    Retune,
+    /// No comparable expectation (unmeasured, non-finite, non-positive):
+    /// nothing is known, so nothing is cleared on a guess.
+    Unknown,
+}
+
+/// Judge `observed_s` against the `expected_s` the same work took when
+/// the pick was made (or a known tune says it takes), on a machine that
+/// is `busy` or not. Pure: [`note_underperformance`] acts on it.
+#[must_use]
+pub fn assess_pick(expected_s: f64, observed_s: f64, busy: bool) -> Retune {
+    if !expected_s.is_finite() || !observed_s.is_finite() || expected_s <= 0.0 || observed_s <= 0.0 {
+        return Retune::Unknown;
+    }
+    if observed_s <= expected_s * (1.0 + UNDERPERFORM_GAP) {
+        Retune::Healthy
+    } else if busy {
+        Retune::Contended
+    } else {
+        Retune::Retune
+    }
+}
+
+/// Where a re-tune asked for by one process waits for the next
+/// ([`crate::persist`]): the running process has the cache in memory and
+/// may write it back on the way out, so clearing the files alone does
+/// not guarantee the next process races afresh — consuming this marker
+/// at startup, before any GPU client opens the database, does.
+const RETUNE_PENDING: &str = "autotune-retune-v1";
+
+/// Is a re-tune waiting for the next process ([`note_underperformance`])?
+#[must_use]
+pub fn retune_pending() -> bool {
+    crate::persist::peek(RETUNE_PENDING).is_some()
+}
+
+/// A persisted pick was measured: `observed_s` for work that took
+/// `expected_s` when it was picked, on a machine that is `busy` or not
+/// ([`crate::auto::machine_busy`]). On [`Retune::Retune`] the cache is
+/// cleared and the next process is told to clear it again at startup
+/// ([`retune_pending`]), so the re-tune is automatic rather than a
+/// button somebody has to find. With persistence off
+/// (`CUBECL_AUTOTUNE_CACHE=0`) there is no persisted pick to blame and
+/// nothing is cleared.
+///
+/// # Errors
+///
+/// [`TuneError::Io`] when the environment database cannot be removed;
+/// the pending marker is left in place then, so the next process tries
+/// again at startup.
+pub fn note_underperformance(expected_s: f64, observed_s: f64, busy: bool) -> Result<Retune, TuneError> {
+    let verdict = assess_pick(expected_s, observed_s, busy);
+    if verdict != Retune::Retune || !autotune_cache_enabled() {
+        return Ok(verdict);
+    }
+    // Marker first: if clearing fails, or this process writes the cache
+    // back on exit, the next startup still clears it.
+    crate::persist::note(RETUNE_PENDING, &format!("{expected_s} {observed_s}"));
+    clear_autotune_cache()?;
+    Ok(verdict)
+}
+
+/// Take a waiting re-tune ([`retune_pending`]) at startup: clear the
+/// settled cache and drop the marker. Called by
+/// [`crate::backend::configure_runtime`] from inside settling the
+/// configuration, before any GPU client opens the database, so it must
+/// not settle anything itself. Best effort: a database that cannot be
+/// removed keeps its marker and is tried again next start.
+pub(crate) fn consume_retune_pending() {
+    if retune_pending() && clear_settled_cache().is_ok() {
+        crate::persist::remove(RETUNE_PENDING);
+    }
+}
+
+/// Bytes of eviction buffer for a last-level cache of `llc` bytes: twice
+/// it, so set associativity cannot keep the candidate's lines resident,
+/// clamped so a huge server LLC does not cost a huge allocation (the
+/// eviction is then partial, which the caller accepts: it equalises
+/// candidates, it does not promise a cold machine) and an unknown LLC
+/// still gets a buffer past any consumer part's.
+fn eviction_bytes(llc: Option<u64>) -> usize {
+    const MIB: u64 = 1 << 20;
+    let llc = llc.filter(|b| *b > 0).unwrap_or(32 * MIB);
+    usize::try_from(llc.saturating_mul(2).clamp(8 * MIB, 64 * MIB)).unwrap_or(64 << 20)
+}
+
+/// This processor's last-level cache, bytes, where the system will say:
+/// the deepest cache level in sysfs on Linux/Android, else the L2
+/// [`crate::backend::cpu_l2_cache_bytes`] reads (Apple's is its last
+/// level for this purpose), else `None`.
+fn llc_bytes() -> Option<u64> {
+    static LLC: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LLC.get_or_init(llc_bytes_uncached)
+}
+
+fn llc_bytes_uncached() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let deepest = (0..8).filter_map(|i| {
+            let base = format!("/sys/devices/system/cpu/cpu0/cache/index{i}");
+            let level: u32 = std::fs::read_to_string(format!("{base}/level")).ok()?.trim().parse().ok()?;
+            let size = std::fs::read_to_string(format!("{base}/size")).ok()?;
+            let size = size.trim();
+            let (digits, scale) = match size.strip_suffix('K') {
+                Some(d) => (d, 1u64 << 10),
+                None => match size.strip_suffix('M') {
+                    Some(d) => (d, 1u64 << 20),
+                    None => (size, 1),
+                },
+            };
+            Some((level, digits.trim().parse::<u64>().ok()? * scale))
+        });
+        if let Some((_, bytes)) = deepest.max_by_key(|(level, _)| *level).filter(|(_, b)| *b > 0) {
+            return Some(bytes);
+        }
+    }
+    crate::backend::cpu_l2_cache_bytes()
+}
+
+/// Evict the host last-level cache, returning how many bytes were
+/// touched. Call before timing a memory-bound kernel candidate whose
+/// working set would otherwise still be resident from the previous
+/// candidate (or its own warm-up), which flatters whichever variant
+/// re-reads what it just wrote. Do **not** call before a decode probe:
+/// decode re-reads the same weights every token and is measured warm
+/// because it runs warm ([`crate::auto`]'s races keep that split).
+/// The buffer is kept per thread and reused; the first call allocates.
+pub fn evict_llc() -> usize {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        static GENERATION: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let want = eviction_bytes(llc_bytes());
+    BUFFER.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        if buffer.len() < want {
+            buffer.resize(want, 0);
+        }
+        // A fresh value each call, one write per cache line: reads alone
+        // can be served without displacing dirty lines, and writing the
+        // same value back may be optimised into nothing.
+        let generation = GENERATION.with(|g| {
+            let next = g.get().wrapping_add(1);
+            g.set(next);
+            next
+        });
+        let mut sum = 0u64;
+        for line in buffer[..want].chunks_mut(64) {
+            line[0] = generation;
+            sum = sum.wrapping_add(u64::from(line[0]));
+        }
+        std::hint::black_box(sum);
+        want
+    })
 }
 
 /// Bounded recursive walk: `(file count, total bytes)` under `dir`.
@@ -942,6 +1155,41 @@ mod tests {
             matches!(err, TuneError::Implausible { .. }),
             "expected Implausible, got {err:?}"
         );
+    }
+
+    #[test]
+    fn a_pick_is_only_stale_when_it_underperforms_on_a_quiet_machine() {
+        // The measured contended tune cost 21-27%: past the gap, quiet.
+        assert_eq!(assess_pick(1.0, 1.25, false), Retune::Retune);
+        assert_eq!(assess_pick(1.0, 1.25, true), Retune::Contended, "contention explains it; do not re-tune into it");
+        assert_eq!(assess_pick(1.0, 1.10, false), Retune::Healthy, "inside drift");
+        assert_eq!(assess_pick(1.0, 0.9, false), Retune::Healthy);
+        assert_eq!(assess_pick(1.0, 1.0 + UNDERPERFORM_GAP, false), Retune::Healthy, "the gap itself is not past it");
+        for (expected, observed) in [(0.0, 1.0), (1.0, 0.0), (f64::NAN, 1.0), (1.0, f64::INFINITY), (-1.0, 1.0)] {
+            assert_eq!(assess_pick(expected, observed, false), Retune::Unknown, "{expected} -> {observed}");
+        }
+        // Acting on it needs a real cache; the verdict alone must not
+        // clear or mark anything.
+        assert_eq!(note_underperformance(1.0, 1.25, true).expect("contended is not an error"), Retune::Contended);
+        assert_eq!(note_underperformance(0.0, 1.0, false).expect("unknown is not an error"), Retune::Unknown);
+    }
+
+    #[test]
+    fn the_eviction_buffer_covers_the_llc_without_growing_without_bound() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(eviction_bytes(Some(32 * MIB as u64)), 64 * MIB, "twice the LLC");
+        assert_eq!(eviction_bytes(Some(1 << 20)), 8 * MIB, "floored past a small cache");
+        assert_eq!(eviction_bytes(Some(512 * MIB as u64)), 64 * MIB, "capped: the buffer is kept per thread");
+        assert_eq!(eviction_bytes(None), 64 * MIB, "unknown still evicts a consumer LLC");
+        assert_eq!(eviction_bytes(Some(0)), 64 * MIB);
+        assert!(evict_llc() >= 8 * MIB, "and touching it works");
+    }
+
+    #[test]
+    fn the_report_says_whether_picks_persist_and_who_owns_the_root() {
+        let report = autotune_cache_report().expect("report");
+        assert_eq!(report.enabled, autotune_cache_enabled());
+        assert_eq!(report.mummu_owned, report.dir.starts_with(crate::persist::dir()));
     }
 
     #[test]

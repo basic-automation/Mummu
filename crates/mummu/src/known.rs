@@ -799,6 +799,24 @@ pub fn import(text: &str) -> Result<Start, String> {
     Ok(Here::new().take(&b))
 }
 
+/// Check a file of known tunes without taking anything up: how many
+/// machines' entries in it are whole (format, version, weights id and
+/// per-entry checksum all pass — the same gate [`import`] applies).
+/// For verifying an export on the machine that made it, or in a release
+/// pipeline, before it ships to the desktop, Mac or phone it is for:
+/// a file that validates here and names that hardware is taken up there
+/// as [`Start::Exact`] or [`Start::Similar`], never silently dropped
+/// for damage nobody looked for.
+///
+/// # Errors
+/// It is not a file of known tunes, or it is too large to be one.
+pub fn validate(text: &str) -> Result<usize, String> {
+    if text.len() as u64 > MAX_BYTES {
+        return Err("too large for a file of known tunes".into());
+    }
+    Ok(Bundle::parse(text)?.machines.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1028,54 @@ mod tests {
         assert_eq!((k["picks"][0][1].as_u64(), k["loss"].as_f64(), k["from"].as_str()), (Some(1), Some(0.012), Some(EXACT)));
         assert_eq!(import(&text), Ok(Start::Own));
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// One file, three kinds of machine — an x86 desktop, an Apple
+    /// Silicon Mac, an Android phone — exported as text, validated
+    /// without importing, and taken up on each: exact on its own
+    /// hardware, similar on a near phone, nothing on a foreign kind.
+    /// (Simulated hardware: the same file on real Mac and Android
+    /// hardware is the gated leg of the roadmap item, 2026-12-30.)
+    #[test]
+    fn a_file_for_desktop_mac_and_android_round_trips() {
+        let desktop = Hardware {
+            arch: "x86_64".into(),
+            core_types: vec!["GenuineIntel 6/183".into()],
+            processors: vec!["Intel(R) Core(TM) i7".into()],
+            cores: 16,
+            fastest_first: (0..16).rev().collect(),
+            instruction_sets: vec!["avx2".into(), "avx512f".into()],
+            gpus: vec!["NVIDIA GeForce RTX 4070".into()],
+        };
+        let mac = Hardware {
+            arch: "aarch64".into(),
+            core_types: vec!["apple/m3".into()],
+            processors: vec!["Apple M3".into()],
+            cores: 8,
+            fastest_first: (0..8).rev().collect(),
+            instruction_sets: vec!["dotprod".into(), "fp16".into(), "i8mm".into()],
+            gpus: vec!["Apple M3".into()],
+        };
+        let phone = machine(8, "Mali G715");
+        let id = "00000000000000e1";
+        let text = bundle(id, vec![entry(id, desktop.clone(), &[]), entry(id, mac.clone(), &[]), entry(id, phone.clone(), &[])]).text();
+        assert_eq!(validate(&text), Ok(3), "all three entries whole");
+        assert!(!text.contains(&*std::env::temp_dir().to_string_lossy()), "hardware only, no paths of whose machine it was");
+        let parsed = Bundle::parse(&text).expect("round trip parses");
+        assert_eq!((parsed.weights.as_str(), parsed.machines.len()), (id, 3));
+        assert_eq!(here(desktop).take(&parsed), Start::Exact, "desktop");
+        assert_eq!(here(mac).take(&parsed), Start::Exact, "Mac");
+        assert_eq!(here(phone).take(&parsed), Start::Exact, "Android");
+        assert_eq!(here(machine(9, "Mali G715")).take(&parsed), Start::Similar, "a near phone races from these settings");
+        // A damaged entry is left out of the count, not taken up.
+        assert_eq!(validate(&text.replacen("0.01", "0.00", 1)), Ok(2));
+        // A foreign kind of machine gets nothing from the same file.
+        let foreign_id = "00000000000000e2";
+        let foreign = bundle(foreign_id, vec![entry(foreign_id, machine(8, "Mali G715"), &[])]);
+        let mut riscv = machine(8, "x");
+        riscv.arch = "riscv64".into();
+        riscv.core_types = vec!["riscv/u74".into()];
+        assert_eq!(here(riscv).take(&foreign), Start::Nothing);
     }
 
     /// Beside a model that is not in Mummu's folder a file is read, never

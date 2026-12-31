@@ -46,10 +46,18 @@ pub fn gpu_device() -> burn::tensor::Device {
 /// ([`crate::persist::dir`]`/cubecl`), not where `CubeCL` would put it by
 /// default: under the outermost cargo project above the working directory,
 /// else the user's cache folder, so a server started from another folder
-/// compiled everything again. Only the default is replaced: a path named in
-/// the discovered file (the container image pins one beside its models)
-/// keeps its say, and test builds keep the shared project cache, since
-/// their own cache folder is a per-process temporary one.
+/// compiled everything again. Every root that is not an explicit directory
+/// is pinned there — `target` (the default), `local` (the working
+/// directory) and `global` (the user's cache folder, shared with every
+/// other `CubeCL` program) alike — because a cache Mummu cannot find is a
+/// cache it cannot clear when a pick turns out to have been timed on a
+/// contended machine ([`crate::tune::note_underperformance`]). Only an
+/// explicit directory named in the discovered file (the container image
+/// pins one beside its models) keeps its say, and test builds keep the
+/// shared project cache, since their own cache folder is a per-process
+/// temporary one. `CUBECL_AUTOTUNE_CACHE` is honoured as `CubeCL` reads
+/// it in `override_from_env`: off means no picks are persisted, and
+/// [`crate::tune::autotune_cache_report`] says so.
 ///
 /// The unbounded race left below has a cost on a card that has never seen
 /// the model: with no bound there is no short circuit, so every autotune
@@ -92,20 +100,28 @@ pub fn configure_runtime() {
                 unbounded.autotune.level = AutotuneLevel::Full;
                 *CubeClRuntimeConfig::storage().lock() = Some(unbounded.into());
             }
+            // Before any GPU client opens the environment database: a
+            // re-tune an earlier process asked for when its persisted pick
+            // underperformed ([`crate::tune::note_underperformance`]) is
+            // taken now, while clearing the database still means this
+            // process races afresh instead of believing the pick again.
+            // Abandoned partial tunes go with it ([`crate::persist`]).
+            crate::tune::consume_retune_pending();
+            crate::persist::sweep_stale_cache_files();
         });
     }
 }
 
 /// Where the compiled kernels and autotune picks go instead of `CubeCL`'s
-/// default root, or `None` to leave the configured path alone: only the
-/// default (`target`, resolved from the working directory) is replaced, by
+/// root, or `None` to leave the configured path alone: every root that is
+/// not an explicit directory (`target`, `local`, `global`) is pinned to
 /// `cubecl` under Mummu's cache folder, and never in a test build, whose
 /// cache folder is temporary. The root is made absolute, so a cache folder
 /// named relative to one working directory does not move with the next.
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
 fn kernel_cache_root(configured: &cubecl_runtime::config::cache::CacheConfig, cache: &std::path::Path, isolated: bool) -> Option<std::path::PathBuf> {
     use cubecl_runtime::config::cache::CacheConfig;
-    if isolated || !matches!(configured, CacheConfig::Target) {
+    if isolated || matches!(configured, CacheConfig::Directory(_)) {
         return None;
     }
     let root = cache.join("cubecl");
@@ -2111,10 +2127,14 @@ mod tests {
         use std::path::Path;
         let cache = std::env::temp_dir().join("mummu-cache-test");
         assert_eq!(kernel_cache_root(&CacheConfig::Target, &cache, false), Some(cache.join("cubecl")));
-        // Named in the discovered file: the container's pin beside its models.
+        // `local` and `global` are pinned too: a cache under the working
+        // directory, or shared with other CubeCL programs, is not one
+        // Mummu can clear when a pick underperforms.
+        assert_eq!(kernel_cache_root(&CacheConfig::Local, &cache, false), Some(cache.join("cubecl")));
+        assert_eq!(kernel_cache_root(&CacheConfig::Global, &cache, false), Some(cache.join("cubecl")));
+        // An explicit directory named in the discovered file keeps its
+        // say: the container's pin beside its models.
         assert_eq!(kernel_cache_root(&CacheConfig::Directory("/models/.cubecl-cache".into()), &cache, false), None);
-        assert_eq!(kernel_cache_root(&CacheConfig::Local, &cache, false), None);
-        assert_eq!(kernel_cache_root(&CacheConfig::Global, &cache, false), None);
         // A test build's cache folder is per-process: kernels stay shared.
         assert_eq!(kernel_cache_root(&CacheConfig::Target, &cache, true), None);
         // A relative cache folder is anchored where the process stands, once.
