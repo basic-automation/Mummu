@@ -55,6 +55,7 @@ pub mod eval;
 pub mod flex;
 pub mod gguf;
 pub mod init;
+pub mod joint_opt;
 pub use init::{InitHandle, InitModel, init};
 /// Generated IQ-quant codebook tables (see the module header).
 mod gguf_iq_grids;

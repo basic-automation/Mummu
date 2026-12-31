@@ -21,7 +21,9 @@ use burn::nn::Embedding;
 use burn::tensor::{Int, Tensor, TensorData};
 
 use super::{Graph, GraphCache};
-use crate::spec::{Drafter, SpecCache};
+use crate::spec::{
+    BanditArmKind, DomainHint, Drafter, Mode, PromptLookup, SelfDrafter, SpecBandit, SpecCache,
+};
 
 /// See the module docs.
 pub struct MtpDrafter<'a> {
@@ -209,5 +211,331 @@ impl Drafter for MtpDrafter<'_> {
             out.push(tok);
         }
         out
+    }
+}
+
+/// One draft proposal emitted by [`UnifiedDrafter`], tagged with the winning bandit arm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftProposal {
+    pub arm: usize,
+    pub kind: BanditArmKind,
+    pub tokens: Vec<u32>,
+    pub confidence: f64,
+}
+
+/// Unified builder wiring native [`MtpDrafter`] heads, universal zero-extra-VRAM
+/// [`SelfDrafter`] (via `.mummu` v2 $\mathcal{H}$), and model-free [`PromptLookup`]
+/// into one online multi-arm [`SpecBandit`].
+pub struct UnifiedDraftBuilder<'a> {
+    mtp: Option<MtpDrafter<'a>>,
+    self_drafter: Option<SelfDrafter>,
+    prompt_lookup: PromptLookup,
+    mode: Mode,
+    key: Option<String>,
+    domain: DomainHint,
+}
+
+impl Default for UnifiedDraftBuilder<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> UnifiedDraftBuilder<'a> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mtp: None,
+            self_drafter: None,
+            prompt_lookup: PromptLookup::default(),
+            mode: Mode::Auto,
+            key: None,
+            domain: DomainHint::General,
+        }
+    }
+
+    /// Attach a native graph-backed MTP draft head.
+    #[must_use]
+    pub fn with_mtp(mut self, graph: &'a Graph, embed: Embedding, tag: String) -> Self {
+        self.mtp = Some(MtpDrafter::new(graph, embed, tag));
+        self
+    }
+
+    /// Attach a universal `.mummu` v2 [`SelfDrafter`] (zero extra VRAM).
+    #[must_use]
+    pub fn with_self_draft(mut self, drafter: SelfDrafter) -> Self {
+        self.self_drafter = Some(drafter);
+        self
+    }
+
+    /// Override the model-free [`PromptLookup`] configuration.
+    #[must_use]
+    pub fn with_prompt_lookup(mut self, lookup: PromptLookup) -> Self {
+        self.prompt_lookup = lookup;
+        self
+    }
+
+    /// Set the speculation [`Mode`] (default [`Mode::Auto`]).
+    #[must_use]
+    pub fn with_mode(mut self, mode: Mode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set the persistence key for bandit window stats.
+    #[must_use]
+    pub fn with_key(mut self, key: Option<String>) -> Self {
+        self.key = key;
+        self
+    }
+
+    /// Set the workload [`DomainHint`] (e.g. [`DomainHint::Code`] for LFM2 code-domain thresholds).
+    #[must_use]
+    pub fn with_domain(mut self, domain: DomainHint) -> Self {
+        self.domain = domain;
+        self
+    }
+
+    /// Construct the [`UnifiedDrafter`] with all configured arms wired into [`SpecBandit`].
+    #[must_use]
+    pub fn build(self) -> UnifiedDrafter<'a> {
+        let mtp_variants = self.mtp.as_ref().map_or(0, Drafter::variants);
+        let self_draft_frac = self.self_drafter.as_ref().map(|d| d.subset().active_fraction);
+        let bandit = SpecBandit::new(
+            self.mode,
+            self.key.as_deref(),
+            mtp_variants,
+            self_draft_frac,
+            self.domain,
+        );
+        UnifiedDrafter {
+            mtp: self.mtp,
+            self_drafter: self.self_drafter,
+            prompt_lookup: self.prompt_lookup,
+            bandit,
+        }
+    }
+}
+
+/// Unified speculative drafter racing MTP heads, universal $\mathcal{H}$-guided self-drafting,
+/// and n-gram prompt lookup under one [`SpecBandit`] with KV/recurrent rollback.
+pub struct UnifiedDrafter<'a> {
+    mtp: Option<MtpDrafter<'a>>,
+    self_drafter: Option<SelfDrafter>,
+    prompt_lookup: PromptLookup,
+    bandit: SpecBandit,
+}
+
+impl UnifiedDrafter<'_> {
+    #[must_use]
+    pub fn bandit(&self) -> &SpecBandit {
+        &self.bandit
+    }
+
+    pub fn bandit_mut(&mut self) -> &mut SpecBandit {
+        &mut self.bandit
+    }
+
+    /// Extra VRAM used by the self-drafter (always `0` bytes).
+    #[must_use]
+    pub const fn self_draft_extra_vram_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Feed newly computed trunk hidden rows to the MTP drafter (if attached).
+    pub fn observe_hidden(&mut self, start: usize, hidden: Tensor<2>) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.observe(start, hidden);
+        }
+    }
+
+    /// Refresh MTP trimmed-head readiness, shadow prompt-lookup, pick the winning bandit arm,
+    /// and propose gated draft tokens up to `left` (capped by `MAX_WINDOW`, up to 9 verify rows).
+    pub fn select_and_propose(
+        &mut self,
+        history: &[u32],
+        left: usize,
+        pending_rows: usize,
+    ) -> DraftProposal {
+        if let Some(mtp) = self.mtp.as_ref() {
+            for v in 0..mtp.variants() {
+                self.bandit.set_mtp_variant_ready(v, mtp.variant_ready(v));
+            }
+        }
+        // Shadow prompt lookup while plain decoding so it learns acceptance for free.
+        let lookup = &mut self.prompt_lookup;
+        for arm in self.bandit.arms.iter_mut().filter(|a| a.kind == BanditArmKind::PromptLookup) {
+            arm.window.shadow(history, |n| lookup.propose(history, n));
+        }
+
+        let arm_idx = self.bandit.select_arm();
+        let kind = self.bandit.arms[arm_idx].kind;
+        let t = self.bandit.arms[arm_idx].window.next(left);
+        if t == 0 {
+            return DraftProposal {
+                arm: arm_idx,
+                kind,
+                tokens: Vec::new(),
+                confidence: 0.0,
+            };
+        }
+
+        let started = std::time::Instant::now();
+        let auto = self.bandit.mode == Mode::Auto;
+        let gated = auto && self.bandit.arms[arm_idx].window.is_on();
+        let (mut chain, mut conf) = (1.0f64, 0.0f64);
+        let w = &self.bandit.arms[arm_idx].window;
+        let mut gate = |i: usize, q: f32| {
+            let c = chain * w.calibrated(f64::from(q));
+            if gated && !w.worth(pending_rows + i, c, t - i - 1) {
+                return false;
+            }
+            chain = c;
+            conf += f64::from(q);
+            true
+        };
+
+        let tokens = match kind {
+            BanditArmKind::Mtp { variant } => {
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.set_variant(variant);
+                    mtp.propose_gated(history, t, &mut gate)
+                } else {
+                    Vec::new()
+                }
+            }
+            BanditArmKind::SelfDraft { .. } => {
+                if let Some(sd) = self.self_drafter.as_mut() {
+                    sd.propose_gated(history, t, &mut gate)
+                } else {
+                    Vec::new()
+                }
+            }
+            BanditArmKind::PromptLookup => self.prompt_lookup.propose_gated(history, t, &mut gate),
+        };
+        let secs = started.elapsed().as_secs_f64();
+        self.bandit.observe_draft(arm_idx, tokens.len(), conf, secs);
+        DraftProposal {
+            arm: arm_idx,
+            kind,
+            tokens,
+            confidence: conf,
+        }
+    }
+
+    /// Record a plain single-step decode pass.
+    pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        self.bandit.observe_plain(rows, secs);
+    }
+
+    /// Record a batched verify pass for `arm`.
+    pub fn observe_verify(&mut self, arm: usize, rows: usize, drafted: usize, kept: usize, secs: f64) {
+        self.bandit.observe_verify(arm, rows, drafted, kept, secs);
+    }
+
+    /// Roll back KV cache or recurrent state snapshot after draft rejection.
+    pub fn rollback<C: SpecCache>(&mut self, cache: &mut C, snapshot: Option<C>, committed_len: usize) {
+        if let Some(sd) = self.self_drafter.as_mut() {
+            sd.rollback_cache(cache, snapshot, committed_len);
+        } else {
+            SpecBandit::rollback(cache, snapshot, committed_len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{DRAFT_VERIFY_ROWS, SelfDraftConfig, TARGET_VERIFY_3TOK_STEPS};
+
+    fn test_curve(num_experts: usize) -> mummu_format::CurveSection {
+        let hierarchy = (0..num_experts)
+            .map(|i| mummu_format::CurveMissEntry {
+                expert_id: u32::try_from(i).unwrap(),
+                worst_miss: (i + 1) as f32 * 0.05,
+                unit_count: 8,
+                native_bytes: 2048,
+                tangent_summary: vec![0.1; 4],
+            })
+            .collect();
+        mummu_format::CurveSection {
+            family: mummu_format::CurveFamily::CubicHermite,
+            tangent_dim: 4,
+            hierarchy,
+            adjust_levels: vec![mummu_format::AdjustLevel {
+                miss_threshold: 0.0,
+                deltas: Vec::new(),
+            }],
+            coupling_hints: Vec::new(),
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DummyState {
+        len: usize,
+        truncatable: bool,
+        tag: u32,
+    }
+
+    impl SpecCache for DummyState {
+        fn can_truncate(&self) -> bool {
+            self.truncatable
+        }
+        fn truncate_to(&mut self, len: usize) {
+            self.len = len;
+        }
+        fn snapshot(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn unified_drafter_wires_self_draft_and_prompt_lookup_under_bandit() {
+        let curve = test_curve(16);
+        let sd = SelfDrafter::new(&curve, None, SelfDraftConfig::default())
+            .expect("self drafter")
+            .with_proposer(|history, draft_ids, max| {
+                assert_eq!(draft_ids.len(), 3, "20% of 16 -> 3 top experts");
+                let last = history.last().copied().unwrap_or(0);
+                (1..=max).map(|i| (last + u32::try_from(i).unwrap(), 0.92)).collect()
+            });
+
+        let mut unified = UnifiedDraftBuilder::new()
+            .with_self_draft(sd)
+            .with_mode(Mode::Auto)
+            .with_domain(DomainHint::Code)
+            .build();
+        assert_eq!(unified.self_draft_extra_vram_bytes(), 0);
+        assert_eq!(unified.bandit().arms.len(), 2);
+        assert_eq!(unified.bandit().arms[0].kind, BanditArmKind::SelfDraft { expert_fraction_pct: 19 });
+        assert_eq!(unified.bandit().arms[1].kind, BanditArmKind::PromptLookup);
+
+        // Train bandit with fast 3-token verify (1.2x step) and high SelfDraft acceptance.
+        for _ in 0..16 {
+            unified.observe_plain(1, 0.010);
+            unified.observe_verify(0, 3, 2, 2, 0.012);
+            unified.observe_verify(0, 9, 8, 7, 0.021);
+            unified.observe_verify(1, 3, 2, 0, 0.012);
+        }
+        assert_eq!(unified.bandit().verify_costs.meets_3tok_target(), Some(true));
+        assert!(unified.bandit().verify_costs.verify_3tok_step_ratio().unwrap() <= TARGET_VERIFY_3TOK_STEPS);
+        assert_eq!(DRAFT_VERIFY_ROWS[4], 9);
+
+        let proposal = unified.select_and_propose(&[1, 2, 3, 4], 16, 1);
+        assert_eq!(proposal.kind, BanditArmKind::SelfDraft { expert_fraction_pct: 19 });
+        assert!(!proposal.tokens.is_empty());
+        assert_eq!(proposal.tokens[0], 5);
+
+        // Verify rollback works for both KV and recurrent states.
+        let mut kv = DummyState { len: 12, truncatable: true, tag: 1 };
+        unified.rollback(&mut kv, None, 5);
+        assert_eq!(kv.len, 5);
+
+        let mut rec = DummyState { len: 5, truncatable: false, tag: 77 };
+        let snap = rec.snapshot();
+        rec.len = 12;
+        rec.tag = 88;
+        unified.rollback(&mut rec, Some(snap), 5);
+        assert_eq!(rec, DummyState { len: 5, truncatable: false, tag: 77 });
     }
 }

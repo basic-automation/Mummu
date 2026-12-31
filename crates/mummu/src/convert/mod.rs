@@ -25,7 +25,6 @@ pub mod train;
 pub mod adjust;
 pub mod simplify;
 pub mod splines;
-pub mod simplify;
 pub mod trace;
 pub mod util;
 pub mod judge;

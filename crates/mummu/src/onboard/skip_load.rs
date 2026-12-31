@@ -59,7 +59,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use super::skip::Order;
+use mummu_format::CurveSection;
+
+use super::skip::{Group, Order};
 
 /// The sizes a choice is made from, all known before any weight
 /// is read: off the file header and the order beside the model.
@@ -76,6 +78,22 @@ pub struct Sizes {
     /// The largest single read's buffer, held beside the resident
     /// weights while it lands: the peak counts it.
     pub staging: u64,
+}
+
+impl Sizes {
+    /// Total bytes of fixed skeleton + all experts at level 0.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.fixed.saturating_add(self.expert)
+    }
+
+    /// Fraction of total bytes occupied by the fixed non-expert skeleton + routers.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn skeleton_fraction(&self) -> f64 {
+        let total = self.total_bytes();
+        if total == 0 { 0.0 } else { self.fixed as f64 / total as f64 }
+    }
 }
 
 /// How the version is chosen.
@@ -168,6 +186,26 @@ impl Plan {
     #[must_use]
     pub fn stages(&self) -> &[Stage] {
         &self.stages
+    }
+
+    #[must_use]
+    pub const fn sizes(&self) -> Sizes {
+        self.sizes
+    }
+
+    #[must_use]
+    pub const fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    #[must_use]
+    pub const fn keep_free(&self) -> u64 {
+        self.keep_free
+    }
+
+    #[must_use]
+    pub const fn order(&self) -> &Arc<Order> {
+        &self.order
     }
 
     /// The choice, said plainly: what loads first, what it grows
@@ -326,6 +364,44 @@ pub fn choose(order: Arc<Order>, sizes: Sizes, budget: u64, keep_free: u64, mode
 pub fn choose_now(order: Arc<Order>, sizes: Sizes, keep_free: u64, mode: Mode) -> Result<Plan, String> {
     let free = crate::auto::mem_available_bytes().ok_or("the free memory cannot be read: not choosing a version blind")?;
     choose(order, sizes, free, keep_free, mode)
+}
+
+/// Build a [`skip::Order`] from a `.mummu` v2 [`CurveSection`] hierarchy
+/// $\mathcal{H}$ (ordered from lowest `worst_miss` to highest).
+///
+/// # Errors
+/// Returns an error if `curve.validate()` fails or the resulting order is invalid.
+pub fn order_from_curve(curve: &CurveSection) -> Result<Arc<Order>, String> {
+    curve.validate()?;
+    let width = u32::try_from(curve.hierarchy.len())
+        .map_err(|_| "curve hierarchy exceeds u32 expert count".to_string())?;
+    let order = (0..width).collect();
+    Ok(Arc::new(Order::new(vec![Group { width, order }])?))
+}
+
+/// Choose a load [`Plan`] directly from a `.mummu` v2 [`CurveSection`]
+/// hierarchy $\mathcal{H}$ without reading any expert weight payload.
+///
+/// # Errors
+/// Returns an error if `curve` is invalid or the smallest runnable version
+/// exceeds `budget` with `keep_free` held back.
+pub fn choose_from_curve(
+    curve: &CurveSection,
+    fixed_bytes: u64,
+    staging_bytes: u64,
+    budget: u64,
+    keep_free: u64,
+    mode: Mode,
+) -> Result<Plan, String> {
+    let order = order_from_curve(curve)?;
+    let expert_bytes: u64 = curve.hierarchy.iter().map(|e| e.native_bytes).sum();
+    let sizes = Sizes {
+        fixed: fixed_bytes,
+        expert: expert_bytes,
+        subject: expert_bytes,
+        staging: staging_bytes,
+    };
+    choose(order, sizes, budget, keep_free, mode)
 }
 
 #[cfg(test)]

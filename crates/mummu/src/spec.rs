@@ -354,6 +354,9 @@ pub struct Window {
     /// The saved costs were [`DOUBTED`]: what is measured now replaces them,
     /// also on a busy machine.
     doubted: bool,
+    /// Workload domain hint (e.g. `Code` uses tuned acceptance/hysteresis so Auto
+    /// matches or beats `Fixed(3)` on code generation).
+    domain: DomainHint,
 }
 
 impl Window {
@@ -386,6 +389,7 @@ impl Window {
             draft: None,
             credit: 0.0,
             doubted: false,
+            domain: DomainHint::General,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
             let f: Vec<f64> = v
@@ -593,11 +597,12 @@ impl Window {
                 if self.samples >= MIN_SAMPLES {
                     self.tested = true;
                 }
-                if !self.on && self.samples >= MIN_SAMPLES && best.0 >= MIN_GAIN {
+                let min_gain = self.domain.min_gain();
+                if !self.on && self.samples >= MIN_SAMPLES && best.0 >= min_gain {
                     self.on = true;
                     self.won = 0.0;
                     self.note("on", 0, 0, 0.0);
-                } else if self.on && best.0 < MIN_GAIN {
+                } else if self.on && best.0 < min_gain {
                     self.on = false;
                     self.note("off, no gain expected", 0, 0, 0.0);
                 }
@@ -695,7 +700,7 @@ impl Window {
             // the measured cost follows if it lasts.
             let most = if kept == drafted { 1.0 } else { BLIP };
             let took = usual.map_or(secs, |c| secs.min(most * c));
-            self.won = (self.won + c1 * (kept + 1) as f64 - took).min(SURPLUS * c1);
+            self.won = (self.won + c1 * (kept + 1) as f64 - took).min(self.domain.surplus_steps() * c1);
             if self.won < 0.0 {
                 self.on = false;
                 self.note("off, it lost", rows, kept, secs);
@@ -766,6 +771,37 @@ impl Window {
             p *= self.alpha();
             self.cost(rows + n).is_none_or(|c| tokens * c1 >= (c - a).max(0.0) + n as f64 * self.draft_cost.unwrap_or(0.0))
         })
+    }
+
+    /// Configure the workload [`DomainHint`] (e.g. [`DomainHint::Code`] for LFM2 code-domain tuning).
+    #[must_use]
+    pub fn with_domain(mut self, domain: DomainHint) -> Self {
+        self.domain = domain;
+        self
+    }
+
+    /// Update the workload [`DomainHint`] in place.
+    pub fn set_domain(&mut self, domain: DomainHint) {
+        self.domain = domain;
+    }
+
+    /// Current workload [`DomainHint`].
+    #[must_use]
+    pub fn domain(&self) -> DomainHint {
+        self.domain
+    }
+
+    /// Measured verify pass cost for `rows` tokens expressed in units of single-token decode steps (`cost(rows) / c1`).
+    #[must_use]
+    pub fn verify_step_ratio(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1.filter(|&c| c > 0.0)?;
+        Some(self.cost(rows)? / c1)
+    }
+
+    /// Whether batched 3-token verification (`rows = 3`) meets the [`TARGET_VERIFY_3TOK_STEPS`] ($\le 1.3$ steps) target.
+    #[must_use]
+    pub fn verify_3tok_within_target(&self) -> Option<bool> {
+        self.verify_step_ratio(3).map(|ratio| ratio <= TARGET_VERIFY_3TOK_STEPS)
     }
 
     /// Persist what was measured (best effort; Auto mode only), unless the
@@ -1973,5 +2009,737 @@ mod busy_tests {
     fn others_busy_reads_own_cores() {
         let f = super::others_busy().expect("readable here");
         assert!((0.0..=1.0).contains(&f), "{f}");
+    }
+}
+
+// ============================================================================
+// Phase 6: Universal Self-Drafting via H, Draft-Row Tuning, & Online Bandit
+// ============================================================================
+
+/// Verify-row counts tuned for batched speculative verification (up to 9 rows = 1 pending + 8 drafted tokens).
+pub const DRAFT_VERIFY_ROWS: [usize; 5] = [2, 3, 5, 7, 9];
+
+/// Target batched 3-token verify cost in units of single-token decode steps ($\le 1.3$ steps).
+pub const TARGET_VERIFY_3TOK_STEPS: f64 = 1.3;
+
+/// Code-domain lossy acceptance thresholds (LFM2 code fix: slightly wider acceptance window
+/// than general text so `Mode::Auto` matches or beats fixed $k=3$ on structured code).
+pub const CODE_ACCEPT_STEPS: [f32; 5] = [1.0, 0.85, 0.65, 0.45, 0.25];
+
+/// Workload domain hint for acceptance thresholds and auto-window hysteresis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainHint {
+    #[default]
+    General,
+    /// Structured source code (higher bursty acceptance on syntax/indentation/identifiers).
+    Code,
+}
+
+impl DomainHint {
+    /// Acceptance ratio schedule for this domain.
+    #[must_use]
+    pub const fn accept_steps(self) -> &'static [f32; 5] {
+        match self {
+            Self::General => &ACCEPT_STEPS,
+            Self::Code => &CODE_ACCEPT_STEPS,
+        }
+    }
+
+    /// Minimum expected speed-up factor required to keep `Mode::Auto` enabled.
+    #[must_use]
+    pub const fn min_gain(self) -> f64 {
+        match self {
+            Self::General => MIN_GAIN,
+            // Slightly lower turn-on threshold on code so bursty syntax acceptance matches/beats Fixed(3).
+            Self::Code => 1.02,
+        }
+    }
+
+    /// Surplus cushion (in plain decode steps) before a burst of rejections turns `Mode::Auto` off.
+    #[must_use]
+    pub const fn surplus_steps(self) -> f64 {
+        match self {
+            Self::General => SURPLUS,
+            Self::Code => 6.0,
+        }
+    }
+
+    /// Lightweight heuristic classifying a prompt/prefix as [`Self::Code`] or [`Self::General`].
+    #[must_use]
+    pub fn detect_from_text(text: &str) -> Self {
+        if text.is_empty() {
+            return Self::General;
+        }
+        let code_markers = ["fn ", "def ", "class ", "struct ", "impl ", "pub ", "const ", "let ", "import ", "return ", "=>", "->", "::", "```", "{", "}", ";"];
+        let hits: usize = code_markers.iter().filter(|&&m| text.contains(m)).count();
+        if hits >= 3 { Self::Code } else { Self::General }
+    }
+}
+
+/// Tracks batched verify pass timings across [`DRAFT_VERIFY_ROWS`] (`[2, 3, 5, 7, 9]`)
+/// and accounts for batched 3-token verify cost against [`TARGET_VERIFY_3TOK_STEPS`] ($\le 1.3$ steps).
+#[derive(Debug, Clone)]
+pub struct VerifyCostTracker {
+    /// Smoothed single-token decode latency (`rows == 1`), in seconds.
+    pub c1: Option<f64>,
+    /// Smoothed verify pass latencies aligned to [`DRAFT_VERIFY_ROWS`].
+    pub row_secs: [Option<f64>; 5],
+    /// Sample counts per entry in [`DRAFT_VERIFY_ROWS`].
+    pub row_samples: [usize; 5],
+}
+
+impl Default for VerifyCostTracker {
+    fn default() -> Self {
+        Self {
+            c1: None,
+            row_secs: [None; 5],
+            row_samples: [0; 5],
+        }
+    }
+}
+
+impl VerifyCostTracker {
+    /// Record a single-token decode step latency (`rows == 1`).
+    pub fn observe_step(&mut self, secs: f64) {
+        if secs > 0.0 && secs.is_finite() {
+            self.c1 = Some(blend(self.c1, secs, EMA));
+        }
+    }
+
+    /// Record a batched verify pass over `rows` tokens.
+    pub fn observe_verify_rows(&mut self, rows: usize, secs: f64) {
+        if secs <= 0.0 || !secs.is_finite() {
+            return;
+        }
+        if rows == 1 {
+            self.observe_step(secs);
+            return;
+        }
+        if let Some(idx) = DRAFT_VERIFY_ROWS.iter().position(|&r| r == rows) {
+            self.row_secs[idx] = Some(blend(self.row_secs[idx], secs, EMA));
+            self.row_samples[idx] += 1;
+        }
+    }
+
+    /// Verify latency for `rows` expressed in single-token decode steps (`cost(rows) / c1`).
+    #[must_use]
+    pub fn step_ratio(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1.filter(|&c| c > 0.0)?;
+        if rows <= 1 {
+            return Some(1.0);
+        }
+        let idx = DRAFT_VERIFY_ROWS.iter().position(|&r| r == rows)?;
+        Some(self.row_secs[idx]? / c1)
+    }
+
+    /// Batched 3-token verify cost in decode steps (`rows = 3`).
+    #[must_use]
+    pub fn verify_3tok_step_ratio(&self) -> Option<f64> {
+        self.step_ratio(3)
+    }
+
+    /// Whether batched 3-token verify meets the $\le 1.3$ decode-step target.
+    #[must_use]
+    pub fn meets_3tok_target(&self) -> Option<bool> {
+        self.verify_3tok_step_ratio().map(|r| r <= TARGET_VERIFY_3TOK_STEPS)
+    }
+
+    /// Pick the verify row count in [`DRAFT_VERIFY_ROWS`] (up to 9) maximizing expected tokens per decode step
+    /// at per-token acceptance `alpha`.
+    #[must_use]
+    pub fn best_verify_rows(&self, alpha: f64) -> Option<(usize, f64)> {
+        let a = alpha.clamp(0.0, 0.999);
+        let mut best: Option<(usize, f64)> = None;
+        for &rows in &DRAFT_VERIFY_ROWS {
+            let Some(ratio) = self.step_ratio(rows) else { continue };
+            let drafted = rows - 1;
+            let expected_tokens = (1.0 - a.powi(i32::try_from(drafted + 1).unwrap_or(i32::MAX))) / (1.0 - a);
+            let speedup = expected_tokens / ratio;
+            if best.is_none_or(|(_, b)| speedup > b) {
+                best = Some((rows, speedup));
+            }
+        }
+        best
+    }
+}
+
+/// Cache rollback strategy used when a speculative draft is partially or fully rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackMode {
+    /// Truncate KV cache back to the committed sequence length in-place.
+    KvTruncate,
+    /// Restore a pre-verify recurrent/state-space snapshot (DeltaNet, Mamba, ShortConv).
+    RecurrentSnapshot,
+}
+
+/// Configuration for universal `.mummu` v2 self-drafting via curve-miss hierarchy $\mathcal{H}$.
+///
+/// Self-drafting reuses the already-resident top `15..=25%` most critical experts along $\mathcal{H}$
+/// at **zero extra VRAM**, verified by the full active expert set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelfDraftConfig {
+    /// Minimum fraction of active experts used for drafting (default `0.15`).
+    pub min_expert_fraction: f32,
+    /// Maximum fraction of active experts used for drafting (default `0.25`).
+    pub max_expert_fraction: f32,
+    /// Target fraction of active experts used for drafting (default `0.20`, must lie in `0.15..=0.25`).
+    pub target_expert_fraction: f32,
+    /// Maximum draft tokens per speculative window (up to [`MAX_WINDOW`], i.e. 9 verify rows).
+    pub max_draft_tokens: usize,
+    /// Extra VRAM allocated for the drafter (must be `0` — reuses resident experts).
+    pub extra_vram_bytes: u64,
+    /// Cache rollback mode (KV truncation vs recurrent state snapshot).
+    pub rollback_mode: RollbackMode,
+}
+
+impl Default for SelfDraftConfig {
+    fn default() -> Self {
+        Self {
+            min_expert_fraction: 0.15,
+            max_expert_fraction: 0.25,
+            target_expert_fraction: 0.20,
+            max_draft_tokens: MAX_WINDOW,
+            extra_vram_bytes: 0,
+            rollback_mode: RollbackMode::KvTruncate,
+        }
+    }
+}
+
+impl SelfDraftConfig {
+    /// Validate self-drafting invariants: fraction in `0.15..=0.25`, zero extra VRAM, valid window bound.
+    ///
+    /// # Errors
+    /// Returns a descriptive error if any invariant is violated.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.extra_vram_bytes != 0 {
+            return Err(format!(
+                "SelfDraftConfig requires zero extra VRAM (got {} bytes)",
+                self.extra_vram_bytes
+            ));
+        }
+        if !(0.15..=0.25).contains(&self.min_expert_fraction)
+            || !(0.15..=0.25).contains(&self.max_expert_fraction)
+            || self.min_expert_fraction > self.max_expert_fraction
+        {
+            return Err(format!(
+                "SelfDraftConfig expert fraction bounds [{}, {}] must lie within [0.15, 0.25]",
+                self.min_expert_fraction, self.max_expert_fraction
+            ));
+        }
+        if !(self.min_expert_fraction..=self.max_expert_fraction).contains(&self.target_expert_fraction) {
+            return Err(format!(
+                "SelfDraftConfig target_expert_fraction {} must lie within [{}, {}]",
+                self.target_expert_fraction, self.min_expert_fraction, self.max_expert_fraction
+            ));
+        }
+        if self.max_draft_tokens == 0 || self.max_draft_tokens > MAX_WINDOW {
+            return Err(format!(
+                "SelfDraftConfig max_draft_tokens {} must be in 1..={MAX_WINDOW}",
+                self.max_draft_tokens
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Fast sparse subset of experts selected along [`mummu_format::CurveSection`] $\mathcal{H}$
+/// for zero-extra-VRAM self-drafting, paired with the full active verification set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseDraftSubset {
+    /// Top `15..=25%` most critical experts (highest `worst_miss` suffix of $\mathcal{H}$) used to draft.
+    pub draft_expert_ids: Vec<u32>,
+    /// Full active expert set used to verify drafts.
+    pub verify_expert_ids: Vec<u32>,
+    /// Curve-miss threshold separating drafted experts from skipped experts.
+    pub miss_threshold: f32,
+    /// Actual fraction `draft_expert_ids.len() / verify_expert_ids.len()`.
+    pub active_fraction: f32,
+    /// Extra VRAM required (always `0`).
+    pub extra_vram_bytes: u64,
+}
+
+impl SparseDraftSubset {
+    /// Select the top `15..=25%` most critical active experts from `curve` ($\mathcal{H}$)
+    /// for zero-extra-VRAM self-drafting.
+    ///
+    /// # Errors
+    /// Returns an error if `curve` or `cfg` is invalid, or no active experts exist.
+    pub fn from_curve(
+        curve: &mummu_format::CurveSection,
+        active_experts: Option<&[u32]>,
+        cfg: &SelfDraftConfig,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        curve.validate()?;
+        let active_set: Option<std::collections::HashSet<u32>> =
+            active_experts.map(|ids| ids.iter().copied().collect());
+        let ordered: Vec<&mummu_format::CurveMissEntry> = curve
+            .hierarchy
+            .iter()
+            .filter(|e| active_set.as_ref().is_none_or(|s| s.contains(&e.expert_id)))
+            .collect();
+        if ordered.is_empty() {
+            return Err("SparseDraftSubset requires at least one active expert in curve hierarchy".into());
+        }
+        let total = ordered.len();
+        let min_k = ((total as f32 * cfg.min_expert_fraction).ceil() as usize).clamp(1, total);
+        let max_k = ((total as f32 * cfg.max_expert_fraction).floor() as usize).clamp(min_k, total);
+        let target_k = ((total as f32 * cfg.target_expert_fraction).round() as usize).clamp(min_k, max_k);
+        // `curve.hierarchy` is ordered from lowest `worst_miss` (safest to deactivate)
+        // to highest `worst_miss` (most critical): take the highest-`worst_miss` suffix.
+        let split_at = total - target_k;
+        let draft_expert_ids: Vec<u32> = ordered[split_at..].iter().map(|e| e.expert_id).collect();
+        let verify_expert_ids: Vec<u32> = ordered.iter().map(|e| e.expert_id).collect();
+        let miss_threshold = if split_at > 0 {
+            ordered[split_at - 1].worst_miss
+        } else {
+            -1.0
+        };
+        let active_fraction = draft_expert_ids.len() as f32 / total as f32;
+        Ok(Self {
+            draft_expert_ids,
+            verify_expert_ids,
+            miss_threshold,
+            active_fraction,
+            extra_vram_bytes: 0,
+        })
+    }
+}
+
+/// Callback that drafts up to `max` `(token_id, confidence)` pairs using only `draft_expert_ids`
+/// from the already-resident `.mummu` v2 model (zero extra VRAM).
+pub type SelfDraftProposer = Box<dyn FnMut(&[u32], &[u32], usize) -> Vec<(u32, f32)> + Send>;
+
+/// Universal self-drafter for any `.mummu` v2 model: drafts using a fast sparse subset
+/// (top `15..=25%` of active experts along $\mathcal{H}$) at zero extra VRAM and verifies
+/// against the full active expert set, with KV/recurrent rollback support.
+pub struct SelfDrafter {
+    config: SelfDraftConfig,
+    subset: SparseDraftSubset,
+    proposer: Option<SelfDraftProposer>,
+    rollbacks: usize,
+    ready: bool,
+}
+
+impl SelfDrafter {
+    /// Construct a universal [`SelfDrafter`] from a `.mummu` v2 [`mummu_format::CurveSection`] $\mathcal{H}$.
+    ///
+    /// # Errors
+    /// Returns an error if `curve` or `config` is invalid.
+    pub fn new(
+        curve: &mummu_format::CurveSection,
+        active_experts: Option<&[u32]>,
+        config: SelfDraftConfig,
+    ) -> Result<Self, String> {
+        let subset = SparseDraftSubset::from_curve(curve, active_experts, &config)?;
+        Ok(Self {
+            config,
+            subset,
+            proposer: None,
+            rollbacks: 0,
+            ready: true,
+        })
+    }
+
+    /// Attach the resident-model sparse proposer callback `(history, draft_expert_ids, max) -> Vec<(token, prob)>`.
+    #[must_use]
+    pub fn with_proposer(
+        mut self,
+        proposer: impl FnMut(&[u32], &[u32], usize) -> Vec<(u32, f32)> + Send + 'static,
+    ) -> Self {
+        self.proposer = Some(Box::new(proposer));
+        self
+    }
+
+    /// Selected sparse draft subset and full active verify set along $\mathcal{H}$.
+    #[must_use]
+    pub fn subset(&self) -> &SparseDraftSubset {
+        &self.subset
+    }
+
+    /// Self-drafting configuration.
+    #[must_use]
+    pub fn config(&self) -> &SelfDraftConfig {
+        &self.config
+    }
+
+    /// Extra VRAM consumed by self-drafting (always `0` bytes).
+    #[must_use]
+    pub const fn extra_vram_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Number of cache rollbacks performed.
+    #[must_use]
+    pub const fn rollbacks(&self) -> usize {
+        self.rollbacks
+    }
+
+    /// Roll back KV cache (via `truncate_to`) or recurrent state (via `snapshot` restore)
+    /// to `committed_len` after a rejected or partially accepted draft.
+    pub fn rollback_cache<C: SpecCache>(
+        &mut self,
+        cache: &mut C,
+        snapshot: Option<C>,
+        committed_len: usize,
+    ) {
+        if cache.can_truncate() {
+            cache.truncate_to(committed_len);
+        } else if let Some(snap) = snapshot {
+            *cache = snap;
+        }
+        self.rollbacks += 1;
+    }
+}
+
+impl Drafter for SelfDrafter {
+    fn propose(&mut self, history: &[u32], max: usize) -> Vec<u32> {
+        self.propose_gated(history, max, &mut |_, _| true)
+    }
+
+    fn propose_gated(
+        &mut self,
+        history: &[u32],
+        max: usize,
+        keep: &mut dyn FnMut(usize, f32) -> bool,
+    ) -> Vec<u32> {
+        let limit = max.min(self.config.max_draft_tokens);
+        if limit == 0 || !self.ready {
+            return Vec::new();
+        }
+        let Some(proposer) = self.proposer.as_mut() else {
+            return Vec::new();
+        };
+        let proposals = proposer(history, &self.subset.draft_expert_ids, limit);
+        let mut out = Vec::with_capacity(proposals.len().min(limit));
+        for (i, (tok, conf)) in proposals.into_iter().take(limit).enumerate() {
+            if !keep(i, conf.clamp(0.0, 1.0)) {
+                break;
+            }
+            out.push(tok);
+        }
+        out
+    }
+
+    fn variants(&self) -> usize {
+        1
+    }
+
+    fn variant_ready(&self, v: usize) -> bool {
+        v == 0 && self.ready
+    }
+}
+
+/// Identifies one arm in the online speculative-decoding multi-arm bandit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BanditArmKind {
+    /// Unified MTP draft head (variant `0` full vocab, `1..` frequency-trimmed vocab).
+    Mtp { variant: usize },
+    /// Universal zero-extra-VRAM self-drafting via $\mathcal{H}$ at `expert_fraction_pct`% active experts.
+    SelfDraft { expert_fraction_pct: u8 },
+    /// Model-free n-gram prompt-lookup suffix drafter.
+    PromptLookup,
+}
+
+/// One arm tracked by [`SpecBandit`].
+#[derive(Debug, Clone)]
+pub struct BanditArm {
+    pub kind: BanditArmKind,
+    pub window: Window,
+    pub ready: bool,
+}
+
+/// Online multi-arm bandit racing unified MTP draft heads, universal $\mathcal{H}$-guided
+/// self-drafting, and n-gram prompt lookup, with KV/recurrent rollback, [`DRAFT_VERIFY_ROWS`]
+/// verification tuning (up to 9 rows), and [`DomainHint`] code-domain acceptance support.
+#[derive(Debug, Clone)]
+pub struct SpecBandit {
+    pub arms: Vec<BanditArm>,
+    pub mode: Mode,
+    pub domain: DomainHint,
+    pub verify_costs: VerifyCostTracker,
+    steps: usize,
+    explore_every: usize,
+}
+
+impl SpecBandit {
+    /// Build a [`SpecBandit`] with optional MTP variants, optional universal self-drafter arm,
+    /// and always-available n-gram [`PromptLookup`] arm.
+    #[must_use]
+    pub fn new(
+        mode: Mode,
+        key: Option<&str>,
+        mtp_variants: usize,
+        self_draft_fraction: Option<f32>,
+        domain: DomainHint,
+    ) -> Self {
+        let auto = mode == Mode::Auto;
+        let mut arms = Vec::with_capacity(mtp_variants + usize::from(self_draft_fraction.is_some()) + 1);
+        for v in 0..mtp_variants {
+            let k = key.filter(|_| auto).map(|base| {
+                if v == 0 {
+                    format!("{base}-mtp")
+                } else {
+                    format!("{base}-mtp{v}")
+                }
+            });
+            arms.push(BanditArm {
+                kind: BanditArmKind::Mtp { variant: v },
+                window: Window::new(mode, k).with_domain(domain),
+                ready: v == 0,
+            });
+        }
+        if let Some(frac) = self_draft_fraction {
+            let pct = (frac.clamp(0.15, 0.25) * 100.0).round() as u8;
+            let k = key.filter(|_| auto).map(|base| format!("{base}-selfdraft{pct}"));
+            arms.push(BanditArm {
+                kind: BanditArmKind::SelfDraft { expert_fraction_pct: pct },
+                window: Window::new(mode, k).with_domain(domain),
+                ready: true,
+            });
+        }
+        let lookup_key = key.filter(|_| auto).map(str::to_owned);
+        arms.push(BanditArm {
+            kind: BanditArmKind::PromptLookup,
+            window: Window::new(mode, lookup_key).with_domain(domain).shadowed(),
+            ready: true,
+        });
+        Self {
+            arms,
+            mode,
+            domain,
+            verify_costs: VerifyCostTracker::default(),
+            steps: 0,
+            explore_every: 32,
+        }
+    }
+
+    /// Update readiness of an MTP variant arm (e.g. once a background trimmed head finishes building).
+    pub fn set_mtp_variant_ready(&mut self, variant: usize, ready: bool) {
+        if let Some(arm) = self.arms.iter_mut().find(|a| a.kind == BanditArmKind::Mtp { variant }) {
+            arm.ready = ready;
+        }
+    }
+
+    /// Update the workload [`DomainHint`] across all bandit arms.
+    pub fn set_domain(&mut self, domain: DomainHint) {
+        self.domain = domain;
+        for arm in &mut self.arms {
+            arm.window.set_domain(domain);
+        }
+    }
+
+    /// Select the next arm index to draft with (unmeasured ready arms first, periodic exploration,
+    /// otherwise highest expected speed-up score).
+    pub fn select_arm(&mut self) -> usize {
+        self.steps += 1;
+        match self.mode {
+            Mode::Auto => {
+                let cands: Vec<usize> = self
+                    .arms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.ready)
+                    .map(|(i, _)| i)
+                    .collect();
+                if let Some(&i) = cands.iter().find(|&&i| self.arms[i].window.score().is_none()) {
+                    return i;
+                }
+                if self.steps.is_multiple_of(self.explore_every) && !cands.is_empty() {
+                    return cands[(self.steps / self.explore_every) % cands.len()];
+                }
+                cands
+                    .into_iter()
+                    .max_by(|&a, &b| {
+                        self.arms[a]
+                            .window
+                            .score()
+                            .unwrap_or(0.0)
+                            .total_cmp(&self.arms[b].window.score().unwrap_or(0.0))
+                    })
+                    .unwrap_or(self.arms.len() - 1)
+            }
+            _ => bench_arm().map_or(0, |a| a.min(self.arms.len() - 1)),
+        }
+    }
+
+    /// Record a plain decode step across all arms and the verify-row cost tracker.
+    pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        if rows == 1 {
+            self.verify_costs.observe_step(secs);
+        }
+        for arm in &mut self.arms {
+            arm.window.observe_plain(rows, secs);
+        }
+    }
+
+    /// Record a verify pass for `arm` and update [`VerifyCostTracker`].
+    pub fn observe_verify(&mut self, arm: usize, rows: usize, drafted: usize, kept: usize, secs: f64) {
+        self.verify_costs.observe_verify_rows(rows, secs);
+        if let Some(a) = self.arms.get_mut(arm) {
+            a.window.observe_verify(rows, drafted, kept, secs);
+        }
+    }
+
+    /// Record drafter latency and confidence for `arm`.
+    pub fn observe_draft(&mut self, arm: usize, tokens: usize, conf: f64, secs: f64) {
+        if let Some(a) = self.arms.get_mut(arm) {
+            a.window.observe_draft(tokens, conf, secs);
+        }
+    }
+
+    /// Unified KV-truncate / recurrent-snapshot rollback helper for rejected draft suffixes.
+    pub fn rollback<C: SpecCache>(cache: &mut C, snapshot: Option<C>, committed_len: usize) {
+        if cache.can_truncate() {
+            cache.truncate_to(committed_len);
+        } else if let Some(snap) = snapshot {
+            *cache = snap;
+        }
+    }
+}
+
+#[cfg(test)]
+mod self_draft_bandit_tests {
+    use super::*;
+
+    fn sample_curve(num_experts: usize) -> mummu_format::CurveSection {
+        let hierarchy = (0..num_experts)
+            .map(|i| mummu_format::CurveMissEntry {
+                expert_id: u32::try_from(i).unwrap(),
+                worst_miss: (i + 1) as f32 * 0.02,
+                unit_count: 16,
+                native_bytes: 4096,
+                tangent_summary: vec![0.1, 0.2, 0.3, 0.4],
+            })
+            .collect();
+        mummu_format::CurveSection {
+            family: mummu_format::CurveFamily::CubicHermite,
+            tangent_dim: 4,
+            hierarchy,
+            adjust_levels: vec![mummu_format::AdjustLevel {
+                miss_threshold: 0.0,
+                deltas: Vec::new(),
+            }],
+            coupling_hints: Vec::new(),
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MockKvCache {
+        len: usize,
+        truncatable: bool,
+        state_tag: usize,
+    }
+
+    impl SpecCache for MockKvCache {
+        fn can_truncate(&self) -> bool {
+            self.truncatable
+        }
+        fn truncate_to(&mut self, len: usize) {
+            self.len = len;
+        }
+        fn snapshot(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn self_draft_selects_top_15_to_25_percent_from_h_at_zero_extra_vram() {
+        let curve = sample_curve(20);
+        let cfg = SelfDraftConfig::default();
+        assert_eq!(cfg.extra_vram_bytes, 0);
+        let mut drafter = SelfDrafter::new(&curve, None, cfg)
+            .expect("valid self-drafter")
+            .with_proposer(|history, draft_ids, max| {
+                // Only top experts should be passed to the proposer.
+                assert_eq!(draft_ids, &[16, 17, 18, 19]);
+                let base = history.last().copied().unwrap_or(0);
+                (1..=max).map(|i| (base + u32::try_from(i).unwrap(), 0.9)).collect()
+            });
+        assert_eq!(drafter.extra_vram_bytes(), 0);
+        assert_eq!(drafter.subset().extra_vram_bytes, 0);
+        assert!((0.15..=0.25).contains(&drafter.subset().active_fraction));
+        assert_eq!(drafter.subset().draft_expert_ids, vec![16, 17, 18, 19]);
+        assert_eq!(drafter.subset().verify_expert_ids.len(), 20);
+
+        let proposed = drafter.propose(&[10, 20], 4);
+        assert_eq!(proposed, vec![21, 22, 23, 24]);
+
+        // Reject invalid extra_vram_bytes or out-of-range fractions.
+        let bad_vram = SelfDraftConfig { extra_vram_bytes: 1024, ..SelfDraftConfig::default() };
+        assert!(bad_vram.validate().is_err());
+        let bad_frac = SelfDraftConfig { target_expert_fraction: 0.50, ..SelfDraftConfig::default() };
+        assert!(bad_frac.validate().is_err());
+    }
+
+    #[test]
+    fn self_draft_supports_kv_and_recurrent_rollback() {
+        let curve = sample_curve(16);
+        let mut drafter = SelfDrafter::new(&curve, None, SelfDraftConfig::default()).expect("valid");
+
+        // KV cache rollback via truncate_to.
+        let mut kv = MockKvCache { len: 10, truncatable: true, state_tag: 1 };
+        drafter.rollback_cache(&mut kv, None, 6);
+        assert_eq!(kv.len, 6);
+        assert_eq!(drafter.rollbacks(), 1);
+
+        // Recurrent state rollback via snapshot restore.
+        let mut rec = MockKvCache { len: 6, truncatable: false, state_tag: 42 };
+        let snap = rec.snapshot();
+        rec.len = 10;
+        rec.state_tag = 99;
+        drafter.rollback_cache(&mut rec, Some(snap), 6);
+        assert_eq!(rec.len, 6);
+        assert_eq!(rec.state_tag, 42);
+        assert_eq!(drafter.rollbacks(), 2);
+    }
+
+    #[test]
+    fn online_bandit_races_mtp_self_draft_and_prompt_lookup() {
+        let mut bandit = SpecBandit::new(Mode::Auto, None, 2, Some(0.20), DomainHint::Code);
+        assert_eq!(bandit.arms.len(), 4);
+        assert_eq!(bandit.arms[0].kind, BanditArmKind::Mtp { variant: 0 });
+        assert_eq!(bandit.arms[1].kind, BanditArmKind::Mtp { variant: 1 });
+        assert_eq!(bandit.arms[2].kind, BanditArmKind::SelfDraft { expert_fraction_pct: 20 });
+        assert_eq!(bandit.arms[3].kind, BanditArmKind::PromptLookup);
+        assert!(!bandit.arms[1].ready, "trimmed MTP variant starts not ready");
+
+        // Feed plain + verify observations where SelfDraft (arm 2) outperforms MTP (arm 0) and PromptLookup (arm 3).
+        for _ in 0..20 {
+            bandit.observe_plain(1, 0.010);
+            bandit.observe_verify(0, 3, 2, 0, 0.014); // MTP low acceptance
+            bandit.observe_verify(2, 5, 4, 4, 0.013); // SelfDraft high acceptance + fast verify
+            bandit.observe_verify(3, 3, 2, 1, 0.014); // PromptLookup moderate acceptance
+        }
+        let picked = bandit.select_arm();
+        assert_eq!(bandit.arms[picked].kind, BanditArmKind::SelfDraft { expert_fraction_pct: 20 });
+    }
+
+    #[test]
+    fn draft_verify_rows_up_to_9_and_3tok_budget_accounting() {
+        assert_eq!(DRAFT_VERIFY_ROWS, [2, 3, 5, 7, 9]);
+        let mut tracker = VerifyCostTracker::default();
+        tracker.observe_step(0.010);
+        // Batched 3-token verify at 12.2ms = 1.22 steps (<= 1.3 target), scaling gently up to 9 rows.
+        tracker.observe_verify_rows(2, 0.0112);
+        tracker.observe_verify_rows(3, 0.0122);
+        tracker.observe_verify_rows(5, 0.0150);
+        tracker.observe_verify_rows(7, 0.0185);
+        tracker.observe_verify_rows(9, 0.0210);
+
+        let ratio3 = tracker.verify_3tok_step_ratio().expect("3-tok ratio");
+        assert!(ratio3 <= TARGET_VERIFY_3TOK_STEPS, "3-tok ratio {ratio3} > {TARGET_VERIFY_3TOK_STEPS}");
+        assert_eq!(tracker.meets_3tok_target(), Some(true));
+
+        // At high acceptance (alpha = 0.9), 9 verify rows maximizes tokens/step.
+        let (best_rows, speedup) = tracker.best_verify_rows(0.90).expect("best rows");
+        assert_eq!(best_rows, 9, "expected 9 verify rows at high acceptance");
+        assert!(speedup > 2.5, "expected strong speedup, got {speedup}");
+
+        // DomainHint code detection and code-domain acceptance thresholds.
+        assert_eq!(DomainHint::detect_from_text("pub fn foo() -> usize { let x = 1; x }"), DomainHint::Code);
+        assert_eq!(DomainHint::detect_from_text("The quick brown fox jumps over the lazy dog."), DomainHint::General);
+        assert!(DomainHint::Code.min_gain() < DomainHint::General.min_gain());
+        assert!(DomainHint::Code.surplus_steps() > DomainHint::General.surplus_steps());
     }
 }

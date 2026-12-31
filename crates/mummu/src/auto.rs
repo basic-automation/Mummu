@@ -1151,7 +1151,7 @@ fn picks_hold<M: AutoModel>(m: &mut M, knobs: &[Knob], picks: &[usize], quant: O
     }
     let base = m.run_sample()?;
     if let Some(on) = quant {
-        apply(m, on)?;
+        apply(m, on, "")?;
     }
     m.prepare_judge()?;
     for (i, &s) in picks.iter().enumerate() {
@@ -1433,7 +1433,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         (Some(on), None) => {
             m.quant_sites().into_iter().for_each(|(_, s)| s.release());
             let base = m.run_sample()?;
-            apply(m, on)?;
+            apply(m, on, "")?;
             base
         }
         (None, None) => m.reference()?,
