@@ -280,10 +280,10 @@ impl Teacher {
         let head_dim = n("attention.key_length").map_or(width / heads, |v| v as usize);
         let theta = n("rope.freq_base").unwrap_or(10_000.0);
         let (act, embed_scale, out_norm_name) = match arch.as_str() {
-            "gemma3" => (Act::GeluTanh, (width as f64).sqrt(), "output_norm.weight"),
+            "gemma2" | "gemma3" => (Act::GeluTanh, (width as f64).sqrt(), "output_norm.weight"),
             "qwen2" | "qwen3" | "qwen35" => (Act::Silu, 1.0, "output_norm.weight"),
             "lfm2" => (Act::Silu, 1.0, "token_embd_norm.weight"),
-            other => return Err(format!("conversion knows gemma3, qwen2, qwen3, lfm2 and qwen35, not {other:?}")),
+            other => return Err(format!("conversion knows gemma2, gemma3, qwen2, qwen3, lfm2 and qwen35, not {other:?}")),
         };
         let interval = n("full_attention_interval").unwrap_or(1.0) as usize;
         let mut layers = Vec::with_capacity(count);
@@ -307,7 +307,11 @@ impl Teacher {
                     out: w2("ssm_out")?,
                 })
             } else {
-                let global = arch != "gemma3" || (l + 1) % 6 == 0;
+                let global = match arch.as_str() {
+                    "gemma3" => (l + 1) % 6 == 0,
+                    "gemma2" => l % 2 == 1,
+                    _ => true,
+                };
                 Mixer::Attn(Attn {
                     q: w2("attn_q")?,
                     k: w2("attn_k")?,
