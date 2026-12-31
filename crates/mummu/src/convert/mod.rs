@@ -23,6 +23,7 @@ pub mod hadamard;
 pub mod learn;
 pub mod train;
 pub mod adjust;
+pub mod simplify;
 pub mod splines;
 pub mod simplify;
 pub mod trace;

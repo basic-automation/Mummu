@@ -197,6 +197,7 @@ pub(crate) fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: 
 
 #[cfg(test)]
 mod graph_tests;
+pub mod split_v2;
 pub mod unified_cache;
 #[cfg(test)]
 mod loader_tests;
