@@ -775,6 +775,12 @@ const RACE_MAX_PAIRS: usize = 4;
 /// `inside` ([`Knob::raced_inside`]): the work timed is the one the setting
 /// speeds up ([`AutoModel::run_affected`]), after one untimed run of each
 /// side so that the setting's own per-shape races are not in the timing.
+///
+/// Timed warm, deliberately: the sample is decode-shaped work that
+/// re-reads the same weights every step, as serving does. Cold LLC
+/// eviction ([`crate::tune::evict_llc`]) belongs to memory-bound
+/// streaming candidates — the prompt-piece race ([`BatchRace`]) — not
+/// to a decode probe.
 fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool, held_before: Option<f64>) -> Result<(f64, f64, f64), String> {
     let run = |m: &M| -> Result<f64, String> {
         if !inside {
@@ -3323,6 +3329,15 @@ impl BatchRace {
             // The size before took other pages: the first walk opens this
             // one's, and is not timed.
             graph.forward(&self.long[..n.min(rows)], 0, &mut graph.new_cache(), &self.device).into_data();
+        } else {
+            // A prompt piece is memory-bound streaming, and the size
+            // before it left its weights in the last-level cache: evict
+            // before timing, so no candidate is flattered by residency
+            // it did not earn. (Decode races — `race`, `time_steps` —
+            // stay warm on purpose: decode re-reads the same weights
+            // every token, and a cold probe would pick for a machine
+            // nobody serves on.)
+            crate::tune::evict_llc();
         }
         let t = std::time::Instant::now();
         let (mut cache, mut past) = (graph.new_cache(), 0);
@@ -3943,6 +3958,60 @@ pub enum Tuned {
     /// pool, every knob exact) until [`tune_ready`] says the tune landed;
     /// then calling [`tune`] again applies it from the cache.
     Deferred,
+}
+
+/// Where a model's cold start stands, for a consumer deciding what to
+/// tell its user and when to swap settings in. First requests are never
+/// held for a race: they serve on [`Self::PriorDefaults`] or
+/// [`Self::Provisional`] picks, and the tuned picks hot-swap in at the
+/// next poll once the background or idle races land
+/// ([`Self::HotSwapReady`], then [`tune`] / [`KnobTuning::run`] applies
+/// them). `id` is the tune id the picks are saved under, as
+/// `busy_picks` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdStart {
+    /// Nothing tuned here yet: hardware-prior / exact defaults serve
+    /// while a background or idle race is owed or running.
+    PriorDefaults,
+    /// Picks serve, but they were borrowed from another machine or
+    /// timed on a busy one: they are gone over again when idle, and
+    /// the result hot-swaps in then.
+    Provisional,
+    /// This machine's own quiet picks serve; nothing is owed.
+    Tuned,
+    /// A background tune has landed since the model loaded on defaults:
+    /// calling [`tune`] again (a `poll_tune`) swaps the tuned picks in.
+    HotSwapReady,
+}
+
+/// [`ColdStart`] of the tune saved under `id`, right now.
+#[must_use]
+pub fn cold_start(id: &str) -> ColdStart {
+    if tune_ready(id) {
+        ColdStart::HotSwapReady
+    } else if borrowed(id) || busy_picks(id) {
+        ColdStart::Provisional
+    } else if saved_knobs(id, "").is_some() {
+        ColdStart::Tuned
+    } else {
+        ColdStart::PriorDefaults
+    }
+}
+
+/// A served model's decode was measured: `observed_s` for work a tuned
+/// machine does in `expected_s` (the same sample the tune timed, or a
+/// known tune's rate). Past [`crate::tune::UNDERPERFORM_GAP`] on a quiet
+/// machine the persisted kernel picks are cleared and re-tuned
+/// automatically ([`crate::tune::note_underperformance`]); on a busy one
+/// nothing is cleared, because contention is the likelier story and a
+/// re-tune would be timed in it.
+///
+/// # Errors
+///
+/// The autotune cache could not be cleared; the re-tune stays pending
+/// for the next process ([`crate::tune::retune_pending`]).
+pub fn note_decode_performance(expected_s: f64, observed_s: f64) -> Result<crate::tune::Retune, crate::tune::TuneError> {
+    crate::tune::note_underperformance(expected_s, observed_s, machine_busy())
 }
 
 /// Background-tune bookkeeping for [`crate::init`]: weights ids queued or
@@ -5132,6 +5201,35 @@ mod knob_tests {
             let pool = std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
             assert_eq!(with_background_pool(pool, || redo_provisional(id)), busy, "busy {busy}");
         }
+    }
+
+    /// Cold start serves first and swaps later: no picks is prior
+    /// defaults, borrowed or busy picks are provisional, quiet picks of
+    /// this machine are tuned, and a landed background tune is ready to
+    /// hot-swap in at the next poll.
+    #[test]
+    fn cold_start_names_what_serves_and_what_is_owed() {
+        let id = "cold-start-state";
+        let key = format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint());
+        crate::persist::remove(&key);
+        tune_seen(id);
+        assert_eq!(cold_start(id), ColdStart::PriorDefaults);
+        let save = |busy: bool, from: &str| {
+            let c = serde_json::json!({ "state": null, "picks": [], "busy": busy, "loss": 0.0, "from": from });
+            crate::persist::write(&key, &c.to_string());
+        };
+        save(true, "");
+        assert_eq!(cold_start(id), ColdStart::Provisional, "timed busy");
+        save(false, crate::known::EXACT);
+        assert_eq!(cold_start(id), ColdStart::Provisional, "borrowed, unchecked");
+        save(false, "");
+        assert_eq!(cold_start(id), ColdStart::Tuned);
+        let stop = background_queue(id);
+        background_finish(id, &stop);
+        assert_eq!(cold_start(id), ColdStart::HotSwapReady, "landed behind the serving copy");
+        tune_seen(id);
+        assert_eq!(cold_start(id), ColdStart::Tuned, "taken up");
+        crate::persist::remove(&key);
     }
 
     /// A choice from a busy machine is on an idle server's list whatever the

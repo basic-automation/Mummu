@@ -237,9 +237,48 @@ pub fn remove(key: &str) {
     let _ = std::fs::remove_file(path(key));
 }
 
+/// How long a partial tune or an atomic write's temporary file may sit
+/// before it counts as abandoned: a tune killed part-way resumes from its
+/// partial at the next start, so only one no start has touched for a week
+/// is debris, not a resume point.
+const PARTIAL_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Is `name` a partial tune (`…-partial`, `…-partial-busy`) or a leftover
+/// temporary file (`….tmp<pid>`) old enough to delete? Settled entries
+/// are never swept, however old: a pick from last year is still the pick
+/// until something re-times it ([`crate::tune::note_underperformance`]).
+fn stale_cache_file(name: &str, age: std::time::Duration) -> bool {
+    let temporary = name.rsplit_once(".tmp").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    age > PARTIAL_STALE_AFTER && (name.contains("-partial") || temporary)
+}
+
+/// Delete abandoned partial tunes and temporary files in the cache
+/// directory (best effort), returning how many went. Run once at startup
+/// ([`crate::backend::configure_runtime`]): without it every killed tune
+/// leaves its partial behind for good, and the folder a user is told to
+/// clear grows by debris nobody reads.
+pub(crate) fn sweep_stale_cache_files() -> usize {
+    let Ok(entries) = std::fs::read_dir(dir()) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut swept = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = meta.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+        if stale_cache_file(name, age) && std::fs::remove_file(entry.path()).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{STALE_AFTER, stale_test_folder, sweep_stale};
+    use super::{PARTIAL_STALE_AFTER, STALE_AFTER, stale_cache_file, stale_test_folder, sweep_stale};
     use std::time::Duration;
 
     #[test]
@@ -274,5 +313,19 @@ mod tests {
             assert!(root.join(name).exists(), "{name} should survive a sweep of fresh folders");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_abandoned_partials_and_temporaries_are_swept() {
+        let old = PARTIAL_STALE_AFTER + Duration::from_secs(1);
+        let young = PARTIAL_STALE_AFTER - Duration::from_secs(1);
+        assert!(stale_cache_file("knobs-v24-graph-x-partial", old));
+        assert!(stale_cache_file("threads-v2-x-partial-busy", old));
+        assert!(stale_cache_file("knobs-v24-graph-x.tmp12345", old));
+        assert!(!stale_cache_file("knobs-v24-graph-x-partial", young), "a killed tune resumes from it");
+        assert!(!stale_cache_file("knobs-v24-graph-x", old), "a settled pick is never swept for age");
+        assert!(!stale_cache_file("tunes-0123456789abcdef.json", old));
+        assert!(!stale_cache_file("something.tmp", old), "no pid, not an atomic write's leftover");
+        assert!(!stale_cache_file("something.tmp12a", old));
     }
 }
