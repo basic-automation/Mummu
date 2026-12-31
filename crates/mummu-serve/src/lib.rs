@@ -56,6 +56,7 @@
 mod build_sha;
 #[cfg(test)]
 mod found_tests;
+pub mod collections;
 mod engine;
 /// Makes the generation path fail the way the 2026-09-18 incident did, on a
 /// machine with no GPU. Compiled only with the `fault-injection` feature —
@@ -64,9 +65,11 @@ mod engine;
 mod fault;
 pub mod logs;
 mod openai;
+pub mod overlays;
 pub mod recovery;
 pub mod retrieval;
 mod shim;
+pub mod speech;
 pub mod status;
 pub mod sysmon;
 mod think;
@@ -108,7 +111,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::header;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response, Sse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use mummu::chat::{Role, Turn};
 use mummu::decode::{Cancel, SamplerOptions};
 use mummu::manage::ModelManager;
@@ -523,6 +526,8 @@ pub fn router_with(openai: bool) -> Router {
         .route("/logs", get(logs::page))
         .route("/favicon.ico", get(favicon))
         .route("/api/health", get(health))
+        .route("/api/status", get(status_endpoint))
+        .route("/api/sysmon", get(sysmon_endpoint))
         .route("/api/logs", get(logs::endpoint))
         .route("/api/models", get(models))
         .route("/api/pull", post(pull))
@@ -536,6 +541,20 @@ pub fn router_with(openai: bool) -> Router {
         .route("/api/embeddings", post(retrieval::ollama_embeddings))
         .route("/api/rerank", post(retrieval::rerank_endpoint))
         .route("/api/rag", post(retrieval::rag_endpoint))
+        // Persistent server-side RAG collections backed by `mummu::rag::Index`.
+        .route(
+            "/api/rag/collections",
+            get(collections::list).post(collections::create_or_upsert),
+        )
+        .route(
+            "/api/rag/collections/{name}/query",
+            post(collections::query),
+        )
+        .route("/api/rag/collections/{name}", delete(collections::delete))
+        // Runtime `.mummu` v2 capsule overlays (`mummu_format::OverlaySession`).
+        .route("/api/overlays", get(overlays::list))
+        .route("/api/overlays/mount", post(overlays::mount))
+        .route("/api/overlays/unmount", post(overlays::unmount))
         // Flame graphs from a profiled generation — see `profile_svg`.
         .route("/api/profile", get(profile_svg))
         .route("/api/profile/folded", get(profile_folded));
@@ -815,6 +834,20 @@ async fn health() -> Response {
         json_response(if poisoned { 503 } else { 200 }, &body)
     })
     .await
+}
+
+/// `GET /api/status` — structured load progress, host/VRAM memory, placement,
+/// live v2 `TelemetrySampler` readings, active elastic sparsity, mounted
+/// capsule overlays, and speech model status.
+async fn status_endpoint() -> Response {
+    blocking(|| json_response(200, &status::to_json())).await
+}
+
+/// `GET /api/sysmon` — co-tenant contention pressure alongside live v2
+/// `sysinfo`/`nvml-wrapper` telemetry, active elastic sparsity, and mounted
+/// capsule overlays.
+async fn sysmon_endpoint() -> Response {
+    blocking(|| json_response(200, &sysmon::snapshot_json())).await
 }
 
 /// The health body, as a value.
@@ -2407,9 +2440,9 @@ mod tests {
         );
         let lib = include_str!("lib.rs");
         let serve_on = lib
-            .split("pub async fn serve_on")
+            .split("pub async fn serve_on_with")
             .nth(1)
-            .expect("serve_on exists");
+            .expect("serve_on_with exists");
         let hook = serve_on
             .find("recovery::install_panic_hook()")
             .expect("serve_on installs the panic hook");
@@ -2655,5 +2688,465 @@ mod tests {
             !UI_HTML.contains("/api/extract"),
             "document extraction left the page"
         );
+    }
+}
+
+#[cfg(test)]
+mod v2_router_tests {
+    use std::collections::BTreeMap;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use mummu_format::{
+        ActivationKind, AdaptiveBlock, AdjustLevel, AlignmentAnchor, ByteSpan, CouplingHint,
+        CurveFamily, CurveMissEntry, CurveSection, ExpertWidth, FORMAT_VERSION, GraphTopology,
+        Manifest, MummuFile, MummuWriter, Op, Precision, RouteRate, RouterPrototype, RouterSpec,
+        StateSpec, SubMoE, TensorEntry, TensorRole, TokenizerBlock,
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    async fn send_req(req: Request<Body>) -> (StatusCode, Value) {
+        let app = router();
+        let resp = app.oneshot(req).await.expect("router oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let json: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("non-JSON body ({e}): {}", String::from_utf8_lossy(&bytes)));
+        (status, json)
+    }
+
+    fn json_req(method: Method, uri: &str, body: &Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    fn get_req(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_validates_and_reports_unloaded_whisper() {
+        // Empty payload -> 400 missing_audio.
+        let (status, body) = send_req(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/transcriptions")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], json!("missing_audio"));
+
+        // Valid JSON payload with no Whisper model loaded -> 503 speech_model_not_loaded.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            &json!({
+                "model": "whisper-tiny.en",
+                "audio_base64": "UklGRg==",
+                "response_format": "json"
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], json!("speech_model_not_loaded"));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Whisper"))
+        );
+
+        // Unsupported response_format -> 400.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            &json!({
+                "model": "whisper-tiny.en",
+                "audio_base64": "UklGRg==",
+                "response_format": "srt"
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], json!("unsupported_format"));
+    }
+
+    #[tokio::test]
+    async fn audio_speech_validates_and_reports_unloaded_kokoro() {
+        // Empty input -> 400 invalid_input.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/v1/audio/speech",
+            &json!({"model": "kokoro-82m", "input": "   "}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], json!("invalid_input"));
+
+        // Out-of-range speed -> 400 invalid_speed.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/v1/audio/speech",
+            &json!({"model": "kokoro-82m", "input": "Hello", "speed": 9.0}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], json!("invalid_speed"));
+
+        // Valid request with no Kokoro model loaded -> 503 speech_model_not_loaded.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/v1/audio/speech",
+            &json!({
+                "model": "kokoro-82m",
+                "input": "Hello from Mummu v2",
+                "voice": "af_heart",
+                "response_format": "wav",
+                "speed": 1.0
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], json!("speech_model_not_loaded"));
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Kokoro"))
+        );
+    }
+
+    #[tokio::test]
+    async fn rag_collections_crud_and_query_round_trip() {
+        let _serial = progress_serial().await;
+        let scratch = test_seams::Scratch::new("rag-collections");
+        test_seams::set_models_root(Some(scratch.path().to_path_buf()));
+
+        // Initially empty.
+        let (status, body) = send_req(get_req("/api/rag/collections")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["collections"], json!([]));
+
+        // Create a collection with two entries.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/api/rag/collections",
+            &json!({
+                "name": "handbook",
+                "model": "test-embed-4d",
+                "entries": [
+                    {
+                        "doc": "architecture.md",
+                        "chunk": 0,
+                        "text": "Mummu v2 uses elastic sparsity with curve-miss hierarchies.",
+                        "vector": [1.0, 0.0, 0.0, 0.0],
+                        "meta": {"section": "pillar-2"}
+                    },
+                    {
+                        "doc": "audio.md",
+                        "chunk": 0,
+                        "text": "Kokoro synthesizes 24 kHz mono speech waveforms.",
+                        "vector": [0.0, 1.0, 0.0, 0.0]
+                    }
+                ]
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["name"], json!("handbook"));
+        assert_eq!(body["dims"], json!(4));
+        assert_eq!(body["entries"], json!(2));
+        assert_eq!(body["documents"], json!(2));
+
+        // List returns the persisted collection.
+        let (status, body) = send_req(get_req("/api/rag/collections")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["collections"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["collections"][0]["name"], json!("handbook"));
+
+        // Query ranks architecture.md first and builds a grounding system prompt.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/api/rag/collections/handbook/query",
+            &json!({"vector": [0.95, 0.05, 0.0, 0.0], "top_k": 1}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["hits"][0]["doc"], json!("architecture.md"));
+        assert!(
+            body["system"]
+                .as_str()
+                .is_some_and(|s| s.contains("elastic sparsity"))
+        );
+
+        // Wrong vector dimensions -> 400.
+        let (status, _body) = send_req(json_req(
+            Method::POST,
+            "/api/rag/collections/handbook/query",
+            &json!({"vector": [1.0, 0.0]}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Delete removes the collection.
+        let (status, body) = send_req(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/rag/collections/handbook")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], json!(true));
+
+        // Second delete -> 404.
+        let (status, _body) = send_req(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/rag/collections/handbook")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        test_seams::set_models_root(None);
+    }
+
+    fn write_test_base_and_capsule(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let base_path = dir.join("base.mummu");
+        let capsule_path = dir.join("cap.mummu");
+
+        let mut writer = MummuWriter::new();
+        let h_e0_l0 = writer.push_blob(vec![0xAB; 4096], true);
+        let h_e0_l1 = writer.push_blob(vec![0xCD; 4096], true);
+        let h_anchor = writer.push_blob(vec![0x11; 256], false);
+
+        writer
+            .write_to(&base_path, |at: &dyn Fn(mummu_format::BlobHandle) -> ByteSpan| {
+                let mut t0 = BTreeMap::new();
+                t0.insert(Precision::Q4, at(h_e0_l0));
+                let mut t1 = BTreeMap::new();
+                t1.insert(Precision::Q4, at(h_e0_l1));
+                let sub = SubMoE {
+                    id: "moe_block_0".into(),
+                    in_dim: 64,
+                    out_dim: 64,
+                    route_rate: RouteRate::Token,
+                    op_graph: vec![
+                        Op::Linear { in_dim: 64, out_dim: 48, bias: false },
+                        Op::Activation { name: ActivationKind::Silu },
+                        Op::Linear { in_dim: 48, out_dim: 64, bias: false },
+                    ],
+                    router: RouterSpec::Linear {
+                        in_dim: 64,
+                        expert_count: 1,
+                        selection_only: true,
+                    },
+                    state_spec: StateSpec::Stateless,
+                    blocks: vec![AdaptiveBlock {
+                        start_layer: 0,
+                        end_layer: 2,
+                        router_tensor: "r0".into(),
+                    }],
+                    expert_widths: vec![
+                        vec![ExpertWidth::new(48).expect("valid width")],
+                        vec![ExpertWidth::new(32).expect("valid width")],
+                    ],
+                    expert_tensors: vec![vec![vec!["e0_l0".into()]], vec![vec!["e0_l1".into()]]],
+                    alignment_anchor: AlignmentAnchor {
+                        probe_set_id: [7u8; 32],
+                        basis_dim: 16,
+                        basis_span: at(h_anchor),
+                    },
+                    curve: CurveSection {
+                        family: CurveFamily::CubicHermite,
+                        tangent_dim: 4,
+                        hierarchy: vec![CurveMissEntry {
+                            expert_id: 0,
+                            worst_miss: 0.12,
+                            unit_count: 80,
+                            native_bytes: 8192,
+                            tangent_summary: vec![0.1; 4],
+                        }],
+                        adjust_levels: vec![AdjustLevel {
+                            miss_threshold: 0.05,
+                            deltas: Vec::new(),
+                        }],
+                        coupling_hints: vec![CouplingHint {
+                            from_sub_moe: "attn_0".into(),
+                            to_sub_moe: "moe_block_0".into(),
+                            strength: 0.5,
+                        }],
+                    },
+                };
+                Manifest {
+                    version: FORMAT_VERSION,
+                    model_name: "toy-v2-base".into(),
+                    topology: GraphTopology {
+                        execution_order: vec!["moe_block_0".into()],
+                        sub_moes: vec![sub],
+                        norm_tensors: Vec::new(),
+                        tokenizer: TokenizerBlock {
+                            tokenizer_json: "{}".into(),
+                            bos_id: Some(1),
+                            eos_ids: vec![2],
+                            chat_template: None,
+                        },
+                    },
+                    tensors: vec![
+                        TensorEntry {
+                            name: "e0_l0".into(),
+                            role: TensorRole::ExpertWeight,
+                            shape: vec![64, 48],
+                            source_native: Precision::F16,
+                            tiers: t0,
+                        },
+                        TensorEntry {
+                            name: "e0_l1".into(),
+                            role: TensorRole::ExpertWeight,
+                            shape: vec![48, 64],
+                            source_native: Precision::F16,
+                            tiers: t1,
+                        },
+                    ],
+                    capsules: Vec::new(),
+                    overlays: Vec::new(),
+                }
+            })
+            .expect("write base .mummu");
+
+        let base = MummuFile::open(&base_path).expect("open base .mummu");
+        base.extract_capsule(
+            "moe_block_0",
+            0,
+            vec![RouterPrototype {
+                expert_id: 0,
+                direction: vec![1.0, 0.0, 0.0, 0.0],
+                concentration: 0.9,
+            }],
+            vec!["code".into()],
+            &capsule_path,
+        )
+        .expect("extract capsule .mummu");
+
+        (base_path, capsule_path)
+    }
+
+    #[tokio::test]
+    async fn overlays_mount_list_unmount_round_trip() {
+        let _serial = progress_serial().await;
+        overlays::reset_for_tests();
+        let scratch = test_seams::Scratch::new("overlays");
+        let (base_path, capsule_path) = write_test_base_and_capsule(scratch.path());
+
+        // Initially empty.
+        let (status, body) = send_req(get_req("/api/overlays")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["count"], json!(0));
+
+        // Mount with invalid file -> 400.
+        let (status, _body) = send_req(json_req(
+            Method::POST,
+            "/api/overlays/mount",
+            &json!({
+                "capsule_path": scratch.path().join("missing.mummu"),
+                "target_sub_moe": "moe_block_0"
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Mount valid capsule onto valid base -> 200.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/api/overlays/mount",
+            &json!({
+                "base_path": base_path,
+                "capsule_path": capsule_path,
+                "target_sub_moe": "moe_block_0",
+                "mode": "add"
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["mounted"], json!(true));
+        assert_eq!(body["count"], json!(1));
+        let capsule_id = body["capsule_id"]
+            .as_str()
+            .expect("capsule_id hex")
+            .to_owned();
+        assert_eq!(capsule_id.len(), 64);
+
+        // List shows the mounted overlay.
+        let (status, body) = send_req(get_req("/api/overlays")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["count"], json!(1));
+        assert_eq!(body["base_model"], json!("toy-v2-base"));
+        assert_eq!(body["overlays"][0]["capsule_id"], json!(capsule_id));
+
+        // Unmount by capsule_id -> 200.
+        let (status, body) = send_req(json_req(
+            Method::POST,
+            "/api/overlays/unmount",
+            &json!({"capsule_id": capsule_id}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unmounted"], json!(true));
+        assert_eq!(body["count"], json!(0));
+
+        // Unmounting again -> 404.
+        let (status, _body) = send_req(json_req(
+            Method::POST,
+            "/api/overlays/unmount",
+            &json!({"capsule_id": capsule_id}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        overlays::reset_for_tests();
+    }
+
+    #[tokio::test]
+    async fn status_and_sysmon_expose_live_v2_telemetry() {
+        let _serial = progress_serial().await;
+        sysmon::set_elastic_level(0.75);
+
+        let (status, body) = send_req(get_req("/api/status")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["telemetry"]["ram_total_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(body["telemetry"]["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+        assert!(body["telemetry"]["has_nvml"].is_boolean());
+        assert!(body["telemetry"]["device_class"].is_string());
+        assert!((body["elastic"]["level"].as_f64().unwrap_or(0.0) - 0.75).abs() < 1e-4);
+        assert!((body["elastic"]["sparsity"].as_f64().unwrap_or(0.0) - 0.25).abs() < 1e-4);
+        assert!(body["overlays"]["count"].is_u64());
+        assert_eq!(body["speech"]["stt_loaded"], json!(false));
+        assert_eq!(body["speech"]["tts_loaded"], json!(false));
+
+        let (status, sysmon_body) = send_req(get_req("/api/sysmon")).await;
+        assert_eq!(status, StatusCode::OK, "{sysmon_body}");
+        assert!(sysmon_body["pressure"].is_object());
+        assert!(sysmon_body["telemetry"]["ram_total_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(sysmon_body["elastic"]["level"].is_f64());
+        assert!(sysmon_body["overlays"]["count"].is_u64());
+
+        sysmon::set_elastic_level(1.0);
     }
 }

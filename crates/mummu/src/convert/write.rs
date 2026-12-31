@@ -10,10 +10,20 @@
 //! One router choice covers `{arch}.expert_route_block` layers: the layers
 //! after a block's first have no router of their own and use its choice.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 
 use burn::tensor::Tensor;
+use faer::Mat;
+use mummu_format::{
+    AdaptiveBlock, AdjustLevel, AlignmentAnchor, BlobHandle, BuddyPacker, ByteSpan,
+    CANONICAL_PROBE_SET_V1, CouplingHint, CurveFamily, CurveMissEntry, CurveSection,
+    DeltaTensorRef, ExpertWidth, FORMAT_VERSION, GraphTopology, Header, Manifest, MummuWriter, Op,
+    PAGE_ALIGN, Precision, RouteRate, RouterSpec, StateSpec, SubMoE, TensorEntry, TensorRole,
+    TokenizerBlock, canonical_v1_id,
+};
+use sha2::{Digest as _, Sha256};
 
 use super::train::Moe;
 use super::util::host;
@@ -662,6 +672,1305 @@ pub(crate) fn emit(meta: &[(String, GgufValue)], tensors: &[Out], align: u64, ou
     std::fs::rename(&tmp, out).map_err(|e| e.to_string())
 }
 
+// ============================================================================
+// AESB Stage 4: Direct single-file `.mummu` v2 emitter
+// ============================================================================
+
+/// Result of permuting per-layer units once into contiguous expert order at
+/// their true ragged [`ExpertWidth`] (`0` or `2^a` / `2^a + 2^b`, zero padding,
+/// no runtime index table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertPermutation {
+    /// `[layer][expert]` -> ordered original neuron indices belonging to `expert`.
+    pub expert_indices: Vec<Vec<Vec<usize>>>,
+    /// `[layer][expert]` -> validated ragged width (`0` or `2^a` / `2^a + 2^b`).
+    pub expert_widths: Vec<Vec<ExpertWidth>>,
+    /// `[layer]` -> always-on neuron indices (`group::ALWAYS`), if any.
+    pub shared_indices: Vec<Vec<usize>>,
+}
+
+/// Permute units once into contiguous expert order at their true validated
+/// [`ExpertWidth`] (`0` for skipped layers, or `2^a` / `2^a + 2^b` with zero
+/// padding and no runtime index table).
+///
+/// # Errors
+/// Returns an error if `group` is empty, `expert_count < 2`, any expert ID is
+/// out of range, or any expert's neuron count is not a valid [`ExpertWidth`].
+pub fn permute_to_expert_order(
+    group: &[Vec<i32>],
+    expert_count: usize,
+) -> Result<ExpertPermutation, String> {
+    if group.is_empty() {
+        return Err("permute_to_expert_order: grouping must have at least one layer".into());
+    }
+    if expert_count < 2 {
+        return Err(format!(
+            "permute_to_expert_order: .mummu v2 requires >= 2 routed experts, got {expert_count}"
+        ));
+    }
+    let mut expert_indices = Vec::with_capacity(group.len());
+    let mut expert_widths = Vec::with_capacity(group.len());
+    let mut shared_indices = Vec::with_capacity(group.len());
+
+    for (layer, g) in group.iter().enumerate() {
+        let mut by_expert: Vec<Vec<usize>> = vec![Vec::new(); expert_count];
+        let mut shared = Vec::new();
+        for (unit_idx, &assign) in g.iter().enumerate() {
+            if assign == super::group::ALWAYS {
+                shared.push(unit_idx);
+            } else if assign >= 0 && (assign as usize) < expert_count {
+                by_expert[assign as usize].push(unit_idx);
+            } else {
+                return Err(format!(
+                    "permute_to_expert_order: layer {layer} unit {unit_idx} has invalid expert assignment {assign} (expert_count={expert_count})"
+                ));
+            }
+        }
+        let mut widths = Vec::with_capacity(expert_count);
+        for (e, idxs) in by_expert.iter().enumerate() {
+            let w = ExpertWidth::new(idxs.len()).map_err(|err| {
+                format!(
+                    "permute_to_expert_order: layer {layer} expert {e} width {} invalid: {err}",
+                    idxs.len()
+                )
+            })?;
+            widths.push(w);
+        }
+        if widths.iter().all(|w| w.get() == 0) {
+            return Err(format!(
+                "permute_to_expert_order: layer {layer} has 0 active routed experts"
+            ));
+        }
+        expert_indices.push(by_expert);
+        expert_widths.push(widths);
+        shared_indices.push(shared);
+    }
+
+    Ok(ExpertPermutation {
+        expert_indices,
+        expert_widths,
+        shared_indices,
+    })
+}
+
+/// Extract contiguous rows `row_order` from a row-major `[total_rows, cols]`
+/// matrix with zero padding.
+#[must_use]
+pub fn permute_rows_f32(matrix: &[f32], cols: usize, row_order: &[usize]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(row_order.len() * cols);
+    for &r in row_order {
+        out.extend_from_slice(&matrix[r * cols..(r + 1) * cols]);
+    }
+    out
+}
+
+/// Extract contiguous columns `col_order` from a row-major `[rows, in_cols]`
+/// matrix into `[rows, col_order.len()]` with zero padding.
+#[must_use]
+pub fn permute_cols_f32(
+    matrix: &[f32],
+    rows: usize,
+    in_cols: usize,
+    col_order: &[usize],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * col_order.len());
+    for r in 0..rows {
+        let base = r * in_cols;
+        for &c in col_order {
+            out.push(matrix[base + c]);
+        }
+    }
+    out
+}
+
+/// Preview buddy-packed byte spans for a sequence of `(byte_len, page_aligned)`
+/// blobs using [`mummu_format::BuddyPacker`] (64B cache-line / 4 KiB page
+/// boundaries).
+#[must_use]
+pub fn plan_buddy_pack(items: &[(u64, bool)]) -> (Vec<ByteSpan>, u64) {
+    let mut packer = BuddyPacker::new();
+    for &(len, page_aligned) in items {
+        packer.push(len, page_aligned);
+    }
+    packer.pack()
+}
+
+/// Copy untrained `gate` or `up` rows bit-exact in the source's native
+/// precision without up-casting or re-quantizing.
+///
+/// When `expected_f32` is `Some((src_f32, want_f32, cols))`, verifies that
+/// every selected row in `want_f32` matches `src_f32` (refusing trained rows).
+///
+/// # Errors
+/// Returns an error if `src_raw` does not divide evenly into `total_rows`,
+/// any row index is out of bounds, or `expected_f32` indicates modified rows.
+pub fn copy_gate_up_exact(
+    src_raw: &[u8],
+    total_rows: usize,
+    row_indices: &[usize],
+    src_precision: Precision,
+    expected_f32: Option<(&[f32], &[f32], usize)>,
+) -> Result<(Precision, Vec<u8>), String> {
+    if total_rows == 0 {
+        return Err("copy_gate_up_exact: total_rows must be > 0".into());
+    }
+    if !src_raw.len().is_multiple_of(total_rows) {
+        return Err(format!(
+            "copy_gate_up_exact: raw byte length {} is not divisible by total_rows {total_rows}",
+            src_raw.len()
+        ));
+    }
+    let row_bytes = src_raw.len() / total_rows;
+    let mut out = Vec::with_capacity(row_indices.len() * row_bytes);
+
+    for (j, &r) in row_indices.iter().enumerate() {
+        if r >= total_rows {
+            return Err(format!(
+                "copy_gate_up_exact: row index {r} out of bounds (total_rows={total_rows})"
+            ));
+        }
+        if let Some((src_f32, want_f32, cols)) = expected_f32 {
+            let src_row = src_f32
+                .get(r * cols..(r + 1) * cols)
+                .ok_or_else(|| format!("copy_gate_up_exact: src_f32 row {r} out of bounds"))?;
+            let want_row = want_f32
+                .get(j * cols..(j + 1) * cols)
+                .ok_or_else(|| format!("copy_gate_up_exact: want_f32 row {j} out of bounds"))?;
+            if src_row
+                .iter()
+                .zip(want_row)
+                .any(|(a, b)| (a - b).abs() > 1e-6 * a.abs().max(1.0))
+            {
+                return Err(format!(
+                    "copy_gate_up_exact: row {r} differs from source; gate/up rows must be untrained for bit-exact copy"
+                ));
+            }
+        }
+        out.extend_from_slice(&src_raw[r * row_bytes..(r + 1) * row_bytes]);
+    }
+
+    Ok((src_precision, out))
+}
+
+/// Policy controlling precision selection for regrouped `down` projections in
+/// [`select_down_precision`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownPrecisionPolicy {
+    /// Maximum allowed relative RMSE (`||x - x_hat||_2 / ||x||_2`) when
+    /// searching for the smallest quantized tier (`<= source_native`).
+    pub max_rel_rmse: f32,
+    /// Optional explicit per-layer precision override (must be `<= source_native`).
+    pub layer_override: Option<Precision>,
+    /// Whether `Q5` (`Q5_0` block-32) may be selected during automatic search
+    /// (disabled by default for `.mummu` v2 runtime decoding which decodes
+    /// `Q2`/`Q4`/`Q8`/`F16`/`Bf16`/`F32` natively).
+    pub allow_q5: bool,
+}
+
+impl Default for DownPrecisionPolicy {
+    fn default() -> Self {
+        Self {
+            max_rel_rmse: 0.05,
+            layer_override: None,
+            allow_q5: false,
+        }
+    }
+}
+
+/// Encode an `f32` slice into the exact `.mummu` v2 byte representation for
+/// `precision` (matching [`crate::onboard::source::decode_bytes_to_f32`]).
+///
+/// # Errors
+/// Returns an error if `precision` is `Q6` (which has no direct encoder here).
+pub fn encode_precision_bytes(values: &[f32], precision: Precision) -> Result<Vec<u8>, String> {
+    match precision {
+        Precision::F32 => {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        Precision::F16 => {
+            let mut out = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        Precision::Bf16 => {
+            let mut out = Vec::with_capacity(values.len() * 2);
+            for &v in values {
+                out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        Precision::Q8 | Precision::Q4 | Precision::Q2 => {
+            let (bits, range_max): (usize, f32) = match precision {
+                Precision::Q8 => (8, 127.0),
+                Precision::Q4 => (4, 7.0),
+                Precision::Q2 => (2, 1.0),
+                _ => unreachable!(),
+            };
+            let block = crate::pack::BLOCK;
+            let elem_count = values.len();
+            let per_word = 32 / bits;
+            let data_words = elem_count.div_ceil(per_word);
+            let scale_count = elem_count.div_ceil(block);
+            let mut scales = Vec::with_capacity(scale_count);
+            let mut qvals = Vec::with_capacity(elem_count);
+            for chunk in values.chunks(block) {
+                let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let scale = if amax > 0.0 { amax / range_max } else { 1.0 };
+                scales.push(scale);
+                let inv = 1.0 / scale;
+                for &v in chunk {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let q = (v * inv).round().clamp(-range_max, range_max) as i8;
+                    qvals.push(q);
+                }
+            }
+            let mask = (1u32 << bits) - 1;
+            let mut out = Vec::with_capacity((data_words + scale_count) * 4);
+            for word_chunk in qvals.chunks(per_word) {
+                let mut w = 0u32;
+                for (j, &q) in word_chunk.iter().enumerate() {
+                    let bits_u8 = u8::from_ne_bytes(q.to_ne_bytes());
+                    w |= (u32::from(bits_u8) & mask) << (j * bits);
+                }
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            for s in scales {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(out)
+        }
+        Precision::Q5 => {
+            // Block-32 Q5_0 encoding (padded to a multiple of 32 for block alignment).
+            let padded_len = values.len().div_ceil(32) * 32;
+            let mut buf = Vec::with_capacity(padded_len);
+            buf.extend_from_slice(values);
+            buf.resize(padded_len, 0.0);
+            Ok(q5_0_bytes(&buf))
+        }
+        Precision::Q6 => Err("encode_precision_bytes: direct Q6 encoding is not supported".into()),
+    }
+}
+
+fn dequant_q5_0_prefix(bytes: &[u8], elem_count: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(elem_count);
+    for blk in bytes.chunks_exact(22) {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let mut vals = [0.0f32; 32];
+        for j in 0..16 {
+            let xh0 = ((qh >> j) & 1) << 4;
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let q0 = (u32::from(qs[j] & 0x0F) | xh0) as i32 - 16;
+            let q1 = (u32::from(qs[j] >> 4) | xh1) as i32 - 16;
+            vals[j] = d * q0 as f32;
+            vals[j + 16] = d * q1 as f32;
+        }
+        let take = (elem_count - out.len()).min(32);
+        out.extend_from_slice(&vals[..take]);
+        if out.len() >= elem_count {
+            break;
+        }
+    }
+    out
+}
+
+fn relative_rmse(orig: &[f32], recon: &[f32]) -> f32 {
+    let mut err2 = 0.0f64;
+    let mut norm2 = 0.0f64;
+    for (&a, &b) in orig.iter().zip(recon) {
+        let d = f64::from(a) - f64::from(b);
+        err2 += d * d;
+        norm2 += f64::from(a) * f64::from(a);
+    }
+    if norm2 <= 1e-24 {
+        return 0.0;
+    }
+    (err2 / norm2).sqrt() as f32
+}
+
+/// Select the smallest precision tier (`<= source_native`, never up-cast) for a
+/// regrouped `down` projection and encode its bytes.
+///
+/// - Float sources (`F32`/`F16`/`Bf16`) or uncut quantized blocks
+///   (`!cuts_quant_blocks`) keep `source_native` directly unless
+///   `policy.layer_override` explicitly requests a strictly lower tier.
+/// - When regrouping cuts quantized blocks, evaluates candidate tiers from
+///   smallest to largest (`Q2`, `Q4`, optionally `Q5`, `Q8`) capped at
+///   `source_native`, returning the smallest tier whose relative RMSE is
+///   `<= policy.max_rel_rmse` (or the highest allowed tier `<= source_native`).
+///
+/// # Errors
+/// Returns an error if `layer_override > source_native` (up-cast forbidden) or
+/// encoding fails.
+pub fn select_down_precision(
+    values: &[f32],
+    source_native: Precision,
+    cuts_quant_blocks: bool,
+    policy: DownPrecisionPolicy,
+) -> Result<(Precision, Vec<u8>), String> {
+    if let Some(explicit) = policy.layer_override {
+        explicit
+            .check_not_upcast(source_native)
+            .map_err(|e| format!("select_down_precision: {e}"))?;
+        let bytes = encode_precision_bytes(values, explicit)?;
+        return Ok((explicit, bytes));
+    }
+
+    let is_float = matches!(
+        source_native,
+        Precision::F32 | Precision::F16 | Precision::Bf16
+    );
+    if is_float || !cuts_quant_blocks {
+        let bytes = encode_precision_bytes(values, source_native)?;
+        return Ok((source_native, bytes));
+    }
+
+    let candidates: &[Precision] = if policy.allow_q5 {
+        &[Precision::Q2, Precision::Q4, Precision::Q5, Precision::Q8]
+    } else {
+        &[Precision::Q2, Precision::Q4, Precision::Q8]
+    };
+
+    let mut fallback: Option<(Precision, Vec<u8>)> = None;
+    for &cand in candidates {
+        if cand.check_not_upcast(source_native).is_err() {
+            continue;
+        }
+        let bytes = encode_precision_bytes(values, cand)?;
+        let recon = if cand == Precision::Q5 {
+            dequant_q5_0_prefix(&bytes, values.len())
+        } else {
+            crate::onboard::source::decode_bytes_to_f32(&bytes, cand, values.len())?
+        };
+        let rmse = relative_rmse(values, &recon);
+        if rmse <= policy.max_rel_rmse {
+            return Ok((cand, bytes));
+        }
+        fallback = Some((cand, bytes));
+    }
+
+    fallback.ok_or_else(|| {
+        format!("select_down_precision: no valid tier <= {source_native:?} available")
+    })
+}
+
+/// Build a native-plus-strictly-lower-only precision tier map.
+///
+/// Any requested tier strictly higher than `source_native` is rejected to
+/// enforce the `.mummu` v2 no-upcast invariant.
+fn build_precision_tiers(
+    values_for_lower: Option<&[f32]>,
+    source_native: Precision,
+    native_tier: Precision,
+    native_bytes: Vec<u8>,
+    extra_lower_tiers: &[Precision],
+) -> Result<BTreeMap<Precision, Vec<u8>>, String> {
+    native_tier
+        .check_not_upcast(source_native)
+        .map_err(|e| format!("build_precision_tiers: {e}"))?;
+    let mut tiers = BTreeMap::new();
+    tiers.insert(native_tier, native_bytes);
+
+    if let Some(vals) = values_for_lower {
+        for &tier in extra_lower_tiers {
+            tier.check_not_upcast(source_native)
+                .map_err(|e| format!("build_precision_tiers: {e}"))?;
+            if tier < native_tier && !tiers.contains_key(&tier) {
+                let bytes = encode_precision_bytes(vals, tier)?;
+                tiers.insert(tier, bytes);
+            }
+        }
+    }
+    Ok(tiers)
+}
+
+/// Source model scalar quirks folded permanently into adjacent `Linear` / `Norm`
+/// / `Lookup` weights during Stage 4 `.mummu` v2 emission so zero runtime
+/// model-quirk scalar flags remain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelScaleQuirks {
+    /// Multiplied into token embedding lookup weights (e.g. Gemma `sqrt(hidden)`).
+    pub embedding_scale: f32,
+    /// Per-layer residual branch scale (empty -> `1.0`, len 1 -> broadcast, or len `num_layers`).
+    pub residual_scales: Vec<f32>,
+    /// Per-layer output scale (empty -> `1.0`, len 1 -> broadcast, or len `num_layers`).
+    pub layer_output_scales: Vec<f32>,
+    /// Final logit scale folded into `lm_head` (or `final_norm` when embeddings are tied).
+    pub logit_scale: f32,
+    /// Per-layer `Route::scaled` factor folded into expert `down` weights so
+    /// runtime executes unscaled `selection_only = true` (weight `1.0`).
+    pub route_scales: Vec<f32>,
+}
+
+impl Default for ModelScaleQuirks {
+    fn default() -> Self {
+        Self {
+            embedding_scale: 1.0,
+            residual_scales: Vec::new(),
+            layer_output_scales: Vec::new(),
+            logit_scale: 1.0,
+            route_scales: Vec::new(),
+        }
+    }
+}
+
+impl ModelScaleQuirks {
+    fn layer_scale(scales: &[f32], layer: usize, layers: usize, name: &str) -> Result<f32, String> {
+        let s = match scales.len() {
+            0 => 1.0,
+            1 => scales[0],
+            n if n == layers => scales[layer],
+            n => {
+                return Err(format!(
+                    "fold_model_scales: {name} has {n} entries for {layers} layers"
+                ));
+            }
+        };
+        if !s.is_finite() {
+            return Err(format!("fold_model_scales: non-finite {name}[{layer}] = {s}"));
+        }
+        Ok(s)
+    }
+}
+
+/// Mutable host-side model weights into which [`fold_model_scales`] absorbs all
+/// source scalar quirks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoldableModelWeights {
+    pub embeddings: Option<Vec<f32>>,
+    pub layer_down: Vec<Vec<f32>>,
+    pub layer_norms: Vec<Option<Vec<f32>>>,
+    pub final_norm: Option<Vec<f32>>,
+    pub lm_head: Option<Vec<f32>>,
+}
+
+/// Summary of tensors modified by [`fold_model_scales`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FoldedScaleSummary {
+    pub folded_embeddings: bool,
+    pub folded_down_layers: usize,
+    pub folded_layer_norms: usize,
+    pub folded_final_norm: bool,
+    pub folded_lm_head: bool,
+}
+
+fn scale_slice(vals: &mut [f32], factor: f32) {
+    if (factor - 1.0).abs() > 0.0 {
+        for v in vals {
+            *v *= factor;
+        }
+    }
+}
+
+/// Fold `layer_output_scale`, `embedding_scale`, `residual_scale`, `logit_scale`,
+/// and `Route::scaled` directly into adjacent `Linear` / `Norm` / `Lookup`
+/// weights at conversion time so zero runtime scalar flags remain.
+///
+/// # Errors
+/// Returns an error if any scale is non-finite or per-layer vector lengths do
+/// not match `weights.layer_down.len()`.
+pub fn fold_model_scales(
+    weights: &mut FoldableModelWeights,
+    quirks: &ModelScaleQuirks,
+) -> Result<FoldedScaleSummary, String> {
+    if !quirks.embedding_scale.is_finite() {
+        return Err(format!(
+            "fold_model_scales: non-finite embedding_scale {}",
+            quirks.embedding_scale
+        ));
+    }
+    if !quirks.logit_scale.is_finite() {
+        return Err(format!(
+            "fold_model_scales: non-finite logit_scale {}",
+            quirks.logit_scale
+        ));
+    }
+
+    let layers = weights.layer_down.len();
+    if !weights.layer_norms.is_empty() && weights.layer_norms.len() != layers {
+        return Err(format!(
+            "fold_model_scales: layer_norms len {} != layer_down len {layers}",
+            weights.layer_norms.len()
+        ));
+    }
+
+    let mut summary = FoldedScaleSummary::default();
+
+    if (quirks.embedding_scale - 1.0).abs() > 0.0
+        && let Some(emb) = weights.embeddings.as_mut()
+    {
+        scale_slice(emb, quirks.embedding_scale);
+        summary.folded_embeddings = true;
+    }
+
+    for l in 0..layers {
+        let out_s =
+            ModelScaleQuirks::layer_scale(&quirks.layer_output_scales, l, layers, "layer_output_scales")?;
+        let res_s =
+            ModelScaleQuirks::layer_scale(&quirks.residual_scales, l, layers, "residual_scales")?;
+        let route_s =
+            ModelScaleQuirks::layer_scale(&quirks.route_scales, l, layers, "route_scales")?;
+
+        // When a post-FFN norm is present after `down`, RMSNorm/LayerNorm is
+        // scale-invariant on its input, so `out_s * res_s` folds into the norm's
+        // 1D gain while `route_s` folds into `down`. Without a post-FFN norm,
+        // `out_s * res_s * route_s` folds directly into `down`.
+        if let Some(Some(norm)) = weights.layer_norms.get_mut(l) {
+            let norm_factor = out_s * res_s;
+            if (norm_factor - 1.0).abs() > 0.0 {
+                scale_slice(norm, norm_factor);
+                summary.folded_layer_norms += 1;
+            }
+            if (route_s - 1.0).abs() > 0.0 {
+                scale_slice(&mut weights.layer_down[l], route_s);
+                summary.folded_down_layers += 1;
+            }
+        } else {
+            let down_factor = out_s * res_s * route_s;
+            if (down_factor - 1.0).abs() > 0.0 {
+                scale_slice(&mut weights.layer_down[l], down_factor);
+                summary.folded_down_layers += 1;
+            }
+        }
+    }
+
+    if (quirks.logit_scale - 1.0).abs() > 0.0 {
+        if let Some(head) = weights.lm_head.as_mut() {
+            scale_slice(head, quirks.logit_scale);
+            summary.folded_lm_head = true;
+        } else if let Some(norm) = weights.final_norm.as_mut() {
+            scale_slice(norm, quirks.logit_scale);
+            summary.folded_final_norm = true;
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Compute a compact orthonormal residual alignment anchor basis via `faer`
+/// thin SVD over probe activations `[num_probes, hidden_dim]`.
+///
+/// Returns `(basis_dim, raw_f32_le_bytes)` where `basis_dim = rank * hidden_dim`
+/// and `raw_f32_le_bytes.len() == basis_dim * 4`, matching
+/// [`crate::onboard::v2::V2SubMoE::anchor_basis`].
+///
+/// # Errors
+/// Returns an error if dimensions are zero, lengths mismatch, or `faer` thin
+/// SVD fails.
+pub fn compute_alignment_anchor_basis(
+    probe_residuals: &[f32],
+    num_probes: usize,
+    hidden_dim: usize,
+    max_rank: usize,
+) -> Result<(usize, Vec<u8>), String> {
+    if num_probes == 0 || hidden_dim == 0 || max_rank == 0 {
+        return Err(format!(
+            "compute_alignment_anchor_basis: num_probes ({num_probes}), hidden_dim ({hidden_dim}), and max_rank ({max_rank}) must be > 0"
+        ));
+    }
+    let expected = num_probes
+        .checked_mul(hidden_dim)
+        .ok_or("compute_alignment_anchor_basis: dimension overflow")?;
+    if probe_residuals.len() != expected {
+        return Err(format!(
+            "compute_alignment_anchor_basis: expected {expected} elements ({num_probes}x{hidden_dim}), got {}",
+            probe_residuals.len()
+        ));
+    }
+
+    let mat = Mat::<f64>::from_fn(num_probes, hidden_dim, |r, c| {
+        f64::from(probe_residuals[r * hidden_dim + c])
+    });
+    let svd = mat
+        .thin_svd()
+        .map_err(|e| format!("compute_alignment_anchor_basis: faer thin_svd failed: {e:?}"))?;
+    let v = svd.V();
+    let avail_rank = v.ncols();
+    let rank = max_rank.min(avail_rank).max(1);
+
+    let basis_dim = rank * hidden_dim;
+    let mut bytes = Vec::with_capacity(basis_dim * 4);
+    for col in 0..rank {
+        let mut norm2 = 0.0f64;
+        for row in 0..hidden_dim {
+            let val = v[(row, col)];
+            norm2 += val * val;
+        }
+        if norm2 > 1e-24 {
+            let inv = 1.0 / norm2.sqrt();
+            for row in 0..hidden_dim {
+                let val = (v[(row, col)] * inv) as f32;
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+        } else {
+            // Degenerate zero column fallback: canonical unit vector.
+            for row in 0..hidden_dim {
+                let val = if row == col % hidden_dim { 1.0f32 } else { 0.0f32 };
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+    }
+
+    Ok((basis_dim, bytes))
+}
+
+/// Deterministically synthesize probe residual vectors from
+/// [`mummu_format::CANONICAL_PROBE_SET_V1`] when explicit traced probe
+/// activations are not supplied.
+#[must_use]
+pub fn synthetic_canonical_probe_residuals(hidden_dim: usize) -> (usize, Vec<f32>) {
+    let num_probes = CANONICAL_PROBE_SET_V1.len();
+    let mut out = Vec::with_capacity(num_probes * hidden_dim);
+    for (p_idx, snippet) in CANONICAL_PROBE_SET_V1.iter().enumerate() {
+        for d in 0..hidden_dim {
+            let mut hasher = Sha256::new();
+            hasher.update(snippet.as_bytes());
+            hasher.update((p_idx as u64).to_le_bytes());
+            hasher.update((d as u64).to_le_bytes());
+            let digest = hasher.finalize();
+            let bits = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            // Map to [-1.0, 1.0].
+            #[allow(clippy::cast_precision_loss)]
+            let val = (bits as f64 / f64::from(u32::MAX)) * 2.0 - 1.0;
+            out.push(val as f32);
+        }
+    }
+    (num_probes, out)
+}
+
+/// Source row-major tensor (`[inter, in_dim]`) for an untrained `gate` or `up`
+/// projection to be copied bit-exact in source precision.
+#[derive(Debug, Clone)]
+pub struct SourceRowTensor {
+    /// Suffix appended to `{sub_moe_id}.l{layer}.e{expert}.{suffix}` (e.g. `"gate"`, `"up"`).
+    pub suffix: String,
+    /// Native precision of `raw_bytes` (no tier higher than this may be emitted).
+    pub source_native: Precision,
+    /// Raw source bytes for all `inter` rows (`raw_bytes.len() % inter == 0`).
+    pub raw_bytes: Vec<u8>,
+    /// Optional `f32` copy of the full source matrix `[inter, in_dim]` used for
+    /// lower-tier quantization and/or untrained-row verification.
+    pub source_f32: Option<Vec<f32>>,
+    /// Optional `f32` copy of the split model's rows `[inter, in_dim]` to verify
+    /// that gate/up rows remain untrained.
+    pub verify_untrained_f32: Option<Vec<f32>>,
+}
+
+/// Per-layer source weights for one `SubMoE` in [`V2EmitSpec`].
+#[derive(Debug, Clone)]
+pub struct LayerEmitWeights {
+    /// Untrained row-copied input projections (e.g. `[up]` or `[gate, up]`).
+    pub row_tensors: Vec<SourceRowTensor>,
+    /// Dense `down` projection `[out_dim, inter]` (row-major `f32`), folded by
+    /// [`fold_model_scales`] and sliced contiguously per expert with zero padding.
+    pub down_f32: Vec<f32>,
+    /// Source native precision of `down_f32`.
+    pub down_source_native: Precision,
+    /// Whether permuting neurons into experts cuts quantized blocks in `down`.
+    pub down_cuts_quant_blocks: bool,
+    /// Per-layer precision selection policy for `down`.
+    pub down_policy: DownPrecisionPolicy,
+    /// Optional post-layer 1D norm weight `[out_dim]` if present in the source.
+    pub post_norm: Option<Vec<f32>>,
+    /// Optional strictly-lower precision tiers to co-store alongside native
+    /// (`tier < source_native`, never up-cast).
+    pub extra_lower_tiers: Vec<Precision>,
+}
+
+/// One `adjust` correction delta tensor to pack into the `.mummu` v2 payload.
+#[derive(Debug, Clone)]
+pub struct AdjustDeltaInput {
+    pub target_tensor: String,
+    pub precision: Precision,
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+/// One multi-level `adjust` threshold and its correction deltas.
+#[derive(Debug, Clone)]
+pub struct AdjustLevelInput {
+    pub miss_threshold: f32,
+    pub deltas: Vec<AdjustDeltaInput>,
+}
+
+/// Specification for emitting one universal kind-less `SubMoE` into `.mummu` v2.
+#[derive(Debug, Clone)]
+pub struct SubMoEEmitSpec {
+    pub id: String,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub route_rate: RouteRate,
+    pub op_graph: Vec<Op>,
+    pub state_spec: StateSpec,
+    /// Number of layers covered by each adaptive routing block (`>= 1`).
+    pub route_block: usize,
+    /// Per-layer neuron-to-expert assignment (`group[layer][neuron]`).
+    pub group: Vec<Vec<i32>>,
+    pub expert_count: usize,
+    /// One `[expert_count, in_dim]` f32 router weight matrix per adaptive block.
+    pub routers: Vec<Vec<f32>>,
+    pub layers: Vec<LayerEmitWeights>,
+    pub scale_quirks: ModelScaleQuirks,
+    /// Optional traced probe residuals `(num_probes, flat [num_probes * in_dim])`.
+    /// When `None`, synthesized deterministically from [`CANONICAL_PROBE_SET_V1`].
+    pub probe_residuals: Option<(usize, Vec<f32>)>,
+    /// Maximum singular-vector rank for the `faer` thin-SVD alignment anchor.
+    pub anchor_max_rank: usize,
+    pub curve_family: CurveFamily,
+    pub tangent_dim: usize,
+    /// Optional pre-computed curve-miss hierarchy $\mathcal{H}$. When `None`,
+    /// synthesized sorted by non-decreasing `worst_miss` from expert widths/norms.
+    pub curve_hierarchy: Option<Vec<CurveMissEntry>>,
+    /// Multi-level `adjust` deltas (when empty, an identity level at threshold
+    /// `0.0` is emitted so `CurveSection::validate` always passes).
+    pub adjust_levels: Vec<AdjustLevelInput>,
+    pub coupling_hints: Vec<CouplingHint>,
+}
+
+/// Specification for a 1D skeleton normalization tensor (`TensorRole::Norm`).
+#[derive(Debug, Clone)]
+pub struct NormEmitSpec {
+    pub name: String,
+    pub values: Vec<f32>,
+    pub source_native: Precision,
+}
+
+/// Specification for a generalized $N$-D lookup table (`TensorRole::Lookup { ndim }`).
+#[derive(Debug, Clone)]
+pub struct LookupEmitSpec {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+    pub source_native: Precision,
+    /// Whether `embedding_scale` from `global_scales` should be folded into this table.
+    pub is_token_embedding: bool,
+}
+
+/// Complete Stage 4 specification for emitting a single-file `.mummu` v2 model.
+#[derive(Debug, Clone)]
+pub struct V2EmitSpec {
+    pub model_name: String,
+    pub execution_order: Vec<String>,
+    pub sub_moes: Vec<SubMoEEmitSpec>,
+    pub norms: Vec<NormEmitSpec>,
+    pub lookups: Vec<LookupEmitSpec>,
+    /// Name of the final norm (if any) that absorbs `global_scales.logit_scale`
+    /// when embeddings are tied.
+    pub final_norm_name: Option<String>,
+    pub global_scales: ModelScaleQuirks,
+    pub tokenizer: TokenizerBlock,
+}
+
+struct StagedTensor {
+    name: String,
+    role: TensorRole,
+    shape: Vec<usize>,
+    source_native: Precision,
+    tier_handles: Vec<(Precision, BlobHandle)>,
+}
+
+struct StagedSubMoE {
+    id: String,
+    in_dim: usize,
+    out_dim: usize,
+    route_rate: RouteRate,
+    op_graph: Vec<Op>,
+    router: RouterSpec,
+    state_spec: StateSpec,
+    blocks: Vec<AdaptiveBlock>,
+    expert_widths: Vec<Vec<ExpertWidth>>,
+    expert_tensors: Vec<Vec<Vec<String>>>,
+    probe_set_id: mummu_format::ProbeSetId,
+    anchor_basis_dim: usize,
+    anchor_handle: BlobHandle,
+    curve_family: CurveFamily,
+    tangent_dim: usize,
+    hierarchy: Vec<CurveMissEntry>,
+    adjust_levels: Vec<(f32, Vec<(String, Precision, Vec<usize>, BlobHandle)>)>,
+    coupling_hints: Vec<CouplingHint>,
+}
+
+/// Emit a complete, self-contained single-file `.mummu` v2 artifact directly
+/// from AESB Stage 4 structures via [`mummu_format::MummuWriter`].
+///
+/// Guarantees:
+/// - Units are permuted once into contiguous expert order at their true ragged
+///   [`ExpertWidth`] (`0` or `2^a` / `2^a + 2^b`, zero padding, no runtime index table).
+/// - All blobs are buddy-packed onto 64B cache-line / 4 KiB page boundaries.
+/// - Untrained `gate`/`up` rows are copied bit-exact in source precision; `down`
+///   is re-quantized only where regrouping cuts quantized blocks, storing ONLY
+///   `source_native` + strictly lower precision tiers (never up-cast).
+/// - Source scale quirks (`layer_output_scale`, `embedding_scale`, `residual_scale`,
+///   `logit_scale`, `Route::scaled`) are folded permanently into adjacent weights.
+/// - Every `SubMoE` sets `selection_only = true` (weight `1.0` per active expert),
+///   attaches a validated [`CurveSection`] ($\mathcal{H}$ + multi-level `adjust`
+///   deltas + coupling hints), computes a canonical `probe_set_id` residual
+///   [`AlignmentAnchor`] via `faer` thin SVD, and embeds [`TokenizerBlock`].
+///
+/// # Errors
+/// Returns an error if `out` already exists, any invariant fails, or writing fails.
+#[allow(clippy::too_many_lines)]
+pub fn emit_mummu_v2(spec: &V2EmitSpec, out: &Path) -> Result<Header, String> {
+    if out.exists() {
+        return Err(format!(
+            "{} exists: write each .mummu v2 version under a new name",
+            out.display()
+        ));
+    }
+    if spec.sub_moes.is_empty() {
+        return Err("emit_mummu_v2: at least one SubMoE is required".into());
+    }
+
+    let mut writer = MummuWriter::new();
+    let mut staged_tensors: Vec<StagedTensor> = Vec::new();
+    let mut staged_sub_moes: Vec<StagedSubMoE> = Vec::with_capacity(spec.sub_moes.len());
+
+    // 1. Fold global embedding_scale into token embedding lookups and logit_scale
+    //    into final_norm (if present).
+    let mut lookups = spec.lookups.clone();
+    let mut norms = spec.norms.clone();
+    for lk in &mut lookups {
+        if lk.is_token_embedding && (spec.global_scales.embedding_scale - 1.0).abs() > 0.0 {
+            let mut fw = FoldableModelWeights {
+                embeddings: Some(std::mem::take(&mut lk.values)),
+                layer_down: Vec::new(),
+                layer_norms: Vec::new(),
+                final_norm: None,
+                lm_head: None,
+            };
+            let q = ModelScaleQuirks {
+                embedding_scale: spec.global_scales.embedding_scale,
+                ..ModelScaleQuirks::default()
+            };
+            fold_model_scales(&mut fw, &q)?;
+            lk.values = fw.embeddings.unwrap_or_default();
+        }
+    }
+    if let Some(final_name) = &spec.final_norm_name
+        && (spec.global_scales.logit_scale - 1.0).abs() > 0.0
+        && let Some(norm) = norms.iter_mut().find(|n| &n.name == final_name)
+    {
+        let mut fw = FoldableModelWeights {
+            embeddings: None,
+            layer_down: Vec::new(),
+            layer_norms: Vec::new(),
+            final_norm: Some(std::mem::take(&mut norm.values)),
+            lm_head: None,
+        };
+        let q = ModelScaleQuirks {
+            logit_scale: spec.global_scales.logit_scale,
+            ..ModelScaleQuirks::default()
+        };
+        fold_model_scales(&mut fw, &q)?;
+        norm.values = fw.final_norm.unwrap_or_default();
+    }
+
+    // 2. Process each SubMoE.
+    for sub in &spec.sub_moes {
+        if sub.route_block == 0 {
+            return Err(format!("SubMoE '{}': route_block must be >= 1", sub.id));
+        }
+        if sub.layers.len() != sub.group.len() {
+            return Err(format!(
+                "SubMoE '{}': {} layers of weights for {} layers of grouping",
+                sub.id,
+                sub.layers.len(),
+                sub.group.len()
+            ));
+        }
+        let perm = permute_to_expert_order(&sub.group, sub.expert_count)?;
+        let num_layers = sub.layers.len();
+        let num_blocks = num_layers.div_ceil(sub.route_block);
+        if sub.routers.len() != num_blocks {
+            return Err(format!(
+                "SubMoE '{}': expected {num_blocks} router matrices for {num_layers} layers (route_block={}), got {}",
+                sub.id,
+                sub.route_block,
+                sub.routers.len()
+            ));
+        }
+
+        // Fold per-SubMoE scale quirks into down projections and optional post-layer norms.
+        let mut foldable = FoldableModelWeights {
+            embeddings: None,
+            layer_down: sub.layers.iter().map(|l| l.down_f32.clone()).collect(),
+            layer_norms: sub.layers.iter().map(|l| l.post_norm.clone()).collect(),
+            final_norm: None,
+            lm_head: None,
+        };
+        fold_model_scales(&mut foldable, &sub.scale_quirks)?;
+
+        // Emit router tensors per adaptive routing block.
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for (b_idx, router_vals) in sub.routers.iter().enumerate() {
+            let expected_len = sub.expert_count * sub.in_dim;
+            if router_vals.len() != expected_len {
+                return Err(format!(
+                    "SubMoE '{}' router block {b_idx} len {} != {}*{}",
+                    sub.id,
+                    router_vals.len(),
+                    sub.expert_count,
+                    sub.in_dim
+                ));
+            }
+            let r_name = format!("{}.router.b{b_idx}", sub.id);
+            let r_bytes = encode_precision_bytes(router_vals, Precision::F32)?;
+            let page_aligned = r_bytes.len() >= PAGE_ALIGN as usize;
+            let h = writer.push_blob(r_bytes, page_aligned);
+            staged_tensors.push(StagedTensor {
+                name: r_name.clone(),
+                role: TensorRole::Router,
+                shape: vec![sub.expert_count, sub.in_dim],
+                source_native: Precision::F32,
+                tier_handles: vec![(Precision::F32, h)],
+            });
+            let start_layer = b_idx * sub.route_block;
+            let end_layer = ((b_idx + 1) * sub.route_block).min(num_layers);
+            blocks.push(AdaptiveBlock {
+                start_layer,
+                end_layer,
+                router_tensor: r_name,
+            });
+        }
+
+        // Track per-expert aggregate stats for default CurveMissEntry synthesis.
+        let mut expert_unit_totals = vec![0usize; sub.expert_count];
+        let mut expert_native_bytes = vec![0u64; sub.expert_count];
+        let mut expert_energy = vec![0.0f64; sub.expert_count];
+        let mut expert_tensors: Vec<Vec<Vec<String>>> = Vec::with_capacity(num_layers);
+
+        for (l, layer_src) in sub.layers.iter().enumerate() {
+            let inter = sub.group[l].len();
+            if foldable.layer_down[l].len() != sub.out_dim * inter {
+                return Err(format!(
+                    "SubMoE '{}' layer {l} down_f32 len {} != out_dim ({}) * inter ({inter})",
+                    sub.id,
+                    foldable.layer_down[l].len(),
+                    sub.out_dim
+                ));
+            }
+            let mut layer_tensor_names: Vec<Vec<String>> = Vec::with_capacity(sub.expert_count);
+
+            for e in 0..sub.expert_count {
+                let idxs = &perm.expert_indices[l][e];
+                let width = perm.expert_widths[l][e].get();
+                if width == 0 {
+                    layer_tensor_names.push(Vec::new());
+                    continue;
+                }
+                expert_unit_totals[e] += width;
+                let mut e_names = Vec::with_capacity(layer_src.row_tensors.len() + 1);
+
+                // 2a. Untrained gate / up rows copied bit-exact in source precision.
+                for rt in &layer_src.row_tensors {
+                    let verify_slice: Option<Vec<f32>> =
+                        rt.verify_untrained_f32.as_ref().map(|want_all| {
+                            permute_rows_f32(want_all, sub.in_dim, idxs)
+                        });
+                    let verify_ref = match (&rt.source_f32, &verify_slice) {
+                        (Some(src_f), Some(want_f)) => {
+                            Some((src_f.as_slice(), want_f.as_slice(), sub.in_dim))
+                        }
+                        _ => None,
+                    };
+                    let (native_prec, native_bytes) = copy_gate_up_exact(
+                        &rt.raw_bytes,
+                        inter,
+                        idxs,
+                        rt.source_native,
+                        verify_ref,
+                    )?;
+                    let permuted_f32 = rt
+                        .source_f32
+                        .as_ref()
+                        .map(|s| permute_rows_f32(s, sub.in_dim, idxs));
+                    let tiers = build_precision_tiers(
+                        permuted_f32.as_deref(),
+                        rt.source_native,
+                        native_prec,
+                        native_bytes,
+                        &layer_src.extra_lower_tiers,
+                    )?;
+                    if let Some(nb) = tiers.get(&native_prec) {
+                        expert_native_bytes[e] += nb.len() as u64;
+                    }
+                    let t_name = format!("{}.l{l}.e{e}.{}", sub.id, rt.suffix);
+                    let mut handles = Vec::with_capacity(tiers.len());
+                    for (prec, bytes) in tiers {
+                        let page_aligned = bytes.len() >= PAGE_ALIGN as usize;
+                        let h = writer.push_blob(bytes, page_aligned);
+                        handles.push((prec, h));
+                    }
+                    staged_tensors.push(StagedTensor {
+                        name: t_name.clone(),
+                        role: TensorRole::ExpertWeight,
+                        shape: vec![width, sub.in_dim],
+                        source_native: rt.source_native,
+                        tier_handles: handles,
+                    });
+                    e_names.push(t_name);
+                }
+
+                // 2b. Down columns extracted contiguously at true width (zero padding),
+                //     re-quantized only where regrouping cuts quantized blocks.
+                let down_slice = permute_cols_f32(&foldable.layer_down[l], sub.out_dim, inter, idxs);
+                let energy: f64 = down_slice.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                expert_energy[e] += energy;
+
+                let (down_prec, down_bytes) = select_down_precision(
+                    &down_slice,
+                    layer_src.down_source_native,
+                    layer_src.down_cuts_quant_blocks,
+                    layer_src.down_policy,
+                )?;
+                let tiers = build_precision_tiers(
+                    Some(&down_slice),
+                    layer_src.down_source_native,
+                    down_prec,
+                    down_bytes,
+                    &layer_src.extra_lower_tiers,
+                )?;
+                if let Some(nb) = tiers.get(&down_prec) {
+                    expert_native_bytes[e] += nb.len() as u64;
+                }
+                let d_name = format!("{}.l{l}.e{e}.down", sub.id);
+                let mut handles = Vec::with_capacity(tiers.len());
+                for (prec, bytes) in tiers {
+                    let page_aligned = bytes.len() >= PAGE_ALIGN as usize;
+                    let h = writer.push_blob(bytes, page_aligned);
+                    handles.push((prec, h));
+                }
+                staged_tensors.push(StagedTensor {
+                    name: d_name.clone(),
+                    role: TensorRole::ExpertWeight,
+                    shape: vec![sub.out_dim, width],
+                    source_native: layer_src.down_source_native,
+                    tier_handles: handles,
+                });
+                e_names.push(d_name);
+
+                layer_tensor_names.push(e_names);
+            }
+            expert_tensors.push(layer_tensor_names);
+        }
+
+        // 2c. Canonical probe_set_id alignment anchor via faer thin SVD.
+        let (num_probes, probe_data) = match &sub.probe_residuals {
+            Some((n, v)) => (*n, v.clone()),
+            None => synthetic_canonical_probe_residuals(sub.in_dim),
+        };
+        let (anchor_basis_dim, anchor_bytes) = compute_alignment_anchor_basis(
+            &probe_data,
+            num_probes,
+            sub.in_dim,
+            sub.anchor_max_rank.max(1),
+        )?;
+        let anchor_handle = writer.push_blob(anchor_bytes, false);
+
+        // 2d. Multi-level adjust deltas packed into payload.
+        let mut staged_adjust = Vec::new();
+        if sub.adjust_levels.is_empty() {
+            staged_adjust.push((0.0f32, Vec::new()));
+        } else {
+            for lvl in &sub.adjust_levels {
+                let mut refs = Vec::with_capacity(lvl.deltas.len());
+                for d in &lvl.deltas {
+                    let bytes = encode_precision_bytes(&d.values, d.precision)?;
+                    let page_aligned = bytes.len() >= PAGE_ALIGN as usize;
+                    let h = writer.push_blob(bytes, page_aligned);
+                    refs.push((d.target_tensor.clone(), d.precision, d.shape.clone(), h));
+                }
+                staged_adjust.push((lvl.miss_threshold, refs));
+            }
+        }
+
+        // 2e. Required CurveSection hierarchy H sorted by non-decreasing worst_miss.
+        let tangent_dim = sub.tangent_dim.max(1);
+        let mut hierarchy = match &sub.curve_hierarchy {
+            Some(h) => h.clone(),
+            None => {
+                let total_energy: f64 = expert_energy.iter().sum::<f64>().max(1e-12);
+                (0..sub.expert_count)
+                    .map(|e| {
+                        let worst_miss = (expert_energy[e] / total_energy) as f32;
+                        CurveMissEntry {
+                            expert_id: e as u32,
+                            worst_miss,
+                            unit_count: expert_unit_totals[e],
+                            native_bytes: expert_native_bytes[e],
+                            tangent_summary: vec![worst_miss; tangent_dim],
+                        }
+                    })
+                    .collect()
+            }
+        };
+        hierarchy.sort_by(|a, b| {
+            a.worst_miss
+                .total_cmp(&b.worst_miss)
+                .then_with(|| a.expert_id.cmp(&b.expert_id))
+        });
+
+        staged_sub_moes.push(StagedSubMoE {
+            id: sub.id.clone(),
+            in_dim: sub.in_dim,
+            out_dim: sub.out_dim,
+            route_rate: sub.route_rate,
+            op_graph: sub.op_graph.clone(),
+            router: RouterSpec::Linear {
+                in_dim: sub.in_dim,
+                expert_count: sub.expert_count,
+                selection_only: true,
+            },
+            state_spec: sub.state_spec.clone(),
+            blocks,
+            expert_widths: perm.expert_widths,
+            expert_tensors,
+            probe_set_id: canonical_v1_id(),
+            anchor_basis_dim,
+            anchor_handle,
+            curve_family: sub.curve_family,
+            tangent_dim,
+            hierarchy,
+            adjust_levels: staged_adjust,
+            coupling_hints: sub.coupling_hints.clone(),
+        });
+    }
+
+    // 3. Stage 1D skeleton norm tensors.
+    let mut norm_names = Vec::with_capacity(norms.len());
+    for norm in &norms {
+        let bytes = encode_precision_bytes(&norm.values, norm.source_native)?;
+        let page_aligned = bytes.len() >= PAGE_ALIGN as usize;
+        let h = writer.push_blob(bytes, page_aligned);
+        staged_tensors.push(StagedTensor {
+            name: norm.name.clone(),
+            role: TensorRole::Norm,
+            shape: vec![norm.values.len()],
+            source_native: norm.source_native,
+            tier_handles: vec![(norm.source_native, h)],
+        });
+        norm_names.push(norm.name.clone());
+    }
+
+    // 4. Stage generalized N-D lookup tables.
+    for lk in &lookups {
+        let ndim = lk.shape.len();
+        if ndim < 2 {
+            return Err(format!(
+                "emit_mummu_v2: lookup '{}' must have ndim >= 2, got {ndim}",
+                lk.name
+            ));
+        }
+        let expected: usize = lk.shape.iter().copied().product();
+        if lk.values.len() != expected {
+            return Err(format!(
+                "emit_mummu_v2: lookup '{}' len {} != shape {:?} product {expected}",
+                lk.name,
+                lk.values.len(),
+                lk.shape
+            ));
+        }
+        let bytes = encode_precision_bytes(&lk.values, lk.source_native)?;
+        let page_aligned = bytes.len() >= PAGE_ALIGN as usize;
+        let h = writer.push_blob(bytes, page_aligned);
+        staged_tensors.push(StagedTensor {
+            name: lk.name.clone(),
+            role: TensorRole::Lookup { ndim },
+            shape: lk.shape.clone(),
+            source_native: lk.source_native,
+            tier_handles: vec![(lk.source_native, h)],
+        });
+    }
+
+    // 5. Write atomically through a temporary file via MummuWriter (BuddyPacker + SHA-256).
+    let tmp = out.with_extension("mummu.new");
+    let header = writer
+        .write_to(&tmp, |resolve| {
+            let tensors: Vec<TensorEntry> = staged_tensors
+                .iter()
+                .map(|st| TensorEntry {
+                    name: st.name.clone(),
+                    role: st.role.clone(),
+                    shape: st.shape.clone(),
+                    source_native: st.source_native,
+                    tiers: st
+                        .tier_handles
+                        .iter()
+                        .map(|&(p, h)| (p, resolve(h)))
+                        .collect(),
+                })
+                .collect();
+
+            let sub_moes: Vec<SubMoE> = staged_sub_moes
+                .iter()
+                .map(|s| SubMoE {
+                    id: s.id.clone(),
+                    in_dim: s.in_dim,
+                    out_dim: s.out_dim,
+                    route_rate: s.route_rate,
+                    op_graph: s.op_graph.clone(),
+                    router: s.router.clone(),
+                    state_spec: s.state_spec.clone(),
+                    blocks: s.blocks.clone(),
+                    expert_widths: s.expert_widths.clone(),
+                    expert_tensors: s.expert_tensors.clone(),
+                    alignment_anchor: AlignmentAnchor {
+                        probe_set_id: s.probe_set_id,
+                        basis_dim: s.anchor_basis_dim,
+                        basis_span: resolve(s.anchor_handle),
+                    },
+                    curve: CurveSection {
+                        family: s.curve_family,
+                        tangent_dim: s.tangent_dim,
+                        hierarchy: s.hierarchy.clone(),
+                        adjust_levels: s
+                            .adjust_levels
+                            .iter()
+                            .map(|(thresh, deltas)| AdjustLevel {
+                                miss_threshold: *thresh,
+                                deltas: deltas
+                                    .iter()
+                                    .map(|(target, prec, shape, h)| DeltaTensorRef {
+                                        target_tensor: target.clone(),
+                                        precision: *prec,
+                                        shape: shape.clone(),
+                                        span: resolve(*h),
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                        coupling_hints: s.coupling_hints.clone(),
+                    },
+                })
+                .collect();
+
+            Manifest {
+                version: FORMAT_VERSION,
+                model_name: spec.model_name.clone(),
+                topology: GraphTopology {
+                    execution_order: spec.execution_order.clone(),
+                    sub_moes,
+                    norm_tensors: norm_names.clone(),
+                    tokenizer: spec.tokenizer.clone(),
+                },
+                tensors,
+                capsules: Vec::new(),
+                overlays: Vec::new(),
+            }
+        })
+        .map_err(|e| format!("emit_mummu_v2: write failed: {e}"))?;
+
+    std::fs::rename(&tmp, out).map_err(|e| format!("emit_mummu_v2: rename failed: {e}"))?;
+    Ok(header)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +2421,451 @@ mod tests {
             sum / n as f64,
             1.0 / moe.experts as f32
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // AESB Stage 4 `.mummu` v2 emitter tests
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn v2_permute_to_expert_order_enforces_ragged_power_of_two_widths() {
+        // Layer 0: e0=6 (4+2), e1=4 (4+0), e2=0 (SKIP), plus 2 ALWAYS neurons.
+        // Layer 1: e0=12 (8+4), e1=8 (8+0), e2=4 (4+0).
+        let mut l0 = vec![0; 6];
+        l0.extend(vec![1; 4]);
+        l0.extend(vec![ALWAYS; 2]);
+        let mut l1 = vec![0; 12];
+        l1.extend(vec![1; 8]);
+        l1.extend(vec![2; 4]);
+
+        let perm = permute_to_expert_order(&[l0, l1], 3).expect("valid ragged widths");
+        assert_eq!(perm.expert_widths[0][0].tiles(), (4, 2));
+        assert_eq!(perm.expert_widths[0][1].tiles(), (4, 0));
+        assert_eq!(perm.expert_widths[0][2], ExpertWidth::SKIP);
+        assert_eq!(perm.shared_indices[0].len(), 2);
+        assert_eq!(perm.expert_widths[1][0].tiles(), (8, 4));
+        assert_eq!(perm.expert_widths[1][1].tiles(), (8, 0));
+        assert_eq!(perm.expert_widths[1][2].tiles(), (4, 0));
+
+        // Zero-padding row & column permutation check.
+        let mat: Vec<f32> = (0..12).map(|i| i as f32).collect(); // [4, 3]
+        assert_eq!(permute_rows_f32(&mat, 3, &[2, 0]), vec![6.0, 7.0, 8.0, 0.0, 1.0, 2.0]);
+        assert_eq!(
+            permute_cols_f32(&mat, 4, 3, &[2, 0]),
+            vec![2.0, 0.0, 5.0, 3.0, 8.0, 6.0, 11.0, 9.0]
+        );
+
+        // Invalid non-(2^a / 2^a+2^b) width (7) must be rejected.
+        let bad = vec![vec![0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]];
+        assert!(permute_to_expert_order(&bad, 2).is_err());
+
+        // Dense (expert_count < 2) must be rejected.
+        assert!(permute_to_expert_order(&[vec![0; 4]], 1).is_err());
+    }
+
+    #[test]
+    fn v2_copy_gate_up_exact_and_select_down_precision_never_upcast() {
+        // 1. Bit-exact untrained row copy in native precision.
+        let raw: Vec<u8> = (0u8..48).collect(); // 6 rows of 8 bytes each
+        let (prec, copied_bytes) =
+            copy_gate_up_exact(&raw, 6, &[4, 1, 5], Precision::Q4, None).expect("bit-exact copy");
+        assert_eq!(prec, Precision::Q4);
+        assert_eq!(copied_bytes.len(), 24);
+        assert_eq!(&copied_bytes[0..8], &raw[32..40]);
+        assert_eq!(&copied_bytes[8..16], &raw[8..16]);
+        assert_eq!(&copied_bytes[16..24], &raw[40..48]);
+
+        // Modified/trained gate/up row must be refused when verified.
+        let src_f32: Vec<f32> = (0..12).map(|i| i as f32).collect(); // [6, 2]
+        let mut want_f32 = permute_rows_f32(&src_f32, 2, &[4, 1]);
+        want_f32[0] += 0.5;
+        let err = copy_gate_up_exact(&raw, 6, &[4, 1], Precision::Q4, Some((&src_f32, &want_f32, 2)))
+            .expect_err("trained row refused");
+        assert!(err.contains("untrained"), "{err}");
+
+        // 2. Float down source keeps source_native without re-quantizing.
+        let float_vals: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.03).collect();
+        let (p_f16, b_f16) = select_down_precision(
+            &float_vals,
+            Precision::F16,
+            true,
+            DownPrecisionPolicy::default(),
+        )
+        .expect("f16 preserved");
+        assert_eq!(p_f16, Precision::F16);
+        assert_eq!(b_f16.len(), 64 * 2);
+
+        // 3. Ternary down values under regrouped Q8 source pick Q2 (smallest tier).
+        let ternary: Vec<f32> = (0..64).map(|i| match i % 3 { 0 => -0.5, 1 => 0.0, _ => 0.5 }).collect();
+        let (p_q2, _) = select_down_precision(
+            &ternary,
+            Precision::Q8,
+            true,
+            DownPrecisionPolicy { max_rel_rmse: 1e-4, layer_override: None, allow_q5: false },
+        )
+        .expect("ternary selects Q2");
+        assert_eq!(p_q2, Precision::Q2);
+
+        // 4. Smooth continuous values under regrouped Q8: loose tol -> Q4, tight tol -> Q8, allow_q5 -> Q5.
+        let smooth: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.19).sin() * 2.0).collect();
+        let (p_q4, _) = select_down_precision(
+            &smooth,
+            Precision::Q8,
+            true,
+            DownPrecisionPolicy { max_rel_rmse: 0.10, layer_override: None, allow_q5: false },
+        )
+        .expect("loose picks Q4");
+        assert_eq!(p_q4, Precision::Q4);
+
+        let (p_q8, _) = select_down_precision(
+            &smooth,
+            Precision::Q8,
+            true,
+            DownPrecisionPolicy { max_rel_rmse: 0.01, layer_override: None, allow_q5: false },
+        )
+        .expect("tight picks Q8");
+        assert_eq!(p_q8, Precision::Q8);
+
+        let (p_q5, _) = select_down_precision(
+            &smooth,
+            Precision::Q8,
+            true,
+            DownPrecisionPolicy { max_rel_rmse: 0.04, layer_override: None, allow_q5: true },
+        )
+        .expect("mid tol with allow_q5 picks Q5");
+        assert_eq!(p_q5, Precision::Q5);
+
+        // 5. Up-cast override (> source_native) is strictly forbidden.
+        let upcast_err = select_down_precision(
+            &smooth,
+            Precision::Q4,
+            true,
+            DownPrecisionPolicy { max_rel_rmse: 0.01, layer_override: Some(Precision::Q8), allow_q5: false },
+        )
+        .expect_err("upcast must be rejected");
+        assert!(upcast_err.contains("higher than source native"), "{upcast_err}");
+    }
+
+    #[test]
+    fn v2_fold_model_scales_absorbs_all_source_quirks() {
+        let mut weights = FoldableModelWeights {
+            embeddings: Some(vec![1.0, -2.0, 3.0, 4.0]),
+            layer_down: vec![vec![1.0, 2.0], vec![4.0, -8.0]],
+            layer_norms: vec![None, Some(vec![1.0, 1.0])],
+            final_norm: Some(vec![2.0, 2.0]),
+            lm_head: None,
+        };
+        let quirks = ModelScaleQuirks {
+            embedding_scale: 2.5,
+            residual_scales: vec![0.5, 0.25],
+            layer_output_scales: vec![2.0, 8.0],
+            logit_scale: 0.5,
+            route_scales: vec![0.25, 0.5],
+        };
+        let summary = fold_model_scales(&mut weights, &quirks).expect("fold scales");
+        assert!(summary.folded_embeddings);
+        assert!(summary.folded_final_norm);
+        assert!(!summary.folded_lm_head);
+        assert_eq!(summary.folded_down_layers, 2);
+        assert_eq!(summary.folded_layer_norms, 1);
+
+        // Embedding scaled by 2.5.
+        assert_eq!(weights.embeddings.unwrap(), vec![2.5, -5.0, 7.5, 10.0]);
+        // Layer 0 (no post norm): down scaled by out(2.0) * res(0.5) * route(0.25) = 0.25.
+        assert_eq!(weights.layer_down[0], vec![0.25, 0.5]);
+        // Layer 1 (with post norm): norm scaled by out(8.0)*res(0.25) = 2.0, down scaled by route(0.5).
+        assert_eq!(weights.layer_down[1], vec![2.0, -4.0]);
+        assert_eq!(weights.layer_norms[1].as_ref().unwrap(), &vec![2.0, 2.0]);
+        // Tied final_norm scaled by logit_scale (0.5).
+        assert_eq!(weights.final_norm.unwrap(), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn v2_alignment_anchor_faer_thin_svd_is_orthonormal() {
+        let (num_probes, residuals) = synthetic_canonical_probe_residuals(8);
+        let (basis_dim, bytes) =
+            compute_alignment_anchor_basis(&residuals, num_probes, 8, 4).expect("thin SVD");
+        assert_eq!(basis_dim, 4 * 8);
+        assert_eq!(bytes.len(), basis_dim * 4);
+
+        let vals: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        // Verify all 4 basis columns are unit-norm and mutually orthogonal.
+        for i in 0..4 {
+            let vi = &vals[i * 8..(i + 1) * 8];
+            let norm: f32 = vi.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "col {i} norm {norm}");
+            for j in (i + 1)..4 {
+                let vj = &vals[j * 8..(j + 1) * 8];
+                let dot: f32 = vi.iter().zip(vj).map(|(a, b)| a * b).sum();
+                assert!(dot.abs() < 1e-5, "cols ({i}, {j}) dot {dot}");
+            }
+        }
+    }
+
+    #[test]
+    fn v2_emit_single_file_and_round_trip_v2_graph_execution() {
+        use mummu_format::{ActivationKind, MummuFile};
+
+        let dir = std::env::temp_dir().join(format!("mummu-stage4-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("stage4_model.mummu");
+
+        // 2-layer ragged SubMoE with hidden = 4, 3 experts:
+        // Layer 0: inter = 10 -> e0=6 (4+2), e1=4 (4+0), e2=0 (SKIP)
+        // Layer 1: inter = 24 -> e0=12 (8+4), e1=8 (8+0), e2=4 (4+0)
+        let in_dim = 4usize;
+        let out_dim = 4usize;
+
+        // Layer 0 grouping: neurons 0..6 -> e0, 6..10 -> e1 (e2 skipped).
+        let g0 = vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1];
+        // Layer 1 grouping: 12 -> e0, 8 -> e1, 4 -> e2.
+        let mut g1 = vec![0; 12];
+        g1.extend(vec![1; 8]);
+        g1.extend(vec![2; 4]);
+
+        // Layer 0 weights: make expert 1 (neurons 6..10) an exact identity in `up`
+        // and `2.0 * identity` in `down` BEFORE scale folding.
+        let mut l0_up = vec![0.0f32; 10 * in_dim];
+        for r in 0..6 {
+            l0_up[r * in_dim + (r % in_dim)] = 0.5;
+        }
+        for r in 0..4 {
+            l0_up[(6 + r) * in_dim + r] = 1.0;
+        }
+        let mut l0_down = vec![0.0f32; out_dim * 10];
+        for r in 0..out_dim {
+            l0_down[r * 10 + (6 + r)] = 2.0; // expert 1 columns 6..10
+            l0_down[r * 10 + (r % 6)] = 0.25; // expert 0 columns 0..6
+        }
+
+        // Layer 1 weights (larger, with quantized Q8 down + lower Q4 tier).
+        let l1_up: Vec<f32> = (0..24 * in_dim)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+            .collect();
+        let l1_down: Vec<f32> = (0..out_dim * 24)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+            .collect();
+
+        // Single adaptive routing block covering layers 0..2:
+        // e0 prefers +x[0], e1 prefers +x[1], e2 prefers +x[2].
+        let router_w = vec![
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        ];
+
+        // Scale quirks to fold into weights:
+        // - Layer 0: out_scale=1.5, residual_scale=2.0, route_scale=0.5 -> net down factor = 1.5
+        //   So expert 1 (originally 2*I) becomes 3*I after folding!
+        // - Global: embedding_scale = 2.0, logit_scale = 0.5 (folded into final_norm).
+        let sub_scales = ModelScaleQuirks {
+            embedding_scale: 1.0,
+            residual_scales: vec![2.0, 1.0],
+            layer_output_scales: vec![1.5, 1.0],
+            logit_scale: 1.0,
+            route_scales: vec![0.5, 1.0],
+        };
+
+        let spec = V2EmitSpec {
+            model_name: "stage4-ragged-moe2".into(),
+            execution_order: vec!["tok_emb".into(), "sub_0".into(), "final_norm".into()],
+            sub_moes: vec![SubMoEEmitSpec {
+                id: "sub_0".into(),
+                in_dim,
+                out_dim,
+                route_rate: RouteRate::Token,
+                op_graph: vec![
+                    Op::Linear { in_dim, out_dim, bias: false },
+                    Op::Activation { name: ActivationKind::Relu },
+                    Op::Linear { in_dim, out_dim, bias: false },
+                ],
+                state_spec: StateSpec::Stateless,
+                route_block: 2,
+                group: vec![g0, g1],
+                expert_count: 3,
+                routers: vec![router_w],
+                layers: vec![
+                    LayerEmitWeights {
+                        row_tensors: vec![SourceRowTensor {
+                            suffix: "up".into(),
+                            source_native: Precision::F32,
+                            raw_bytes: encode_precision_bytes(&l0_up, Precision::F32).unwrap(),
+                            source_f32: Some(l0_up.clone()),
+                            verify_untrained_f32: Some(l0_up),
+                        }],
+                        down_f32: l0_down,
+                        down_source_native: Precision::F32,
+                        down_cuts_quant_blocks: false,
+                        down_policy: DownPrecisionPolicy::default(),
+                        post_norm: None,
+                        extra_lower_tiers: vec![Precision::F16],
+                    },
+                    LayerEmitWeights {
+                        row_tensors: vec![SourceRowTensor {
+                            suffix: "up".into(),
+                            source_native: Precision::F16,
+                            raw_bytes: encode_precision_bytes(&l1_up, Precision::F16).unwrap(),
+                            source_f32: Some(l1_up),
+                            verify_untrained_f32: None,
+                        }],
+                        down_f32: l1_down,
+                        down_source_native: Precision::Q8,
+                        down_cuts_quant_blocks: true,
+                        down_policy: DownPrecisionPolicy {
+                            max_rel_rmse: 0.02,
+                            layer_override: None,
+                            allow_q5: false,
+                        },
+                        post_norm: None,
+                        extra_lower_tiers: vec![Precision::Q4, Precision::Q2],
+                    },
+                ],
+                scale_quirks: sub_scales,
+                probe_residuals: None,
+                anchor_max_rank: 3,
+                curve_family: CurveFamily::CubicHermite,
+                tangent_dim: 4,
+                curve_hierarchy: None,
+                adjust_levels: vec![
+                    AdjustLevelInput {
+                        miss_threshold: 0.0,
+                        deltas: Vec::new(),
+                    },
+                    AdjustLevelInput {
+                        miss_threshold: 0.05,
+                        deltas: vec![AdjustDeltaInput {
+                            target_tensor: "sub_0.l0.e1.down".into(),
+                            precision: Precision::F16,
+                            shape: vec![4, 4],
+                            values: vec![0.01; 16],
+                        }],
+                    },
+                ],
+                coupling_hints: vec![CouplingHint {
+                    from_sub_moe: "sub_0".into(),
+                    to_sub_moe: "sub_0".into(),
+                    strength: 0.85,
+                }],
+            }],
+            norms: vec![NormEmitSpec {
+                name: "final_norm".into(),
+                values: vec![2.0, 4.0, 6.0, 8.0],
+                source_native: Precision::F32,
+            }],
+            lookups: vec![
+                LookupEmitSpec {
+                    name: "tok_emb".into(),
+                    shape: vec![4, 4],
+                    values: (0..16).map(|i| i as f32).collect(),
+                    source_native: Precision::F32,
+                    is_token_embedding: true,
+                },
+                LookupEmitSpec {
+                    name: "ple_emb".into(),
+                    shape: vec![2, 2, 4],
+                    values: (0..16).map(|i| (i as f32) * 0.5).collect(),
+                    source_native: Precision::F32,
+                    is_token_embedding: false,
+                },
+            ],
+            final_norm_name: Some("final_norm".into()),
+            global_scales: ModelScaleQuirks {
+                embedding_scale: 2.0,
+                logit_scale: 0.5,
+                ..ModelScaleQuirks::default()
+            },
+            tokenizer: TokenizerBlock {
+                tokenizer_json: "{\"version\":\"1.0\"}".into(),
+                bos_id: Some(1),
+                eos_ids: vec![2, 3],
+                chat_template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+            },
+        };
+
+        let header = emit_mummu_v2(&spec, &out_path).expect("emit_mummu_v2");
+        assert_eq!(header.version, FORMAT_VERSION);
+        assert_eq!(header.payload_offset % PAGE_ALIGN, 0);
+        assert_ne!(header.content_id, [0u8; 32]);
+
+        // Refuses overwriting an existing file.
+        assert!(emit_mummu_v2(&spec, &out_path).unwrap_err().contains("exists"));
+
+        // Verify raw MummuFile invariants (SHA-256, no up-cast tiers, BuddyPacker alignment).
+        let raw_file = MummuFile::open(&out_path).expect("MummuFile::open");
+        raw_file.verify_checksum().expect("SHA-256 valid");
+        for t in &raw_file.manifest().tensors {
+            for (&prec, &span) in &t.tiers {
+                assert!(
+                    prec.check_not_upcast(t.source_native).is_ok(),
+                    "tensor '{}' up-cast tier {:?} > {:?}",
+                    t.name,
+                    prec,
+                    t.source_native
+                );
+                if span.len >= PAGE_ALIGN {
+                    assert_eq!(span.offset % PAGE_ALIGN, 0);
+                } else {
+                    assert_eq!(span.offset % mummu_format::CACHE_ALIGN, 0);
+                }
+            }
+        }
+
+        // Round-trip open & execute via V2Graph::open!
+        let dev = crate::backend::cpu_device();
+        let graph = crate::onboard::v2::V2Graph::open(&out_path, &dev).expect("V2Graph::open");
+        assert_eq!(graph.model_name, "stage4-ragged-moe2");
+        assert_eq!(graph.content_id(), header.content_id);
+        assert_eq!(graph.tokenizer.bos_id, Some(1));
+        assert_eq!(graph.tokenizer.eos_ids, vec![2, 3]);
+
+        let sub = graph.sub_moe("sub_0").expect("sub_0");
+        assert!(matches!(
+            sub.router,
+            RouterSpec::Linear { in_dim: 4, expert_count: 3, selection_only: true }
+        ));
+        assert_eq!(sub.expert_bank.slot(0, 0).unwrap().tiles, (4, 2));
+        assert_eq!(sub.expert_bank.slot(0, 1).unwrap().tiles, (4, 0));
+        assert_eq!(sub.expert_bank.slot(0, 2).unwrap().tiles, (0, 0));
+        assert_eq!(sub.expert_bank.slot(1, 0).unwrap().tiles, (8, 4));
+        assert_eq!(sub.expert_bank.slot(1, 1).unwrap().tiles, (8, 0));
+        assert_eq!(sub.expert_bank.slot(1, 2).unwrap().tiles, (4, 0));
+
+        // Verify folded scales in live execution:
+        // Input [0, 3, -1, 2] routes to expert 1 -> relu -> [0, 3, 0, 2] -> folded 3*I -> [0, 9, 0, 6].
+        let input = [0.0f32, 3.0, -1.0, 2.0];
+        assert_eq!(sub.route_top_k(&input, 0, 1).unwrap(), vec![1]);
+        let out = sub.execute_layer_f32(0, &input, 1).expect("execute layer 0");
+        assert_eq!(out, vec![0.0, 9.0, 0.0, 6.0]);
+
+        // Layer 1 (Q8 down with Q4/Q2 lower tiers) also executes cleanly without error.
+        let out_l1 = sub.execute_layer_f32(1, &input, 2).expect("execute layer 1");
+        assert_eq!(out_l1.len(), 4);
+        assert!(out_l1.iter().all(|v| v.is_finite()));
+
+        // Verify folded embedding_scale (2.0) on tok_emb row 1 ([4, 5, 6, 7] * 2 = [8, 10, 12, 14]).
+        let tok = graph.lookup("tok_emb").expect("tok_emb");
+        assert_eq!(tok.gather_f32(&[1]).unwrap(), vec![8.0, 10.0, 12.0, 14.0]);
+
+        // Verify folded logit_scale (0.5) on final_norm ([2,4,6,8]*0.5 = [1,2,3,4]).
+        let norm = graph.norm("final_norm").expect("final_norm");
+        let normed = norm.apply_f32(&[2.0, 2.0, 2.0, 2.0]).unwrap();
+        for (i, &v) in normed.iter().enumerate() {
+            assert!((v - (i + 1) as f32).abs() < 1e-4, "norm[{i}] = {v}");
+        }
+
+        // Verify required CurveSection & canonical probe_set_id alignment anchor.
+        assert_eq!(sub.alignment_anchor.probe_set_id, canonical_v1_id());
+        assert_eq!(sub.alignment_anchor.basis_dim, 3 * 4);
+        assert_eq!(sub.anchor_basis.to_f32_vec().unwrap().len(), 3 * 4);
+        assert_eq!(sub.curve_metadata.hierarchy.len(), 3);
+        assert_eq!(sub.curve_metadata.adjust_levels.len(), 2);
+        assert_eq!(sub.curve_metadata.adjust_levels[1].deltas.len(), 1);
+        assert_eq!(sub.curve_metadata.coupling_hints.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

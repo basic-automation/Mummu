@@ -77,6 +77,11 @@ pub fn surface_router() -> Router {
         // llama.cpp, Open WebUI's external reranker) posts.
         .route("/v1/rerank", post(crate::retrieval::rerank_endpoint))
         .route("/rerank", post(crate::retrieval::rerank_endpoint))
+        // OpenAI-compatible speech endpoints (Whisper STT + Kokoro TTS).
+        .route("/v1/audio/transcriptions", post(crate::speech::transcriptions))
+        .route("/audio/transcriptions", post(crate::speech::transcriptions))
+        .route("/v1/audio/speech", post(crate::speech::speech))
+        .route("/audio/speech", post(crate::speech::speech))
 }
 
 /// Per-request visibility (see `crate::trace`). Not part of the OpenAI

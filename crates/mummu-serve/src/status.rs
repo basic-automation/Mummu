@@ -734,6 +734,13 @@ pub fn with_error(error: Option<&crate::recovery::BackendError>, poisoned: bool)
         // has been looked at; `age_s` says how old the reading is, since a
         // generation shows the placement it started with.
         "placement": crate::engine::placement_json(),
+        // Mummu v2 runtime telemetry (`sysinfo` + `nvml-wrapper`), active
+        // elastic sparsity level, mounted `.mummu` capsule overlays, and
+        // loaded Whisper/Kokoro speech models.
+        "telemetry": crate::sysmon::v2_telemetry_json(),
+        "elastic": crate::sysmon::elastic_json(),
+        "overlays": crate::overlays::snapshot_json(),
+        "speech": crate::speech::status_json(),
     })
 }
 
@@ -773,6 +780,10 @@ mod tests {
             "vram",
             "placement",
             "error",
+            "telemetry",
+            "elastic",
+            "overlays",
+            "speech",
         ] {
             assert!(o.contains_key(key), "status is missing {key}");
         }

@@ -96,6 +96,26 @@ impl Server {
     }
 }
 
+#[tauri::command]
+fn get_status() -> serde_json::Value {
+    mummu_serve::status::to_json()
+}
+
+#[tauri::command]
+fn get_sysmon() -> serde_json::Value {
+    mummu_serve::sysmon::snapshot_json()
+}
+
+#[tauri::command]
+fn get_overlays() -> serde_json::Value {
+    mummu_serve::overlays::snapshot_json()
+}
+
+#[tauri::command]
+fn get_elastic_telemetry() -> serde_json::Value {
+    mummu_serve::sysmon::elastic_telemetry_json()
+}
+
 fn main() {
     // The compute herd yields to everything else on the desktop — this app
     // shares its machine with whatever the user is doing (see
@@ -117,6 +137,12 @@ fn main() {
     let setup_server = Arc::clone(&server);
 
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            get_sysmon,
+            get_overlays,
+            get_elastic_telemetry,
+        ])
         .setup(move |app| {
             start(app.handle(), &setup_server)?;
             Ok(())
@@ -200,16 +226,23 @@ fn start(app: &AppHandle, server: &Arc<Server>) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Show / Hide / Quit in the notification area. Best-effort: a host with the
-/// tray unavailable logs and runs windowed, rather than refusing to start.
+/// Show / Hide / Quit in the notification area, with live v2 telemetry summary.
+/// Best-effort: a host with the tray unavailable logs and runs windowed, rather
+/// than refusing to start.
 fn tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let elastic = mummu_serve::sysmon::elastic_level();
+    let overlay_count = mummu_serve::overlays::snapshot_json()["count"]
+        .as_u64()
+        .unwrap_or(0);
+    let summary = format!("Mummu v2 · elastic {:.0}% · {overlay_count} overlays", elastic * 100.0);
+    let status_item = MenuItem::with_id(app, "status", &summary, false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "Hide", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+    let menu = Menu::with_items(app, &[&status_item, &show, &hide, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("mummu")
-        .tooltip("Mummu")
+        .tooltip(&summary)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app: &AppHandle, event| {

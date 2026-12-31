@@ -586,6 +586,129 @@ pub fn spawn() {
 }
 
 // ---------------------------------------------------------------------------
+// v2 Live TelemetrySampler + Elastic Sparsity state
+// ---------------------------------------------------------------------------
+
+struct V2SamplerCache {
+    sampler: mummu::onboard::elastic_v2::TelemetrySampler,
+    last: Option<(Instant, mummu::onboard::elastic_v2::SystemTelemetry)>,
+}
+
+static V2_SAMPLER: OnceLock<Mutex<V2SamplerCache>> = OnceLock::new();
+/// Active elastic sparsity level in `0.0..=1.0` (`1.0` = all active, `0.0` = all-off skeleton),
+/// stored as `f32::to_bits`.
+static ELASTIC_LEVEL_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+/// Active elastic sparsity level (`0.0` = skeleton-only all-off, `1.0` = full active set).
+#[must_use]
+pub fn elastic_level() -> f32 {
+    f32::from_bits(ELASTIC_LEVEL_BITS.load(SeqCst)).clamp(0.0, 1.0)
+}
+
+/// Update the active elastic sparsity level (`0.0..=1.0`).
+pub fn set_elastic_level(level: f32) {
+    let clamped = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ELASTIC_LEVEL_BITS.store(clamped.to_bits(), SeqCst);
+}
+
+/// Live v2 [`mummu::onboard::elastic_v2::SystemTelemetry`] sampled via `sysinfo`
+/// and `nvml-wrapper` (cached for [`PERIOD`] so rapid HTTP polls stay cheap).
+#[must_use]
+pub fn v2_telemetry() -> (mummu::onboard::elastic_v2::SystemTelemetry, bool) {
+    let cache = V2_SAMPLER.get_or_init(|| {
+        Mutex::new(V2SamplerCache {
+            sampler: mummu::onboard::elastic_v2::TelemetrySampler::new(),
+            last: None,
+        })
+    });
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let has_nvml = guard.sampler.has_nvml();
+    if let Some((at, ref sample)) = guard.last
+        && at.elapsed() < PERIOD
+    {
+        return (sample.clone(), has_nvml);
+    }
+    let fresh = guard.sampler.sample(None);
+    guard.last = Some((Instant::now(), fresh.clone()));
+    (fresh, has_nvml)
+}
+
+/// JSON representation of live v2 `sysinfo`/`nvml-wrapper` telemetry.
+#[must_use]
+pub fn v2_telemetry_json() -> serde_json::Value {
+    let (t, has_nvml) = v2_telemetry();
+    let device_class = mummu::onboard::elastic_v2::DeviceClass::classify(
+        t.ram_total_bytes,
+        t.gpu_vram_total_bytes,
+    );
+    serde_json::json!({
+        "ram_total_bytes": t.ram_total_bytes,
+        "ram_available_bytes": t.ram_available_bytes,
+        "swap_total_bytes": t.swap_total_bytes,
+        "swap_used_bytes": t.swap_used_bytes,
+        "swap_used_ratio": t.swap_used_ratio(),
+        "cpu_load_pct": t.cpu_load_pct,
+        "cpu_cores": t.cpu_cores,
+        "max_thermal_celsius": t.max_thermal_celsius,
+        "gpu_vram_total_bytes": t.gpu_vram_total_bytes,
+        "gpu_vram_free_bytes": t.gpu_vram_free_bytes,
+        "gpu_utilization_pct": t.gpu_utilization_pct,
+        "gpu_temp_celsius": t.gpu_temp_celsius,
+        "peak_thermal_celsius": t.peak_thermal_celsius(),
+        "has_nvml": has_nvml,
+        "device_class": device_class,
+    })
+}
+
+/// JSON representation of the active elastic sparsity level and device class.
+#[must_use]
+pub fn elastic_json() -> serde_json::Value {
+    let level = elastic_level();
+    let (t, _) = v2_telemetry();
+    let device_class = mummu::onboard::elastic_v2::DeviceClass::classify(
+        t.ram_total_bytes,
+        t.gpu_vram_total_bytes,
+    );
+    let p = pressure();
+    serde_json::json!({
+        "level": level,
+        "sparsity": (1.0_f32 - level).clamp(0.0, 1.0),
+        "device_class": device_class,
+        "gpu_yield": p.gpu,
+        "cpu_yield": p.cpu_state,
+    })
+}
+
+/// Combined live v2 telemetry + elastic sparsity JSON, exposed to `/api/sysmon`
+/// and `mummu-app` IPC.
+#[must_use]
+pub fn elastic_telemetry_json() -> serde_json::Value {
+    serde_json::json!({
+        "telemetry": v2_telemetry_json(),
+        "elastic": elastic_json(),
+    })
+}
+
+/// Full `/api/sysmon` JSON payload: co-tenant pressure, live `TelemetrySampler`
+/// readings, active elastic sparsity state, and mounted overlays summary.
+#[must_use]
+pub fn snapshot_json() -> serde_json::Value {
+    serde_json::json!({
+        "pressure": pressure(),
+        "telemetry": v2_telemetry_json(),
+        "elastic": elastic_json(),
+        "overlays": crate::overlays::snapshot_json(),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Our compute threads yield to everyone
 // ---------------------------------------------------------------------------
 

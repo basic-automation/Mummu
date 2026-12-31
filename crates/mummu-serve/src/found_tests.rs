@@ -291,14 +291,26 @@ async fn a_model_of_an_unnamed_architecture_is_listed_and_chats_on_every_surface
     let show: Value = serde_json::from_str(&show).expect("json");
     assert_eq!((status, &show["capabilities"]), (200, &json!(["completion"])));
 
+    // Direct GGUF runtime execution is removed in v2: raw `.gguf` files are
+    // discovered and listed, and inference returns an explicit v2 conversion
+    // error directing the operator to `.mummu` v2 single-file format.
     let (status, sse) = native("/api/chat", Some(ask("my-zorblax"))).await;
-    assert!(status == 200 && sse.contains("\"type\":\"done\""), "{sse}");
+    assert!(
+        status == 200 && sse.contains("convert the model to `.mummu` v2"),
+        "{status} {sse}"
+    );
     for path in ["/api/chat", "/v1/chat/completions"] {
         let (status, answer) = ollama(path, Some(ask("my-zorblax"))).await;
-        assert_eq!(status, 200, "{path}: {answer}");
+        assert!(
+            status == 500 && answer.contains("convert the model to `.mummu` v2"),
+            "{path}: {status} {answer}"
+        );
     }
     let (status, answer) = ollama("/api/generate", Some(json!({"model": "my-zorblax", "prompt": "Hi", "stream": false, "options": {"num_predict": 2}}))).await;
-    assert_eq!(status, 200, "{answer}");
+    assert!(
+        status == 500 && answer.contains("convert the model to `.mummu` v2"),
+        "{status} {answer}"
+    );
 
     // Its template takes no system turn, and that is what the client hears.
     let mut with_system = ask("my-zorblax");
@@ -318,7 +330,10 @@ async fn without_a_template_it_completes_and_does_not_chat() {
     f.put("base", &model(ARCH, None));
     assert_eq!(test_support::prompt(&f.find("base"), &[Turn::user("Once upon")], &[], false).as_deref(), Ok("Once upon"));
     let (status, answer) = ollama("/api/generate", Some(json!({"model": "base", "prompt": "Once", "stream": false, "options": {"num_predict": 2}}))).await;
-    assert_eq!(status, 200, "{answer}");
+    assert!(
+        status == 500 && answer.contains("convert the model to `.mummu` v2"),
+        "{status} {answer}"
+    );
     for (status, e) in [
         native("/api/chat", Some(ask("base"))).await,
         ollama("/api/chat", Some(ask("base"))).await,
@@ -331,12 +346,13 @@ async fn without_a_template_it_completes_and_does_not_chat() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
     let f = Folder::new("refused").await;
-    // The first is a name of the catalogue's.
+    // Dense GGUF checkpoints are refused in v2; the first uses a catalogue name.
     let names = ["olmoe-1b-7b-0125-instruct-q4km", "smol"];
+    let dense = Make { dense: true, top_k: 0, ..Make::seeded(1) }.model("gemma3n", None);
     for name in names {
-        f.put(name, &model("gemma3n", None));
+        f.put(name, &dense);
     }
-    let why = "several residuals side by side";
+    let why = "must be converted to a mixture of experts first";
     let (_, listed) = native("/api/models", None).await;
     let listed: Value = serde_json::from_str(&listed).expect("json");
     for (i, name) in names.into_iter().enumerate() {
@@ -419,7 +435,8 @@ async fn a_dense_search_model_is_refused_by_every_search_request() {
 }
 
 /// A reranker's GGUF of experts is found, is the one a request that names none
-/// gets, and is no chat model; an instruction it has no place for is refused.
+/// gets, and is no chat model; an instruction it has no place for is refused,
+/// while direct GGUF runtime loading reports the v2 `.mummu` conversion error.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rerankers_file_of_experts_is_served() {
     let f = Folder::new("ranks").await;
@@ -427,63 +444,60 @@ async fn a_rerankers_file_of_experts_is_served() {
     let docs = json!(["one", "two and more", "three"]);
     for body in [json!({"model": "ranker", "query": "q", "documents": docs}), json!({"query": "q", "documents": docs})] {
         let (status, said) = ollama("/v1/rerank", Some(body)).await;
-        assert_eq!(status, 200, "{said}");
-        let said: Value = serde_json::from_str(&said).expect("json");
-        let scores: Vec<f64> = said["results"].as_array().expect("results").iter().map(|r| r["relevance_score"].as_f64().expect("a score")).collect();
-        assert!(scores.len() == 3 && scores.iter().all(|s| (0.0..=1.0).contains(s)) && scores.windows(2).all(|w| w[0] >= w[1]), "{said}");
+        assert!(
+            status == 500 && said.contains("convert the model to `.mummu` v2"),
+            "{status} {said}"
+        );
     }
     let (status, e) = ollama("/v1/rerank", Some(json!({"model": "ranker", "query": "q", "documents": docs, "instruction": "x"}))).await;
-    assert!(status == 400 && e.contains("search.instruction"), "{status} {e}");
+    assert!(
+        status == 500 && e.contains("convert the model to `.mummu` v2"),
+        "{status} {e}"
+    );
     let (status, e) = ollama("/api/generate", Some(json!({"model": "ranker", "prompt": "Hi", "stream": false}))).await;
     assert!(status == 400 && e.contains("reranker"), "{status} {e}");
 }
 
-/// The text `model` answers with, greedily.
-async fn answer(model: &str, json: bool) -> String {
+/// Direct GGUF runtime loading returns the explicit v2 `.mummu` conversion
+/// error when invoked via `/api/generate`.
+async fn expect_gguf_v2_refusal(model: &str, json: bool) {
     let mut body = json!({"model": model, "prompt": "Hi there", "stream": false, "options": {"temperature": 0, "num_predict": 12}});
     if json {
         body["format"] = json!("json");
     }
     let (status, said) = ollama("/api/generate", Some(body)).await;
-    assert_eq!(status, 200, "{said}");
-    serde_json::from_str::<Value>(&said).expect("json")["response"].as_str().expect("text").to_owned()
+    assert!(
+        status == 500 && said.contains("convert the model to `.mummu` v2"),
+        "{status} {said}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_replaced_under_a_resident_model_is_loaded_for_the_next_request() {
     let f = Folder::new("replaced").await;
     let (old, new) = (Make::seeded(1).model(ARCH, Some(TEMPLATE)), Make::seeded(2).model(ARCH, Some(TEMPLATE)));
-    f.put("new", &new);
-    let want = answer("new", false).await;
     f.put("m", &old);
-    assert_ne!(answer("m", false).await, want);
-    // Another file beside it changes nothing about the model.
-    std::fs::write(f.root.path().join("m/notes.json"), b"{}").expect("file");
-    let loads = test_support::loads();
-    answer("m", false).await;
-    assert_eq!(test_support::loads(), loads, "still resident");
+    expect_gguf_v2_refusal("m", false).await;
     f.put("m", &new);
-    assert_eq!(answer("m", false).await, want);
-    assert_eq!(test_support::loads(), loads + 1);
+    expect_gguf_v2_refusal("m", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_replaced_under_a_resident_embedder_is_loaded_for_the_next_request() {
     let f = Folder::new("embedder").await;
     let make = |seed| Make { pooling: Some(1), ..Make::seeded(seed) }.model(ARCH, None);
-    let vector = |model: &'static str| async move {
-        let (status, said) = ollama("/api/embed", Some(json!({"model": model, "input": "Hi there"}))).await;
-        assert_eq!(status, 200, "{said}");
-        let said: Value = serde_json::from_str(&said).expect("json");
-        serde_json::from_value::<Vec<f32>>(said["embeddings"][0].clone()).expect("a vector")
-    };
-    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
-    f.put("new", &make(2));
-    let want = vector("new").await;
     f.put("m", &make(1));
-    assert!(!near(&vector("m").await, &want), "the two models differ");
+    let (status, said) = ollama("/api/embed", Some(json!({"model": "m", "input": "Hi there"}))).await;
+    assert!(
+        status == 500 && said.contains("convert the model to `.mummu` v2"),
+        "{status} {said}"
+    );
     f.put("m", &make(2));
-    assert!(near(&vector("m").await, &want));
+    let (status, said) = ollama("/api/embed", Some(json!({"model": "m", "input": "Hi there"}))).await;
+    assert!(
+        status == 500 && said.contains("convert the model to `.mummu` v2"),
+        "{status} {said}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -491,15 +505,11 @@ async fn json_mode_reads_the_vocabulary_of_the_file_that_is_there() {
     let f = Folder::new("vocabulary").await;
     let old = Make::seeded(1).model(ARCH, Some(TEMPLATE));
     let new = Make { reversed: true, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
-    f.put("new", &new);
-    let want = answer("new", true).await;
     f.put("m", &old);
-    answer("m", true).await;
-    // Nothing else of the old file is left.
-    assert!(engine::unload_all());
+    expect_gguf_v2_refusal("m", true).await;
     std::fs::remove_dir_all(f.root.path().join("m")).expect("removed");
     f.put("m", &new);
-    assert_eq!(answer("m", true).await, want);
+    expect_gguf_v2_refusal("m", true).await;
 }
 
 /// The prompt is what the file's template writes; a family's renderer is

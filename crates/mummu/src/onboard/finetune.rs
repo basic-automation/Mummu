@@ -29,9 +29,18 @@
 //! autodiff device (`device.autodiff()`) so its tensors and the leaves
 //! share one backend; a real-model personalization run is release testing.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use burn::tensor::{Device, Tensor, TensorData, activation};
+use mummu_format::{
+    AdjustLevel, AlignmentAnchor, Bridge, CapsuleManifest, CurveFamily, CurveMissEntry,
+    CurveSection, DeltaTensorRef, ExpertWidth, FORMAT_VERSION, GraphTopology, Header,
+    InterfaceSpec, Manifest, MummuFile, MummuWriter, Op, OverlayMode, OverlayMount, Precision,
+    ProbeSetId, RouteRate, RouterPrototype, StateSpec, SubMoE, TensorEntry, TensorRole,
+    TokenizerBlock, canonical_v1_id,
+};
+use sha2::{Digest, Sha256};
 
 use super::ir::{Block, Graph};
 use super::lora::Delta;
@@ -175,6 +184,12 @@ impl Trainer {
             });
         }
         Ok(Self { cfg, pairs, step: 0 })
+    }
+
+    /// Number of Adam steps completed so far.
+    #[must_use]
+    pub const fn step_count(&self) -> usize {
+        self.step
     }
 
     /// `alpha / rank`.
@@ -360,23 +375,472 @@ impl Trainer {
         let path = dir.join("adapter_model.safetensors");
         std::fs::write(&path, file).map_err(|e| format!("fine-tune export {}: {e}", path.display()))
     }
+
+    /// Package the trained adaptation directly into a standalone, content-addressed
+    /// `.mummu` v2 expert capsule at `out_path` ready for [`mummu_format::OverlaySession`]
+    /// hot-mounting.
+    ///
+    /// # Errors
+    /// Returns an error if the configuration is invalid or the `.mummu` capsule cannot be written.
+    pub fn export_mummu_capsule(
+        &self,
+        cfg: &CapsuleFineTuneConfig,
+        out_path: &Path,
+    ) -> Result<FineTunedCapsule, String> {
+        export_mummu_capsule(self, cfg, out_path)
+    }
+}
+
+/// Configuration for exporting an on-device fine-tuned adaptation as a portable,
+/// content-addressed `.mummu` v2 expert capsule.
+#[derive(Debug, Clone)]
+pub struct CapsuleFineTuneConfig {
+    /// Human-readable capsule name stored in the `.mummu` v2 manifest.
+    pub capsule_name: String,
+    /// Target `SubMoE` identifier in the base `.mummu` model for overlay mounting.
+    pub target_sub_moe: String,
+    /// Structural compute ops of the target `SubMoE`. When empty, synthesized as
+    /// `Op::Linear` entries matching the trained target nodes.
+    pub op_graph: Vec<Op>,
+    /// Input hidden dimension (`None` derives from the first trained target).
+    pub in_dim: Option<usize>,
+    /// Output hidden dimension (`None` derives from the last trained target).
+    pub out_dim: Option<usize>,
+    /// Structural state contract of the target `SubMoE`.
+    pub state_spec: StateSpec,
+    /// Execution cadence of the target `SubMoE`.
+    pub route_rate: RouteRate,
+    /// Overlay mount mode when applied to a base `.mummu` model.
+    pub overlay_mode: OverlayMode,
+    /// First-class coordinate bridge (defaults to [`Bridge::Identity`] for same-base drop-in).
+    pub bridge: Bridge,
+    /// Canonical alignment probe set ID (defaults to [`canonical_v1_id`]).
+    pub probe_set_id: ProbeSetId,
+    /// Residual basis dimensionality for the alignment anchor.
+    pub anchor_basis_dim: usize,
+    /// Optional alignment anchor basis bytes copied from a resident `.mummu` v2 base.
+    pub anchor_basis_bytes: Option<Vec<u8>>,
+    /// Parametric curve family for the required [`CurveSection`].
+    pub curve_family: CurveFamily,
+    /// Adaptive $N$-D tangent dimensionality (`>= 1`).
+    pub tangent_dim: usize,
+    /// Optional caller-supplied $N$-D angular prototypes $(\bar{x}_e, \kappa_e)$.
+    /// When `None`, derived directly from the trained `lora_A`/`lora_B` weights.
+    pub prototypes: Option<Vec<RouterPrototype>>,
+    /// Non-binding capability hints (e.g. `"personalization"`, `"format:json"`).
+    pub hints: Vec<String>,
+}
+
+impl Default for CapsuleFineTuneConfig {
+    fn default() -> Self {
+        Self {
+            capsule_name: "finetuned-capsule".into(),
+            target_sub_moe: "moe_block_0".into(),
+            op_graph: Vec::new(),
+            in_dim: None,
+            out_dim: None,
+            state_spec: StateSpec::Stateless,
+            route_rate: RouteRate::Token,
+            overlay_mode: OverlayMode::Add,
+            bridge: Bridge::Identity,
+            probe_set_id: canonical_v1_id(),
+            anchor_basis_dim: 16,
+            anchor_basis_bytes: None,
+            curve_family: CurveFamily::CubicHermite,
+            tangent_dim: 8,
+            prototypes: None,
+            hints: vec!["personalization".into()],
+        }
+    }
+}
+
+impl CapsuleFineTuneConfig {
+    /// Build a capsule export config directly from a resident `.mummu` v2 [`SubMoE`]
+    /// so the resulting capsule hot-mounts cleanly onto [`mummu_format::OverlaySession`]
+    /// with [`Bridge::Identity`].
+    ///
+    /// # Errors
+    /// Returns an error if the base model's alignment anchor slice cannot be read.
+    pub fn from_sub_moe(
+        capsule_name: impl Into<String>,
+        sub: &SubMoE,
+        base: &MummuFile,
+    ) -> Result<Self, String> {
+        let anchor_bytes = base
+            .slice(sub.alignment_anchor.basis_span)
+            .map_err(|e| format!("fine-tune capsule: read alignment anchor: {e}"))?
+            .to_vec();
+        Ok(Self {
+            capsule_name: capsule_name.into(),
+            target_sub_moe: sub.id.clone(),
+            op_graph: sub.op_graph.clone(),
+            in_dim: Some(sub.in_dim),
+            out_dim: Some(sub.out_dim),
+            state_spec: sub.state_spec.clone(),
+            route_rate: sub.route_rate,
+            overlay_mode: OverlayMode::Add,
+            bridge: Bridge::Identity,
+            probe_set_id: sub.alignment_anchor.probe_set_id,
+            anchor_basis_dim: sub.alignment_anchor.basis_dim,
+            anchor_basis_bytes: Some(anchor_bytes),
+            curve_family: sub.curve.family,
+            tangent_dim: sub.curve.tangent_dim.max(1),
+            prototypes: None,
+            hints: vec!["personalization".into()],
+        })
+    }
+}
+
+/// Summary of an exported, content-addressed `.mummu` v2 expert capsule.
+#[derive(Debug, Clone)]
+pub struct FineTunedCapsule {
+    /// Path to the written `.mummu` v2 capsule file.
+    pub path: PathBuf,
+    /// Written `.mummu` v2 binary header (carrying file-level SHA-256 `content_id`
+    /// and 4 KiB-aligned `payload_offset`).
+    pub header: Header,
+    /// Content-addressed SHA-256 ID of the capsule's weights and structural spec.
+    pub content_id: [u8; 32],
+    /// First-class [`Bridge`] recorded for mounting this capsule.
+    pub bridge: Bridge,
+    /// Full [`CapsuleManifest`] written into the `.mummu` file.
+    pub manifest: CapsuleManifest,
+    /// Total Frobenius L2 norm across all learned dense weight deltas.
+    pub delta_l2_norm: f32,
+    /// Number of Adam steps completed before export.
+    pub steps: usize,
+}
+
+/// Snap `n` up to the smallest valid ragged [`ExpertWidth`] (`2^a` or `2^a + 2^b`, `>= 2`).
+fn nearest_valid_width(n: usize) -> ExpertWidth {
+    let mut w = n.max(2);
+    while !ExpertWidth::is_valid(w) {
+        w += 1;
+    }
+    ExpertWidth::new(w).expect("w satisfies ExpertWidth::is_valid")
+}
+
+/// Derive a portable, unit-normalized $N$-D angular prototype $(\bar{x}_e, \kappa_e)$
+/// from a trained LoRA pair's input projection rows (`lora_A`, `[r, input]`) weighted
+/// by the output column norms of `lora_B` (`[output, r]`).
+fn derive_router_prototype(expert_id: u32, p: &Pair, rank: usize, target_dim: usize) -> RouterPrototype {
+    let dim = target_dim.max(1);
+    let mut weighted_sum = vec![0.0f64; dim];
+    let mut weight_total = 0.0f64;
+
+    for r in 0..rank {
+        let a_row = &p.a[r * p.input..(r + 1) * p.input];
+        let a_norm = a_row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+        if a_norm <= 1e-12 {
+            continue;
+        }
+        let mut b_col_sq = 0.0f64;
+        for out_row in 0..p.output {
+            let v = f64::from(p.b[out_row * rank + r]);
+            b_col_sq += v * v;
+        }
+        let b_norm = b_col_sq.sqrt();
+        let w = if b_norm > 1e-12 { b_norm * a_norm } else { a_norm };
+        weight_total += w;
+        for (i, &val) in a_row.iter().enumerate() {
+            weighted_sum[i % dim] += w * (f64::from(val) / a_norm);
+        }
+    }
+
+    let mut direction = vec![0.0f32; dim];
+    let concentration = if weight_total > 1e-12 {
+        let mean: Vec<f64> = weighted_sum.iter().map(|&s| s / weight_total).collect();
+        let r_len = mean.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        if r_len > 1e-12 {
+            for (dst, &m) in direction.iter_mut().zip(&mean) {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *dst = (m / r_len) as f32;
+                }
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (r_len as f32).clamp(0.0, 1.0)
+            }
+        } else {
+            direction[0] = 1.0;
+            0.0
+        }
+    } else {
+        direction[0] = 1.0;
+        0.0
+    };
+
+    RouterPrototype { expert_id, direction, concentration }
+}
+
+/// Fold a unit direction into a compact `tangent_dim`-wide unit summary for [`CurveMissEntry`].
+fn tangent_summary(direction: &[f32], tangent_dim: usize) -> Vec<f32> {
+    let n = tangent_dim.max(1);
+    let mut out = vec![0.0f32; n];
+    for (i, &v) in direction.iter().enumerate() {
+        out[i % n] += v;
+    }
+    let norm = out.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        for v in &mut out {
+            *v /= norm;
+        }
+    } else {
+        out[0] = 1.0;
+    }
+    out
+}
+
+/// Package a trained [`Trainer`] adaptation into a standalone, content-addressed
+/// (SHA-256) `.mummu` v2 expert capsule at `out_path`, carrying:
+/// - 4 KiB page-aligned `lora_A` / `lora_B` tensors via [`MummuWriter`]
+/// - structural [`InterfaceSpec`] and canonical [`AlignmentAnchor`]
+/// - first-class [`Bridge`] recorded in the manifest's [`OverlayMount`]
+/// - portable $N$-D angular prototypes $(\bar{x}_e, \kappa_e)$ ([`RouterPrototype`])
+/// - validated required [`CurveSection`] with curve-miss hierarchy and `adjust` delta refs
+///
+/// # Errors
+/// Returns an error if `trainer` has no targets, `cfg` is invalid, or writing fails.
+#[allow(clippy::too_many_lines)]
+pub fn export_mummu_capsule(
+    trainer: &Trainer,
+    cfg: &CapsuleFineTuneConfig,
+    out_path: &Path,
+) -> Result<FineTunedCapsule, String> {
+    if trainer.pairs.is_empty() {
+        return Err("fine-tune capsule: trainer has no target pairs".into());
+    }
+    if cfg.capsule_name.is_empty() {
+        return Err("fine-tune capsule: capsule_name must not be empty".into());
+    }
+    if cfg.target_sub_moe.is_empty() {
+        return Err("fine-tune capsule: target_sub_moe must not be empty".into());
+    }
+    if cfg.tangent_dim == 0 {
+        return Err("fine-tune capsule: tangent_dim must be >= 1".into());
+    }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("fine-tune capsule create dir {}: {e}", parent.display()))?;
+    }
+
+    let in_dim = cfg.in_dim.unwrap_or(trainer.pairs[0].input);
+    let out_dim = cfg.out_dim.unwrap_or_else(|| trainer.pairs.last().map_or(in_dim, |p| p.output));
+    let op_graph = if cfg.op_graph.is_empty() {
+        trainer
+            .pairs
+            .iter()
+            .map(|p| Op::Linear { in_dim: p.input, out_dim: p.output, bias: false })
+            .collect()
+    } else {
+        cfg.op_graph.clone()
+    };
+
+    let mut writer = MummuWriter::new();
+    let anchor_bytes = cfg.anchor_basis_bytes.clone().unwrap_or_else(|| {
+        let dim = cfg.anchor_basis_dim.max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let inv = 1.0f32 / (dim as f32).sqrt();
+        (0..dim).flat_map(|_| inv.to_le_bytes()).collect()
+    });
+    let anchor_handle = writer.push_blob(anchor_bytes, false);
+
+    let trained_deltas = trainer.deltas();
+    let mut staged = Vec::with_capacity(trainer.pairs.len() * 2);
+    let mut prototypes = Vec::with_capacity(trainer.pairs.len());
+    let mut hierarchy = Vec::with_capacity(trainer.pairs.len());
+    let mut delta_sq_sum = 0.0f64;
+
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(cfg.capsule_name.as_bytes());
+    id_hasher.update(cfg.target_sub_moe.as_bytes());
+    id_hasher.update((in_dim as u64).to_le_bytes());
+    id_hasher.update((out_dim as u64).to_le_bytes());
+    id_hasher.update((trainer.cfg.rank as u64).to_le_bytes());
+    id_hasher.update(trainer.cfg.alpha.to_le_bytes());
+
+    for (idx, (p, delta)) in trainer.pairs.iter().zip(&trained_deltas).enumerate() {
+        let a_name = format!("base_model.model.{}.lora_A.weight", p.module);
+        let b_name = format!("base_model.model.{}.lora_B.weight", p.module);
+        let a_bytes: Vec<u8> = p.a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = p.b.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        id_hasher.update(a_name.as_bytes());
+        id_hasher.update(&a_bytes);
+        id_hasher.update(b_name.as_bytes());
+        id_hasher.update(&b_bytes);
+
+        let h_a = writer.push_blob(a_bytes, true);
+        let h_b = writer.push_blob(b_bytes, true);
+        staged.push((a_name, vec![trainer.cfg.rank, p.input], h_a));
+        staged.push((b_name, vec![p.output, trainer.cfg.rank], h_b));
+
+        let pair_sq: f64 = delta.dense().iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        delta_sq_sum += pair_sq;
+        #[allow(clippy::cast_possible_truncation)]
+        let worst_miss = pair_sq.sqrt() as f32;
+
+        let expert_id = u32::try_from(idx).map_err(|_| "fine-tune capsule: too many targets".to_string())?;
+        let proto = derive_router_prototype(expert_id, p, trainer.cfg.rank, in_dim);
+        let summary = tangent_summary(&proto.direction, cfg.tangent_dim);
+        prototypes.push(proto);
+
+        let native_bytes = ((p.a.len() + p.b.len()) * std::mem::size_of::<f32>()) as u64;
+        hierarchy.push(CurveMissEntry {
+            expert_id,
+            worst_miss,
+            unit_count: trainer.cfg.rank,
+            native_bytes,
+            tangent_summary: summary,
+        });
+    }
+
+    if let Some(custom) = &cfg.prototypes {
+        prototypes = custom.clone();
+    }
+    hierarchy.sort_by(|a, b| a.worst_miss.total_cmp(&b.worst_miss));
+
+    let content_id: [u8; 32] = id_hasher.finalize().into();
+    let width = nearest_valid_width(trainer.cfg.rank);
+    #[allow(clippy::cast_possible_truncation)]
+    let delta_l2_norm = delta_sq_sum.sqrt() as f32;
+
+    let mut built_capsule: Option<CapsuleManifest> = None;
+    let header = writer
+        .write_to(out_path, |resolve| {
+            let anchor = AlignmentAnchor {
+                probe_set_id: cfg.probe_set_id,
+                basis_dim: cfg.anchor_basis_dim.max(1),
+                basis_span: resolve(anchor_handle),
+            };
+            let mut tensors = Vec::with_capacity(staged.len());
+            let mut adjust_deltas = Vec::with_capacity(staged.len());
+            for (name, shape, handle) in &staged {
+                let span = resolve(*handle);
+                let mut tiers = BTreeMap::new();
+                tiers.insert(Precision::F32, span);
+                tensors.push(TensorEntry {
+                    name: name.clone(),
+                    role: TensorRole::AdjustDelta,
+                    shape: shape.clone(),
+                    source_native: Precision::F32,
+                    tiers,
+                });
+                adjust_deltas.push(DeltaTensorRef {
+                    target_tensor: name.clone(),
+                    precision: Precision::F32,
+                    shape: shape.clone(),
+                    span,
+                });
+            }
+            let curve = CurveSection {
+                family: cfg.curve_family,
+                tangent_dim: cfg.tangent_dim,
+                hierarchy: hierarchy.clone(),
+                adjust_levels: vec![AdjustLevel {
+                    miss_threshold: 0.0,
+                    deltas: adjust_deltas,
+                }],
+                coupling_hints: Vec::new(),
+            };
+            let capsule = CapsuleManifest {
+                content_id,
+                interface: InterfaceSpec {
+                    op_graph: op_graph.clone(),
+                    in_dim,
+                    out_dim,
+                    width,
+                    state_spec: cfg.state_spec.clone(),
+                    precisions: vec![Precision::F32],
+                    route_rate: cfg.route_rate,
+                },
+                anchor,
+                prototypes: prototypes.clone(),
+                curve,
+                hints: cfg.hints.clone(),
+            };
+            built_capsule = Some(capsule.clone());
+            let overlay = OverlayMount {
+                capsule_id: content_id,
+                target_sub_moe: cfg.target_sub_moe.clone(),
+                mode: cfg.overlay_mode,
+                bridge: cfg.bridge.clone(),
+            };
+            Manifest {
+                version: FORMAT_VERSION,
+                model_name: cfg.capsule_name.clone(),
+                topology: GraphTopology {
+                    execution_order: Vec::new(),
+                    sub_moes: Vec::new(),
+                    norm_tensors: Vec::new(),
+                    tokenizer: TokenizerBlock {
+                        tokenizer_json: String::new(),
+                        bos_id: None,
+                        eos_ids: Vec::new(),
+                        chat_template: None,
+                    },
+                },
+                tensors,
+                capsules: vec![capsule],
+                overlays: vec![overlay],
+            }
+        })
+        .map_err(|e| format!("fine-tune capsule write {}: {e}", out_path.display()))?;
+
+    let manifest = built_capsule.expect("write_to invoked manifest closure");
+    manifest.curve.validate().map_err(|e| format!("fine-tune capsule curve: {e}"))?;
+
+    Ok(FineTunedCapsule {
+        path: out_path.to_path_buf(),
+        header,
+        content_id,
+        bridge: cfg.bridge.clone(),
+        manifest,
+        delta_l2_norm,
+        steps: trainer.step,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mummu_format::{
+        ActivationKind, AdaptiveBlock, CouplingHint, OverlaySession, PAGE_ALIGN, RouterSpec,
+    };
     use crate::onboard::lora::Adapter;
     use crate::onboard::toys::Toy;
+
+    /// Build a routed MoE toy whose narrow embedding table widens into `hidden`
+    /// via a `Block::Linear` projection (`token_embd_proj`), giving Burn autodiff
+    /// a trainable `Linear` target inside a routed MoE `Graph`.
+    /// Uses `rope: false` on attention so the plain reference forward takes the
+    /// pure-Burn matmul/softmax path (which supports autodiff) instead of the
+    /// inference-only `host_attention` custom op.
+    fn routed_moe_with_linear(device: &Device) -> Graph {
+        let mut toy = Toy::plain();
+        toy.x.table = 16;
+        for layer in &mut toy.x.layers {
+            if let crate::onboard::features::Mixer::Attention(a) = &mut layer.mixer {
+                a.rope = false;
+            }
+        }
+        toy.graph(&device.clone().autodiff())
+    }
 
     #[test]
     fn a_trained_adapter_exports_and_reads_back() {
         let device = crate::backend::cpu_device();
-        let g = Toy::plain().plain_dense().graph(&device.clone().autodiff());
+        let g = routed_moe_with_linear(&device);
         let targets = linear_targets(&g);
-        assert!(!targets.is_empty(), "the tower toy has Linear nodes");
-        // One module name a node: up/down alternate in the tower.
-        let named: Vec<(usize, String)> =
-            targets.iter().enumerate().map(|(i, t)| (t.node, format!("model.layers.{}.mlp.{}_proj", i / 2, if i % 2 == 0 { "up" } else { "down" }))).collect();
+        assert!(!targets.is_empty(), "the routed MoE toy has a Linear widening node");
+        let named: Vec<(usize, String)> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.node, format!("model.embed_proj.{i}")))
+            .collect();
         let refs: Vec<(usize, &str)> = named.iter().map(|(n, m)| (*n, m.as_str())).collect();
         let cfg = Config { rank: 4, alpha: 8.0, lr: 0.05, ..Config::default() };
         let mut trainer = Trainer::new(&g, &refs, cfg).unwrap();
@@ -386,7 +850,7 @@ mod tests {
         let losses = trainer.train(&g, std::slice::from_ref(&ex), 12, &device).unwrap();
         assert!(losses.iter().all(|l| l.is_finite()), "{losses:?}");
         assert!(losses.last() < losses.first(), "loss falls on one repeated example: {losses:?}");
-        let dir = std::env::temp_dir().join(format!("mummu-finetune-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mummu-finetune-peft-{}", std::process::id()));
         trainer.export(&dir).unwrap();
         let adapter = Adapter::open(&dir).unwrap();
         assert_eq!(adapter.deltas.len(), targets.len());
@@ -402,10 +866,176 @@ mod tests {
     #[test]
     fn an_example_with_nothing_to_train_is_refused() {
         let device = crate::backend::cpu_device();
-        let g = Toy::plain().plain_dense().graph(&device.clone().autodiff());
+        let g = routed_moe_with_linear(&device);
         let t = linear_targets(&g)[0];
-        let mut trainer = Trainer::new(&g, &[(t.node, "model.layers.0.mlp.up_proj")], Config::default()).unwrap();
+        let mut trainer = Trainer::new(&g, &[(t.node, "model.embed_proj.0")], Config::default()).unwrap();
         let err = trainer.step(&g, &Example { ids: vec![1, 2], train_from: 2 }, &device).unwrap_err();
         assert!(err.contains("trains on nothing"), "{err}");
+    }
+
+    #[test]
+    fn on_device_finetune_exports_verified_v2_mummu_capsule_and_mounts_overlay() {
+        let device = crate::backend::cpu_device();
+        let g = routed_moe_with_linear(&device);
+        let targets = linear_targets(&g);
+        assert!(!targets.is_empty());
+        let t = targets[0];
+
+        let train_cfg = Config { rank: 4, alpha: 8.0, lr: 0.05, ..Config::default() };
+        let mut trainer = Trainer::new(&g, &[(t.node, "model.embed_proj.0")], train_cfg).unwrap();
+        let ex = Example { ids: vec![1, 2, 3, 4, 5, 6, 7, 8], train_from: 4 };
+        let losses = trainer.train(&g, std::slice::from_ref(&ex), 8, &device).unwrap();
+        assert!(losses.last() < losses.first(), "loss should decrease: {losses:?}");
+        assert_eq!(trainer.step_count(), 8);
+
+        let dir = std::env::temp_dir().join(format!("mummu-finetune-capsule-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a minimal resident base `.mummu` v2 file whose `SubMoE` matches the target.
+        let base_path = dir.join("base.mummu");
+        let probe_id = canonical_v1_id();
+        let mut base_writer = MummuWriter::new();
+        let h_e0 = base_writer.push_blob(vec![0x42; 4096], true);
+        let h_anchor = base_writer.push_blob(vec![0x11; 64], false);
+        base_writer
+            .write_to(&base_path, |at| {
+                let mut tiers = BTreeMap::new();
+                tiers.insert(Precision::F32, at(h_e0));
+                let sub = SubMoE {
+                    id: "moe_block_0".into(),
+                    in_dim: t.input,
+                    out_dim: t.output,
+                    route_rate: RouteRate::Token,
+                    op_graph: vec![
+                        Op::Linear { in_dim: t.input, out_dim: t.output, bias: false },
+                        Op::Activation { name: ActivationKind::Silu },
+                    ],
+                    router: RouterSpec::Linear {
+                        in_dim: t.input,
+                        expert_count: 1,
+                        selection_only: true,
+                    },
+                    state_spec: StateSpec::Stateless,
+                    blocks: vec![AdaptiveBlock {
+                        start_layer: 0,
+                        end_layer: 1,
+                        router_tensor: "r0".into(),
+                    }],
+                    expert_widths: vec![vec![ExpertWidth::new(4).unwrap()]],
+                    expert_tensors: vec![vec![vec!["base_e0".into()]]],
+                    alignment_anchor: AlignmentAnchor {
+                        probe_set_id: probe_id,
+                        basis_dim: 16,
+                        basis_span: at(h_anchor),
+                    },
+                    curve: CurveSection {
+                        family: CurveFamily::CubicHermite,
+                        tangent_dim: 8,
+                        hierarchy: vec![CurveMissEntry {
+                            expert_id: 0,
+                            worst_miss: 0.05,
+                            unit_count: 4,
+                            native_bytes: 4096,
+                            tangent_summary: vec![0.1; 8],
+                        }],
+                        adjust_levels: vec![AdjustLevel { miss_threshold: 0.0, deltas: Vec::new() }],
+                        coupling_hints: vec![CouplingHint {
+                            from_sub_moe: "attn_0".into(),
+                            to_sub_moe: "moe_block_0".into(),
+                            strength: 0.5,
+                        }],
+                    },
+                };
+                Manifest {
+                    version: FORMAT_VERSION,
+                    model_name: "toy-base".into(),
+                    topology: GraphTopology {
+                        execution_order: vec!["moe_block_0".into()],
+                        sub_moes: vec![sub],
+                        norm_tensors: Vec::new(),
+                        tokenizer: TokenizerBlock {
+                            tokenizer_json: "{}".into(),
+                            bos_id: Some(1),
+                            eos_ids: vec![2],
+                            chat_template: None,
+                        },
+                    },
+                    tensors: vec![TensorEntry {
+                        name: "base_e0".into(),
+                        role: TensorRole::ExpertWeight,
+                        shape: vec![t.output, t.input],
+                        source_native: Precision::F32,
+                        tiers,
+                    }],
+                    capsules: Vec::new(),
+                    overlays: Vec::new(),
+                }
+            })
+            .unwrap();
+
+        let base = MummuFile::open(&base_path).unwrap();
+        let sub = &base.manifest().topology.sub_moes[0];
+        let cap_cfg = CapsuleFineTuneConfig::from_sub_moe("personal-format-v1", sub, &base).unwrap();
+        let cap_path = dir.join("personal.capsule.mummu");
+
+        let exported = export_mummu_capsule(&trainer, &cap_cfg, &cap_path).unwrap();
+        assert!(exported.delta_l2_norm > 0.0, "learned adaptation must be non-zero");
+        assert_eq!(exported.bridge, Bridge::Identity);
+        assert_ne!(exported.content_id, [0u8; 32]);
+        assert_eq!(exported.header.payload_offset % PAGE_ALIGN, 0);
+
+        // Round-trip through `MummuFile::open` and verify SHA-256, 4 KiB alignment, Bridge,
+        // N-D prototype, CurveSection, and exact tensor payload bytes.
+        let opened = MummuFile::open(&cap_path).unwrap();
+        opened.verify_checksum().expect("capsule SHA-256 must verify");
+        assert_eq!(opened.header().content_id, exported.header.content_id);
+        assert_eq!(opened.header().payload_offset % PAGE_ALIGN, 0);
+
+        let cap_manifest = &opened.manifest().capsules[0];
+        assert_eq!(cap_manifest.content_id, exported.content_id);
+        cap_manifest.curve.validate().expect("required CurveSection must validate");
+        assert_eq!(cap_manifest.prototypes.len(), 1);
+        let proto = &cap_manifest.prototypes[0];
+        assert_eq!(proto.direction.len(), t.input);
+        let dir_norm: f32 = proto.direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((dir_norm - 1.0).abs() < 1e-4, "prototype direction must be unit-normalized: {dir_norm}");
+        assert!((0.0..=1.0).contains(&proto.concentration), "concentration in [0, 1]: {}", proto.concentration);
+
+        assert_eq!(opened.manifest().overlays.len(), 1);
+        assert_eq!(opened.manifest().overlays[0].bridge, Bridge::Identity);
+        assert_eq!(opened.manifest().overlays[0].capsule_id, exported.content_id);
+
+        // Every stored delta tensor is 4 KiB-aligned and decodes back to the exact trained weights.
+        for entry in &opened.manifest().tensors {
+            let span = entry.tiers[&Precision::F32];
+            let abs_off = opened.header().payload_offset + span.offset;
+            assert_eq!(abs_off % PAGE_ALIGN, 0, "tensor {} must be 4 KiB page-aligned", entry.name);
+        }
+        let trained = &trainer.deltas()[0];
+        let b_bytes = opened
+            .tensor_bytes("base_model.model.model.embed_proj.0.lora_B.weight", Precision::F32)
+            .unwrap()
+            .to_vec();
+        let b_vals: Vec<f32> = b_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(b_vals, trained.b);
+        assert!(b_vals.iter().any(|&v| v.abs() > 1e-6), "lora_B must carry non-zero learned weights");
+
+        // Hot-mount onto `OverlaySession` with first-class `Bridge::Identity` and verify resolution.
+        let mut session = OverlaySession::new(base);
+        session
+            .mount_overlay(opened, "moe_block_0", OverlayMode::Add, Bridge::Identity)
+            .expect("capsule must hot-mount cleanly onto OverlaySession");
+        assert_eq!(session.mounts().len(), 1);
+        let resolved = session
+            .resolve_tensor_bytes("base_model.model.model.embed_proj.0.lora_B.weight", Precision::F32)
+            .unwrap();
+        assert_eq!(resolved, b_bytes.as_slice());
+        assert!(session.unmount(&exported.content_id));
+        assert!(session.mounts().is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

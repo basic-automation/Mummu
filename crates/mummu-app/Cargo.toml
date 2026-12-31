@@ -15,7 +15,7 @@ repository.workspace = true
 # direct-SPIR-V configuration is the right one. (The Docker image had to
 # drop both because mesa's dzn — the only Vulkan reaching a WSL2 container —
 # breaks under them. Running natively is precisely what buys them back.)
-default = ["fusion", "vulkan-spirv"]
+default = ["fusion", "vulkan-spirv", "cuda"]
 fusion = ["mummu-serve/fusion"]
 vulkan-spirv = ["mummu-serve/vulkan-spirv"]
 # CUDA backend, still runtime-selected with MUMMU_BACKEND=cuda.
@@ -25,6 +25,7 @@ cuda = ["mummu-serve/cuda"]
 # `default-features = false` so this crate's own feature set (above) is what
 # decides the backend build, rather than two default sets fighting.
 mummu-serve = { path = "../mummu-serve", default-features = false }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 # `tray-icon` is the only non-default feature: the tray menu is built in
 # `setup`. Everything else the shell needs (window creation, run events) is

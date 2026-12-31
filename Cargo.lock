@@ -5482,6 +5482,7 @@ name = "mummu-app"
 version = "0.10.0"
 dependencies = [
  "mummu-serve",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
@@ -5541,6 +5542,7 @@ dependencies = [
  "http-body",
  "libc",
  "mummu",
+ "mummu-format",
  "mummu-num",
  "rayon",
  "serde",
@@ -5549,6 +5551,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-tungstenite",
+ "tower",
 ]
 
 [[package]]
