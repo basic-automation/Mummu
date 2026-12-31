@@ -1432,7 +1432,6 @@ impl Graph {
                         // The position only checks the cache's length, so it
                         // is read (from the host copy where there is one)
                         // under debug assertions alone.
-                        #[cfg(debug_assertions)]
                         let pos = step_positions(_host, _positions);
                         per_slot(arg(0), |s, xs| {
                             let NodeState::Kv(kv) = st.slot_state(*state, s) else { unreachable!("per-slot KV") };
