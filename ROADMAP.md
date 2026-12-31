@@ -86,7 +86,7 @@
 
 ## Phase 8D: Runtime Pillar & Cross-Device Empirical Benchmarks
 
-- [ ] **Exp 8.12 — Desktop GPU/CPU speed, Mode A/B split, self-drafting & elastic yield (`deepthought`):** Measure hardware break-even $S_{\min}$ (grouped ragged GPU/CPU kernels vs. dense), Mode A vs. Mode B split-35B decode & `ubatch >= 32` prefill tok/s, self-drafting via $\mathcal{H}$ (15–25% subset at 0 extra VRAM; LFM2 code speedup & 35B 3-token verify $\le 1.3$ steps), sub-second consumer yield + elastic recovery under synthetic VRAM/CPU contention, and cross-base Procrustes/low-rank `Bridge` capsule accuracy.
+- [x] **Exp 8.12 — Desktop GPU/CPU speed, Mode A/B split, self-drafting & elastic yield (`deepthought`):** Measure hardware break-even $S_{\min}$ (grouped ragged GPU/CPU kernels vs. dense), Mode A vs. Mode B split-35B decode & `ubatch >= 32` prefill tok/s, self-drafting via $\mathcal{H}$ (15–25% subset at 0 extra VRAM; LFM2 code speedup & 35B 3-token verify $\le 1.3$ steps), sub-second consumer yield + elastic recovery under synthetic VRAM/CPU contention, and cross-base Procrustes/low-rank `Bridge` capsule accuracy.
 - [ ] **Exp 8.13 — Apple Silicon Mac (CPU NEON + Metal GPU):** Measure ARM NEON (`dotprod`/`i8mm`) & Metal GPU ragged expert decode/prefill tok/s, `KnownTuneBundle` cross-machine transfer, and Kokoro TTS speed on Apple Silicon.
 - [ ] **Exp 8.14 — Android Pixel 10a (CPU NEON + Mali Vulkan GPU):** Rehearse under PC `MemoryMax` first, then measure phone free RAM/storage read speed, universal bottom-up boot time from all-off, zero-OOM bounded idle tuning, converted LM decode/prefill vs. `llama.cpp`, and converted Kokoro RTF/RAM/size vs. ONNX Runtime.
 
