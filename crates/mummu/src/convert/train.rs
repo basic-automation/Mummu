@@ -594,3 +594,563 @@ pub fn ffn_gap(m: &Teacher, moe: &Moe, ids: &[i32]) -> Vec<f32> {
     let _ = m.body(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device), &mut gap);
     gap.out
 }
+
+
+// ============================================================================
+// Mummu v2 — AESB Stage 3A: adaptive `expert_route_block` boundary discovery
+// & ridge router fit.
+//
+// Partition {0, ..., L-1} into contiguous routed blocks B_0, ..., B_{M-1}.
+// A block starting at l_0 keeps absorbing layer l > l_0 while a closed-form
+// ridge router fitted on the block-entry states x̂_{l_0,s} (fit stream),
+// predicting layer l's centered log L2 expert output norms, captures almost
+// as much expert importance on the validation stream V as a local router
+// fitted on x̂_{l,s} itself: the capture gap (local minus block-entry, mean
+// per-token top-k share of expert output norm on V) stays at or below
+// epsilon_block. The first layer whose gap exceeds epsilon_block closes the
+// block and starts the next one. Each block's final router R_m in R^{E x d}
+// is then refit by pooled ridge regression over every layer in B_m (entry
+// states repeated per layer), warm-started from the Stage 2B prototypes
+// r_{m,e}: for a closed-form ridge the warm start is the prior mean, i.e.
+// the penalty is lambda * ||R_m - R_0||_F^2 with R_0's rows r_{m,e}, giving
+// R_m^T = (X^T X + lambda I)^{-1} (X^T Y + lambda R_0^T).
+// ============================================================================
+
+use faer::linalg::solvers::Solve as _;
+use faer::{Mat, Side};
+
+/// Configuration for Stage 3A adaptive `expert_route_block` discovery.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteBlockConfig {
+    /// Capture-gap threshold epsilon_block: layer `l` joins the open block
+    /// while its validation capture gap does not exceed this fraction.
+    pub epsilon_block: f64,
+    /// Experts the router picks per token when measuring importance capture.
+    pub top_k: usize,
+    /// Ridge penalty lambda in the normal equations. Entry states are unit
+    /// rows, so the Gram trace is the fit-token count and the effective
+    /// shrinkage is roughly `ridge_lambda / fit_tokens`. Floored at `1e-8`
+    /// so the Cholesky factor always exists.
+    pub ridge_lambda: f64,
+}
+
+impl Default for RouteBlockConfig {
+    fn default() -> Self {
+        Self { epsilon_block: 0.01, top_k: 2, ridge_lambda: 1.0 }
+    }
+}
+
+/// One layer's Stage 3A inputs: entry states and per-expert output norms on
+/// the fit stream and on the held-out validation stream V. Token `s` is the
+/// same token at every layer (aligned streams), and every layer shares the
+/// fit/held token counts, the expert count `E`, and the hidden dim `d`.
+#[derive(Debug, Clone)]
+pub struct RouteBlockLayer {
+    pub layer: usize,
+    /// Normalized entry states x̂_{l,s} on the fit stream, `[fit_tokens, d]`
+    /// (re-normalized defensively, so raw `x` is also accepted).
+    pub fit_x_hat: Vec<f32>,
+    /// Normalized entry states x̂_{l,s} on V, `[held_tokens, d]`.
+    pub held_x_hat: Vec<f32>,
+    /// L2 expert output norms ||y_{l,e,s}||_2 on the fit stream,
+    /// `[fit_tokens, E]`. Zero for a width-0 expert at this layer.
+    pub fit_expert_norms: Vec<f32>,
+    /// L2 expert output norms on V, `[held_tokens, E]`; these are the
+    /// importance weights the capture gap is measured against.
+    pub held_expert_norms: Vec<f32>,
+}
+
+/// One discovered routed block B_m = `[start_layer, end_layer)` with its
+/// final pooled ridge router.
+#[derive(Debug, Clone)]
+pub struct ExpertRouteBlock {
+    pub start_layer: usize,
+    /// Exclusive, matching `mummu_format::AdaptiveBlock::end_layer`.
+    pub end_layer: usize,
+    /// Final router R_m in R^{E x d}, row-major `[E, d]`: row `e` scores
+    /// expert `e` as `R_m[e] . x̂_{start_layer,s}` for every layer in B_m.
+    pub router: Vec<f32>,
+    /// Mean validation capture gap of the *final* pooled router over the
+    /// layers of B_m, against each layer's local router. This can exceed
+    /// `epsilon_block` even though every per-layer probe passed: the pooled
+    /// fit is one compromise router, the probes were per-layer fits.
+    pub held_capture_gap: f64,
+}
+
+impl ExpertRouteBlock {
+    /// Router row `r_e` for expert `e`.
+    #[must_use]
+    pub fn router_row(&self, expert: usize, hidden_dim: usize) -> &[f32] {
+        &self.router[expert * hidden_dim..(expert + 1) * hidden_dim]
+    }
+}
+
+/// The Stage 3A partition of `{0, ..., L-1}` into contiguous routed blocks.
+#[derive(Debug, Clone)]
+pub struct RouteBlockPartition {
+    pub blocks: Vec<ExpertRouteBlock>,
+    pub num_experts: usize,
+    pub hidden_dim: usize,
+    /// Per layer, the probe gap that decided its placement: for a layer kept
+    /// in a block, its gap against that block's entry; for a layer that
+    /// opened a new block, the (exceeding) gap against the previous block's
+    /// entry. `probe_gaps[0]` is 0.
+    pub probe_gaps: Vec<f64>,
+}
+
+impl RouteBlockPartition {
+    /// Index `m` of the block containing `layer`, if any.
+    #[must_use]
+    pub fn block_of(&self, layer: usize) -> Option<usize> {
+        self.blocks.iter().position(|b| (b.start_layer..b.end_layer).contains(&layer))
+    }
+
+    /// Start layer of every block, in order (the `expert_route_block`
+    /// schedule's boundaries; block lengths may all differ).
+    #[must_use]
+    pub fn boundaries(&self) -> Vec<usize> {
+        self.blocks.iter().map(|b| b.start_layer).collect()
+    }
+}
+
+/// Centered log L2 expert output norms: per token, `log max(||y_e||, 1e-6)`
+/// minus its mean over experts, `[tokens, E]` in f64. The `1e-6` floor
+/// matches [`fit_router`]'s clamp; a width-0 expert (norm 0) gets a strongly
+/// negative target, teaching the router to avoid it at that layer.
+/// Non-finite or negative norms are treated as 0.
+#[must_use]
+pub fn centered_log_expert_norms(expert_norms: &[f32], tokens: usize, num_experts: usize) -> Vec<f64> {
+    assert_eq!(expert_norms.len(), tokens * num_experts, "expert_norms must be [tokens, E]");
+    let mut out = vec![0.0f64; tokens * num_experts];
+    for s in 0..tokens {
+        let row = &expert_norms[s * num_experts..(s + 1) * num_experts];
+        let dst = &mut out[s * num_experts..(s + 1) * num_experts];
+        let mut mean = 0.0f64;
+        for (o, &n) in dst.iter_mut().zip(row) {
+            let n = if n.is_finite() && n > 0.0 { f64::from(n) } else { 0.0 };
+            *o = n.max(1e-6).ln();
+            mean += *o;
+        }
+        if num_experts > 0 {
+            mean /= num_experts as f64;
+            for o in dst.iter_mut() {
+                *o -= mean;
+            }
+        }
+    }
+    out
+}
+
+/// Mean per-token importance capture of `router` on held-out tokens: the
+/// share of total expert output norm sitting in the router's top-`top_k`
+/// experts (scores `R[e] . x̂_s`, ties broken by expert index), averaged
+/// over tokens with positive total norm. Returns 0 if no such token exists.
+#[must_use]
+pub fn importance_capture(router: &[f32], x_hat: &[f32], expert_norms: &[f32], tokens: usize, num_experts: usize, hidden_dim: usize, top_k: usize) -> f64 {
+    assert_eq!(router.len(), num_experts * hidden_dim, "router must be [E, d]");
+    assert_eq!(x_hat.len(), tokens * hidden_dim, "x_hat must be [tokens, d]");
+    assert_eq!(expert_norms.len(), tokens * num_experts, "expert_norms must be [tokens, E]");
+    let k = top_k.clamp(1, num_experts.max(1));
+    let x = super::trace::normalize_rows(x_hat, hidden_dim);
+    let (mut sum, mut counted) = (0.0f64, 0usize);
+    let mut order: Vec<usize> = (0..num_experts).collect();
+    let mut scores = vec![0.0f64; num_experts];
+    for s in 0..tokens {
+        let norms = &expert_norms[s * num_experts..(s + 1) * num_experts];
+        let weight = |e: usize| if norms[e].is_finite() && norms[e] > 0.0 { f64::from(norms[e]) } else { 0.0 };
+        let total: f64 = (0..num_experts).map(&weight).sum();
+        if total <= 0.0 {
+            continue;
+        }
+        let xs = &x[s * hidden_dim..(s + 1) * hidden_dim];
+        for (e, score) in scores.iter_mut().enumerate() {
+            let r = &router[e * hidden_dim..(e + 1) * hidden_dim];
+            *score = r.iter().zip(xs).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+        }
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+        sum += order[..k].iter().map(|&e| weight(e)).sum::<f64>() / total;
+        counted += 1;
+    }
+    if counted == 0 { 0.0 } else { sum / counted as f64 }
+}
+
+/// Gram matrix `X^T X` (`[d, d]` row-major, f64) of unit rows `x` `[tokens, d]`.
+fn gram(x: &[f32], tokens: usize, hidden_dim: usize) -> Vec<f64> {
+    let mut g = vec![0.0f64; hidden_dim * hidden_dim];
+    for s in 0..tokens {
+        let row = &x[s * hidden_dim..(s + 1) * hidden_dim];
+        for i in 0..hidden_dim {
+            let xi = f64::from(row[i]);
+            if xi == 0.0 {
+                continue;
+            }
+            for j in i..hidden_dim {
+                g[i * hidden_dim + j] += xi * f64::from(row[j]);
+            }
+        }
+    }
+    for i in 0..hidden_dim {
+        for j in i + 1..hidden_dim {
+            g[j * hidden_dim + i] = g[i * hidden_dim + j];
+        }
+    }
+    g
+}
+
+/// Cross matrix `X^T Y` (`[d, E]` row-major, f64): `x` is `[tokens, d]`,
+/// `y` is centered log norms `[tokens, E]`.
+fn cross(x: &[f32], y: &[f64], tokens: usize, hidden_dim: usize, num_experts: usize) -> Vec<f64> {
+    let mut c = vec![0.0f64; hidden_dim * num_experts];
+    for s in 0..tokens {
+        let xr = &x[s * hidden_dim..(s + 1) * hidden_dim];
+        let yr = &y[s * num_experts..(s + 1) * num_experts];
+        for i in 0..hidden_dim {
+            let xi = f64::from(xr[i]);
+            if xi == 0.0 {
+                continue;
+            }
+            for (dst, &yv) in c[i * num_experts..(i + 1) * num_experts].iter_mut().zip(yr) {
+                *dst += xi * yv;
+            }
+        }
+    }
+    c
+}
+
+/// Right-hand side `X^T Y + lambda * R_0^T` as a `faer` matrix `[d, E]`;
+/// `warm_start` rows are the prototypes `r_e` (`[E, d]`), absent = shrink to 0.
+fn ridge_rhs(cross: &[f64], hidden_dim: usize, num_experts: usize, lambda: f64, warm_start: Option<&[f32]>) -> Mat<f64> {
+    Mat::<f64>::from_fn(hidden_dim, num_experts, |i, e| {
+        cross[i * num_experts + e] + warm_start.map_or(0.0, |r0| lambda * f64::from(r0[e * hidden_dim + i]))
+    })
+}
+
+/// Router `[E, d]` row-major from the solution `R^T` (`[d, E]`) of the
+/// normal equations.
+fn router_from_solution(sol: &Mat<f64>, hidden_dim: usize, num_experts: usize) -> Vec<f32> {
+    let mut router = vec![0.0f32; num_experts * hidden_dim];
+    for e in 0..num_experts {
+        for i in 0..hidden_dim {
+            router[e * hidden_dim + i] = sol[(i, e)] as f32;
+        }
+    }
+    router
+}
+
+/// Closed-form ridge router from sufficient statistics: solves
+/// `(gram + lambda I) R^T = cross + lambda R_0^T` by `faer` Cholesky.
+/// `gram` is `[d, d]`, `cross` is `[d, E]`, both row-major f64; the result
+/// is `R` as `[E, d]` f32.
+fn ridge_from_stats(gram: &[f64], cross: &[f64], hidden_dim: usize, num_experts: usize, lambda: f64, warm_start: Option<&[f32]>) -> Vec<f32> {
+    let lambda = lambda.max(1e-8);
+    let a = Mat::<f64>::from_fn(hidden_dim, hidden_dim, |i, j| gram[i * hidden_dim + j] + if i == j { lambda } else { 0.0 });
+    let chol = a.llt(Side::Lower).expect("ridge Gram + lambda I is SPD");
+    router_from_solution(&chol.solve(&ridge_rhs(cross, hidden_dim, num_experts, lambda, warm_start)), hidden_dim, num_experts)
+}
+
+/// Fit one closed-form ridge router `R in R^{E x d}` on entry states `x_hat`
+/// `[tokens, d]` predicting centered log L2 expert output norms derived from
+/// `expert_norms` `[tokens, E]`, warm-started from prototypes `r_e`
+/// (`warm_start`, `[E, d]`) as the ridge prior mean. This is the per-layer
+/// probe fit and the local-router fit of Stage 3A; the pooled final refit
+/// goes through [`discover_expert_route_blocks`].
+///
+/// # Panics
+/// On shape mismatches between the slices and the given dimensions.
+#[must_use]
+pub fn fit_ridge_router(
+    x_hat: &[f32], expert_norms: &[f32], tokens: usize, num_experts: usize, hidden_dim: usize, ridge_lambda: f64, warm_start: Option<&[f32]>,
+) -> Vec<f32> {
+    assert_eq!(x_hat.len(), tokens * hidden_dim, "x_hat must be [tokens, d]");
+    if let Some(r0) = warm_start {
+        assert_eq!(r0.len(), num_experts * hidden_dim, "warm_start must be [E, d]");
+    }
+    let x = super::trace::normalize_rows(x_hat, hidden_dim);
+    let y = centered_log_expert_norms(expert_norms, tokens, num_experts);
+    ridge_from_stats(&gram(&x, tokens, hidden_dim), &cross(&x, &y, tokens, hidden_dim, num_experts), hidden_dim, num_experts, ridge_lambda, warm_start)
+}
+
+/// Discover the adaptive `expert_route_block` partition of `layers`
+/// (`layers[l].layer == l`, contiguous `0..L-1`) and fit each block's final
+/// router, per the Stage 3A walk described at the top of this section.
+///
+/// `warm_start`, when given, holds one prototype set `r_{l_0,e}` per
+/// candidate entry layer (`[E, d]` each, empty entry = none for that entry);
+/// the set indexed by a discovered block's start layer warm-starts that
+/// block's final refit. Stage 2B's per-block prototypes expand to this by
+/// indexing each layer with its Stage 2B block's prototypes.
+///
+/// Cost is one `d x d` Cholesky per layer (local routers) plus one per
+/// discovered block (probe factor, reused across the block's probes, and
+/// the pooled refit): conversion-time work, `O(L d^3)` worst case.
+///
+/// # Panics
+/// On a negative or non-finite `epsilon_block`, `top_k == 0`, non-contiguous
+/// layer indices, empty fit/held streams, or shape mismatches.
+#[must_use]
+pub fn discover_expert_route_blocks(
+    layers: &[RouteBlockLayer], num_experts: usize, hidden_dim: usize, warm_start: Option<&[Vec<f32>]>, cfg: RouteBlockConfig,
+) -> RouteBlockPartition {
+    assert!(cfg.epsilon_block.is_finite() && cfg.epsilon_block >= 0.0, "epsilon_block must be finite and >= 0");
+    assert!(cfg.top_k >= 1, "top_k must be >= 1");
+    assert!(num_experts >= 1 && hidden_dim >= 1, "E and d must be >= 1");
+    if layers.is_empty() {
+        return RouteBlockPartition { blocks: Vec::new(), num_experts, hidden_dim, probe_gaps: Vec::new() };
+    }
+    if let Some(w) = warm_start {
+        assert_eq!(w.len(), layers.len(), "warm_start is indexed by candidate entry layer");
+        for r0 in w {
+            assert!(r0.is_empty() || r0.len() == num_experts * hidden_dim, "warm_start entry must be empty or [E, d]");
+        }
+    }
+    let fit_tokens = layers[0].fit_x_hat.len() / hidden_dim;
+    let held_tokens = layers[0].held_x_hat.len() / hidden_dim;
+    assert!(fit_tokens > 0 && held_tokens > 0, "fit stream and validation stream V must both be non-empty");
+    // Normalized states and centered targets, once per layer.
+    let mut fit_x: Vec<Vec<f32>> = Vec::with_capacity(layers.len());
+    let mut held_x: Vec<Vec<f32>> = Vec::with_capacity(layers.len());
+    let mut fit_y: Vec<Vec<f64>> = Vec::with_capacity(layers.len());
+    for (l, layer) in layers.iter().enumerate() {
+        assert_eq!(layer.layer, l, "layers must be contiguous 0..L-1 in order");
+        assert_eq!(layer.fit_x_hat.len(), fit_tokens * hidden_dim, "layer {l} fit_x_hat must be [fit_tokens, d]");
+        assert_eq!(layer.held_x_hat.len(), held_tokens * hidden_dim, "layer {l} held_x_hat must be [held_tokens, d]");
+        assert_eq!(layer.fit_expert_norms.len(), fit_tokens * num_experts, "layer {l} fit_expert_norms must be [fit_tokens, E]");
+        assert_eq!(layer.held_expert_norms.len(), held_tokens * num_experts, "layer {l} held_expert_norms must be [held_tokens, E]");
+        fit_x.push(super::trace::normalize_rows(&layer.fit_x_hat, hidden_dim));
+        held_x.push(super::trace::normalize_rows(&layer.held_x_hat, hidden_dim));
+        fit_y.push(centered_log_expert_norms(&layer.fit_expert_norms, fit_tokens, num_experts));
+    }
+    // Local routers and their validation capture: the per-layer reference
+    // every block-entry probe is judged against.
+    let lambda = cfg.ridge_lambda.max(1e-8);
+    let local_capture: Vec<f64> = (0..layers.len())
+        .map(|l| {
+            let local_cross = cross(&fit_x[l], &fit_y[l], fit_tokens, hidden_dim, num_experts);
+            let local = ridge_from_stats(&gram(&fit_x[l], fit_tokens, hidden_dim), &local_cross, hidden_dim, num_experts, lambda, None);
+            importance_capture(&local, &held_x[l], &layers[l].held_expert_norms, held_tokens, num_experts, hidden_dim, cfg.top_k)
+        })
+        .collect();
+    let mut blocks: Vec<ExpertRouteBlock> = Vec::new();
+    let mut probe_gaps = vec![0.0f64; layers.len()];
+    let mut start = 0usize;
+    while start < layers.len() {
+        // Probe factor for this block entry, reused for every candidate
+        // layer: the Gram of x̂_{l_0} is shared, only X^T Y changes.
+        let entry_gram = gram(&fit_x[start], fit_tokens, hidden_dim);
+        let a = Mat::<f64>::from_fn(hidden_dim, hidden_dim, |i, j| entry_gram[i * hidden_dim + j] + if i == j { lambda } else { 0.0 });
+        let chol = a.llt(Side::Lower).expect("ridge Gram + lambda I is SPD");
+        let mut end = start + 1;
+        while end < layers.len() {
+            let probe_cross = cross(&fit_x[start], &fit_y[end], fit_tokens, hidden_dim, num_experts);
+            let probe = router_from_solution(&chol.solve(&ridge_rhs(&probe_cross, hidden_dim, num_experts, lambda, None)), hidden_dim, num_experts);
+            let capture = importance_capture(&probe, &held_x[start], &layers[end].held_expert_norms, held_tokens, num_experts, hidden_dim, cfg.top_k);
+            probe_gaps[end] = local_capture[end] - capture;
+            if probe_gaps[end] > cfg.epsilon_block {
+                break;
+            }
+            end += 1;
+        }
+        // Final refit: pooled ridge over all layers in B_m. The entry states
+        // repeat per layer, so the pooled Gram is |B_m| * entry Gram and the
+        // pooled cross sums each layer's X^T Y_l.
+        let mut pooled_cross = vec![0.0f64; hidden_dim * num_experts];
+        for l in start..end {
+            for (dst, src) in pooled_cross.iter_mut().zip(cross(&fit_x[start], &fit_y[l], fit_tokens, hidden_dim, num_experts)) {
+                *dst += src;
+            }
+        }
+        let pooled_gram: Vec<f64> = entry_gram.iter().map(|g| g * (end - start) as f64).collect();
+        let warm = warm_start.and_then(|w| w.get(start)).filter(|r0| !r0.is_empty()).map(Vec::as_slice);
+        let router = ridge_from_stats(&pooled_gram, &pooled_cross, hidden_dim, num_experts, lambda, warm);
+        let held_capture_gap = (start..end)
+            .map(|l| {
+                local_capture[l]
+                    - importance_capture(&router, &held_x[start], &layers[l].held_expert_norms, held_tokens, num_experts, hidden_dim, cfg.top_k)
+            })
+            .sum::<f64>()
+            / (end - start) as f64;
+        blocks.push(ExpertRouteBlock { start_layer: start, end_layer: end, router, held_capture_gap });
+        start = end;
+    }
+    RouteBlockPartition { blocks, num_experts, hidden_dim, probe_gaps }
+}
+
+
+#[cfg(test)]
+mod stage3a_tests {
+    use super::*;
+    use crate::convert::trace::normalize_rows;
+    use crate::convert::util::Rng;
+
+    fn rand_rows(rng: &mut Rng, tokens: usize, d: usize) -> Vec<f32> {
+        normalize_rows(&(0..tokens * d).map(|_| (rng.next() % 2000) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>(), d)
+    }
+
+    /// Expert norms `exp(scale * x . r_e)` for a fixed true router `r` `[E, d]`.
+    fn norms_of(x: &[f32], tokens: usize, r: &[f32], experts: usize, d: usize, scale: f32) -> Vec<f32> {
+        let mut out = vec![0.0f32; tokens * experts];
+        for s in 0..tokens {
+            for e in 0..experts {
+                let dot: f32 = (0..d).map(|i| x[s * d + i] * r[e * d + i]).sum();
+                out[s * experts + e] = (scale * dot).exp();
+            }
+        }
+        out
+    }
+
+    /// `regimes` groups of `per` identical layers; each regime has its own
+    /// entry states (fit and held drawn separately), so a router fitted on
+    /// one regime's entry state carries no information about another's norms.
+    fn regime_layers(regimes: usize, per: usize) -> (Vec<RouteBlockLayer>, usize, usize) {
+        let (d, experts, fit_tokens, held_tokens) = (8usize, 4usize, 64usize, 32usize);
+        let mut rng = Rng::new(7);
+        let r_true: Vec<f32> = (0..experts * d).map(|_| (rng.next() % 2000) as f32 / 1000.0 - 1.0).collect();
+        let mut layers = Vec::new();
+        for _regime in 0..regimes {
+            let fit_x = rand_rows(&mut rng, fit_tokens, d);
+            let held_x = rand_rows(&mut rng, held_tokens, d);
+            let fit_norms = norms_of(&fit_x, fit_tokens, &r_true, experts, d, 4.0);
+            let held_norms = norms_of(&held_x, held_tokens, &r_true, experts, d, 4.0);
+            for _ in 0..per {
+                layers.push(RouteBlockLayer {
+                    layer: layers.len(),
+                    fit_x_hat: fit_x.clone(),
+                    held_x_hat: held_x.clone(),
+                    fit_expert_norms: fit_norms.clone(),
+                    held_expert_norms: held_norms.clone(),
+                });
+            }
+        }
+        (layers, experts, d)
+    }
+
+    #[test]
+    fn identical_layers_form_one_block_with_zero_gaps() {
+        let (layers, experts, d) = regime_layers(1, 4);
+        let cfg = RouteBlockConfig { epsilon_block: 0.02, top_k: 1, ridge_lambda: 0.01 };
+        let part = discover_expert_route_blocks(&layers, experts, d, None, cfg);
+        assert_eq!(part.boundaries(), vec![0]);
+        assert_eq!((part.blocks[0].start_layer, part.blocks[0].end_layer), (0, 4));
+        assert_eq!(part.blocks[0].router.len(), experts * d);
+        assert!(part.probe_gaps.iter().all(|g| g.abs() < 1e-9), "gaps: {:?}", part.probe_gaps);
+        assert!(part.blocks[0].held_capture_gap.abs() < 0.01);
+        assert_eq!(part.block_of(3), Some(0));
+        assert_eq!(part.block_of(4), None);
+    }
+
+    #[test]
+    fn regime_change_closes_block_at_first_unpredictable_layer() {
+        let (layers, experts, d) = regime_layers(2, 3);
+        let cfg = RouteBlockConfig { epsilon_block: 0.02, top_k: 1, ridge_lambda: 0.01 };
+        let part = discover_expert_route_blocks(&layers, experts, d, None, cfg);
+        assert_eq!(part.boundaries(), vec![0, 3], "gaps: {:?}", part.probe_gaps);
+        assert_eq!((part.blocks[1].start_layer, part.blocks[1].end_layer), (3, 6));
+        // Within a regime the entry state is the local state: no gap. Across
+        // the regime change the entry state is independent of the norms, so
+        // capture falls to near chance against the local router.
+        for l in [1, 2, 4, 5] {
+            assert!(part.probe_gaps[l].abs() < 1e-9, "gap[{l}] = {}", part.probe_gaps[l]);
+        }
+        assert!(part.probe_gaps[3] > 0.1, "gap[3] = {}", part.probe_gaps[3]);
+        assert!(part.blocks.iter().all(|b| b.held_capture_gap.abs() < 0.01));
+    }
+
+    #[test]
+    fn huge_epsilon_keeps_one_block_and_warm_start_pulls_final_router() {
+        let (layers, experts, d) = regime_layers(2, 2);
+        let warm: Vec<Vec<f32>> = (0..layers.len()).map(|l| if l == 0 { vec![0.25f32; experts * d] } else { Vec::new() }).collect();
+        let cfg = RouteBlockConfig { epsilon_block: 10.0, top_k: 1, ridge_lambda: 1e12 };
+        let part = discover_expert_route_blocks(&layers, experts, d, Some(&warm), cfg);
+        assert_eq!(part.boundaries(), vec![0]);
+        // Lambda -> infinity: the pooled refit tends to the warm-start prior
+        // mean r_{0,e}, whatever the targets say.
+        assert!(part.blocks[0].router.iter().all(|v| (v - 0.25).abs() < 1e-5), "router: {:?}", part.blocks[0].router);
+    }
+
+    #[test]
+    fn ridge_router_recovers_true_router_and_shrinks_to_prior() {
+        let (d, experts, tokens) = (4usize, 3usize, 128usize);
+        let mut rng = Rng::new(11);
+        let x = rand_rows(&mut rng, tokens, d);
+        // Rows sum to the zero vector, so centered log norms are exactly x . r_e.
+        let r0 = [0.5f32, -0.25, 0.75, 0.0];
+        let r1 = [-0.5f32, 0.5, 0.25, -0.75];
+        let r2: Vec<f32> = r0.iter().zip(&r1).map(|(a, b)| -(a + b)).collect();
+        let r_true: Vec<f32> = r0.iter().chain(&r1).chain(&r2).copied().collect();
+        let norms = norms_of(&x, tokens, &r_true, experts, d, 1.0);
+        let fit = fit_ridge_router(&x, &norms, tokens, experts, d, 1e-10, None);
+        let worst = fit.iter().zip(&r_true).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "recovery error {worst}");
+        // No warm start and huge lambda: shrink to zero. With one: to r_e.
+        let zero = fit_ridge_router(&x, &norms, tokens, experts, d, 1e12, None);
+        assert!(zero.iter().all(|v| v.abs() < 1e-8));
+        let prior = vec![0.5f32; experts * d];
+        let pulled = fit_ridge_router(&x, &norms, tokens, experts, d, 1e12, Some(&prior));
+        assert!(pulled.iter().all(|v| (v - 0.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn pooled_refit_equals_ridge_on_stacked_layers() {
+        // Two layers sharing entry states but with different expert norms;
+        // one block (huge epsilon), so the final router is the pooled fit,
+        // which must equal a single ridge fit on the stacked dataset.
+        let (d, experts, tokens) = (6usize, 3usize, 48usize);
+        let mut rng = Rng::new(13);
+        let fit_x = rand_rows(&mut rng, tokens, d);
+        let held_x = rand_rows(&mut rng, 16, d);
+        let mk_r = |rng: &mut Rng| (0..experts * d).map(|_| (rng.next() % 2000) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>();
+        let (ra, rb) = (mk_r(&mut rng), mk_r(&mut rng));
+        let norms_a = norms_of(&fit_x, tokens, &ra, experts, d, 2.0);
+        let norms_b = norms_of(&fit_x, tokens, &rb, experts, d, 2.0);
+        let layer = |l: usize, fit_norms: Vec<f32>| RouteBlockLayer {
+            layer: l,
+            fit_x_hat: fit_x.clone(),
+            held_x_hat: held_x.clone(),
+            fit_expert_norms: fit_norms,
+            held_expert_norms: vec![1.0; 16 * experts],
+        };
+        let layers = vec![layer(0, norms_a.clone()), layer(1, norms_b.clone())];
+        let cfg = RouteBlockConfig { epsilon_block: 10.0, top_k: 1, ridge_lambda: 0.5 };
+        let part = discover_expert_route_blocks(&layers, experts, d, None, cfg);
+        assert_eq!(part.blocks.len(), 1);
+        let stacked_x: Vec<f32> = fit_x.iter().chain(&fit_x).copied().collect();
+        let stacked_norms: Vec<f32> = norms_a.iter().chain(&norms_b).copied().collect();
+        let stacked = fit_ridge_router(&stacked_x, &stacked_norms, 2 * tokens, experts, d, 0.5, None);
+        let worst = part.blocks[0].router.iter().zip(&stacked).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "pooled vs stacked diff {worst}");
+    }
+
+    #[test]
+    fn capture_and_centering_are_exact_on_known_values() {
+        // Router scores [1, 0, -1] on x = [1, 0]; norms [2, 1, 1].
+        let router = vec![1.0f32, 0.0, 0.0, 1.0, -1.0, 0.0];
+        let x = vec![1.0f32, 0.0];
+        let norms = vec![2.0f32, 1.0, 1.0];
+        assert!((importance_capture(&router, &x, &norms, 1, 3, 2, 1) - 0.5).abs() < 1e-12);
+        assert!((importance_capture(&router, &x, &norms, 1, 3, 2, 2) - 0.75).abs() < 1e-12);
+        // top_k >= E captures everything; zero-norm tokens are skipped.
+        assert!((importance_capture(&router, &x, &norms, 1, 3, 2, 9) - 1.0).abs() < 1e-12);
+        assert_eq!(importance_capture(&router, &x, &[0.0, 0.0, 0.0], 1, 3, 2, 1), 0.0);
+        let centered = centered_log_expert_norms(&[1.0, std::f32::consts::E, std::f32::consts::E * std::f32::consts::E], 1, 3);
+        for (got, want) in centered.iter().zip([-1.0, 0.0, 1.0]) {
+            assert!((got - want).abs() < 1e-5, "centered {centered:?}");
+        }
+        // Width-0 expert: floored log norm, strongly negative after centering.
+        let floored = centered_log_expert_norms(&[0.0, 1.0], 1, 2);
+        assert!(floored[0] < -6.9 && floored[1] > 6.9, "floored {floored:?}");
+    }
+
+    #[test]
+    fn empty_input_partitions_to_nothing() {
+        let part = discover_expert_route_blocks(&[], 4, 8, None, RouteBlockConfig::default());
+        assert!(part.blocks.is_empty() && part.probe_gaps.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "held_expert_norms")]
+    fn mismatched_shapes_panic() {
+        let (mut layers, experts, d) = regime_layers(1, 2);
+        layers[1].held_expert_norms.pop();
+        let _ = discover_expert_route_blocks(&layers, experts, d, None, RouteBlockConfig::default());
+    }
+}
