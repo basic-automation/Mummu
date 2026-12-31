@@ -3524,7 +3524,7 @@ pub(crate) fn experts_only_lock() -> std::sync::MutexGuard<'static, ()> {
     L.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn experts_only() -> bool {
+pub(crate) fn experts_only() -> bool {
     EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 

@@ -60,6 +60,7 @@ fn main() {
         return;
     }
     let mut model = mummu::init::tuning_first(|| Kokoro::load(Path::new(&a[1]), &device)).expect("load");
+    model.set_audio_cache(false); // this bench times synthesis, not replay
     if std::env::var_os("KOKORO_RAW").is_some() {
         model.set_post_processing(false);
     }
@@ -198,6 +199,7 @@ fn app(a: &[String], lines: &[Vec<u32>], speed: f32, device: &burn::tensor::Devi
         );
     };
     let mut model = Kokoro::load(Path::new(&a[1]), device).expect("load");
+    model.set_audio_cache(false); // this bench times synthesis, not replay
     let voice = read_voice(Path::new(&a[2])).expect("voice");
     at("loaded", model.is_tuned(), serde_json::Value::Null);
     let speak = |m: &Kokoro, what: &str| {

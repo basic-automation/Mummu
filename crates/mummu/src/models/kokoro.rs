@@ -13,9 +13,13 @@
 //! run, and are tuned, like any graph.
 //! What is here is what surrounds them: the inputs and their checks, the
 //! host's excitation between them, windows for streaming, the output stage,
-//! and the sample they are tuned on. Batch size is 1.
+//! the sample they are tuned on, and a bounded cache of finished audio, so a
+//! fixed phrase (a greeting, an announcement) is synthesized once and then
+//! replayed. Batch size is 1.
 
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use burn::tensor::{Device, Tensor, TensorData};
 
@@ -62,6 +66,7 @@ pub enum KokoroError {
 type Res<T> = Result<T, KokoroError>;
 
 /// One synthesis result.
+#[derive(Clone)]
 pub struct Speech {
     /// 24 kHz mono samples (`durations.sum() * 600`).
     pub pcm: Vec<f32>,
@@ -71,6 +76,86 @@ pub struct Speech {
 
 /// Context steps on each side of a [`Kokoro::synth_stream`] window.
 pub const STREAM_MARGIN: usize = 32;
+
+/// Most finished audio one model keeps for replay: at 24 kHz mono f32 this
+/// is about three minutes of phrases, and the least recently replayed go
+/// first. In memory only, on purpose: what was said is not written to disk,
+/// and a new model (or a restart) starts with an empty cache rather than
+/// audio another model's settings made.
+const AUDIO_CACHE_BYTES: usize = 16 << 20;
+
+/// Everything about one [`Kokoro::synth`] call that can change its audio,
+/// besides the model itself (the cache lives in one model, so a different
+/// model has a different cache) and its tuned settings (changing those
+/// clears the cache: [`Kokoro::poll_tune`], [`Kokoro::set_post_processing`]).
+/// The style row is kept whole, by bits, rather than hashed: a voice is
+/// 256 floats, and a collision would replay the wrong voice.
+#[derive(Clone, PartialEq)]
+struct PhraseKey {
+    ids: Vec<u32>,
+    style: Vec<u32>,
+    speed: u32,
+    noise_seed: Option<u64>,
+    post: bool,
+}
+
+impl PhraseKey {
+    fn bytes(&self) -> usize {
+        (self.ids.len() + self.style.len()) * 4
+    }
+}
+
+struct Phrase {
+    key: PhraseKey,
+    speech: Speech,
+}
+
+impl Phrase {
+    fn bytes(&self) -> usize {
+        self.key.bytes() + (self.speech.pcm.len() + self.speech.durations.len()) * 4
+    }
+}
+
+/// Finished phrases, least recently replayed first, bounded by bytes.
+struct PhraseCache {
+    cap: usize,
+    bytes: usize,
+    phrases: Vec<Phrase>,
+}
+
+impl PhraseCache {
+    fn new(cap: usize) -> Self {
+        Self { cap, bytes: 0, phrases: Vec::new() }
+    }
+
+    fn get(&mut self, key: &PhraseKey) -> Option<Speech> {
+        let at = self.phrases.iter().position(|p| &p.key == key)?;
+        let phrase = self.phrases.remove(at);
+        let speech = phrase.speech.clone();
+        self.phrases.push(phrase);
+        Some(speech)
+    }
+
+    fn put(&mut self, key: PhraseKey, speech: &Speech) {
+        if let Some(at) = self.phrases.iter().position(|p| p.key == key) {
+            self.bytes -= self.phrases.remove(at).bytes();
+        }
+        let phrase = Phrase { key, speech: speech.clone() };
+        if phrase.bytes() > self.cap {
+            return;
+        }
+        self.bytes += phrase.bytes();
+        self.phrases.push(phrase);
+        while self.bytes > self.cap {
+            self.bytes -= self.phrases.remove(0).bytes();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.phrases.clear();
+        self.bytes = 0;
+    }
+}
 
 /// A sentence through everything before the vocoder ([`Kokoro::prepare`]):
 /// hand it to [`Kokoro::vocode`]. Lets a caller overlap the next sentence's
@@ -123,6 +208,14 @@ pub struct Kokoro {
     path: std::path::PathBuf,
     /// When [`Self::poll_tune`] last looked for a quiet moment.
     looked: Option<std::time::Instant>,
+    /// Finished phrases for replay ([`Self::synth`]).
+    phrases: Mutex<PhraseCache>,
+    /// Replay finished phrases ([`Self::set_audio_cache`]).
+    audio_cache: bool,
+    /// A tune is running on this model: its sample sentences are synthesized
+    /// under settings that are still being chosen, so they neither replay
+    /// nor are kept.
+    tuning: AtomicBool,
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
@@ -220,6 +313,9 @@ impl Kokoro {
             tuned: crate::auto::Tuned::Done,
             path: pth.into(),
             looked: None,
+            phrases: Mutex::new(PhraseCache::new(AUDIO_CACHE_BYTES)),
+            audio_cache: true,
+            tuning: AtomicBool::new(true),
         };
         let cpu = crate::backend::is_flex(device);
         if cpu && !crate::auto::in_background() {
@@ -229,8 +325,9 @@ impl Kokoro {
             let mut tuner = Tuner::<_, 3>(&mut m);
             let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
             crate::auto::tune_one(tune)
-        };
-        m.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+        }.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input);
+        m.tuning.store(false, Ordering::Relaxed);
+        m.tuned = tuned?;
         if cpu && m.busy_picks() {
             m.tuned = crate::auto::Tuned::Deferred;
         }
@@ -262,12 +359,17 @@ impl Kokoro {
         let id = self.weights_id();
         if crate::auto::tune_ready(&id) {
             crate::auto::tune_seen(&id);
+            // The settings are about to change: audio the old ones made goes,
+            // and the tune's sample sentences neither replay nor are kept.
+            self.clear_audio_cache();
+            self.tuning.store(true, Ordering::Relaxed);
             let tuned = {
                 let mut tuner = Tuner::<_, 3>(self);
                 let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
                 crate::auto::tune_one(tune)
-            };
-            self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+            }.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input);
+            self.tuning.store(false, Ordering::Relaxed);
+            self.tuned = tuned?;
             if cpu && self.busy_picks() {
                 // Timed busy again: still to be gone over, in a quieter one.
                 self.tuned = crate::auto::Tuned::Deferred;
@@ -278,12 +380,16 @@ impl Kokoro {
             // A redo another copy of these weights landed is taken up even
             // though its landing was seen there.
             if cpu && !crate::auto::background_pending(&id) && crate::auto::tune_cached(&id) && !self.busy_picks() {
+                // The settings are about to change: as above.
+                self.clear_audio_cache();
+                self.tuning.store(true, Ordering::Relaxed);
                 let tuned = {
                     let mut tuner = Tuner::<_, 3>(self);
                     let tune = crate::auto::ToTune::sample(&mut tuner, cpu, true);
                     crate::auto::tune_one(tune)
-                };
-                self.tuned = tuned.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input)?;
+                }.map(crate::auto::TuneOutcome::into_sample).map_err(KokoroError::Input);
+                self.tuning.store(false, Ordering::Relaxed);
+                self.tuned = tuned?;
                 return Ok(self.tuned == crate::auto::Tuned::Done);
             }
             return Ok(false);
@@ -333,6 +439,13 @@ impl Kokoro {
     /// `noise_seed: None` turns the vocoder's excitation noise off (the parity
     /// configuration); `Some(seed)` matches upstream's noisy source.
     ///
+    /// A phrase this model has already finished under the same voice, speed,
+    /// seed and settings is replayed from its audio cache instead of being
+    /// synthesized again, so greetings and other fixed texts cost a copy.
+    /// The cache is bounded and least-recently-replayed phrases go first
+    /// ([`Self::set_audio_cache`] turns it off); [`Self::synth_timed`] and
+    /// [`Self::synth_stream`] always synthesize.
+    ///
     /// # Errors
     ///
     /// On a bad input size or a failed device readback.
@@ -343,8 +456,53 @@ impl Kokoro {
         speed: f32,
         noise_seed: Option<u64>,
     ) -> Res<Speech> {
-        self.synth_timed(ids, style, speed, noise_seed)
-            .map(|(s, _)| s)
+        // The diagnostic hooks change what a forward computes without
+        // changing any input here, so a phrase finished under one must not
+        // answer for the other: while either is on, nothing is replayed or
+        // kept. The same goes for a tune's sample sentences.
+        let caching = self.audio_cache
+            && !self.tuning.load(Ordering::Relaxed)
+            && !crate::nn::moe::experts_only()
+            && !crate::nn::refarith::enabled()
+            && !crate::nn::refarith::perturbation_active();
+        if !caching {
+            return self.synth_timed(ids, style, speed, noise_seed).map(|(s, _)| s);
+        }
+        let key = PhraseKey {
+            ids: ids.to_vec(),
+            style: style.iter().map(|v| v.to_bits()).collect(),
+            speed: speed.to_bits(),
+            noise_seed,
+            post: self.post,
+        };
+        if let Some(speech) = self.phrase_cache().get(&key) {
+            return Ok(speech);
+        }
+        let speech = self.synth_timed(ids, style, speed, noise_seed).map(|(s, _)| s)?;
+        self.phrase_cache().put(key, &speech);
+        Ok(speech)
+    }
+
+    fn phrase_cache(&self) -> std::sync::MutexGuard<'_, PhraseCache> {
+        self.phrases.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep finished phrases for replay, or not: turning it off also drops
+    /// what is kept. On by default. A benchmark that repeats a phrase to
+    /// time synthesis wants it off (or [`Self::synth_timed`], which never
+    /// replays).
+    pub fn set_audio_cache(&mut self, on: bool) {
+        self.audio_cache = on;
+        if !on {
+            self.clear_audio_cache();
+        }
+    }
+
+    /// Drop every finished phrase kept for replay. Changing the voice or
+    /// the speed needs no call: those are part of what a phrase is kept
+    /// under, so the old audio is simply not replayed for the new ones.
+    pub fn clear_audio_cache(&self) {
+        self.phrase_cache().clear();
     }
 
     fn up(&self, shape: [usize; 3], v: Vec<f32>) -> Tensor<3> {
@@ -497,8 +655,13 @@ impl Kokoro {
 impl Kokoro {
     /// Turn the output stage off (raw vocoder output, as the reference
     /// implementation produces it: what parity tests compare) or back on.
-    pub const fn set_post_processing(&mut self, on: bool) {
-        self.post = on;
+    /// A change drops the finished phrases kept for replay: they were made
+    /// under the other setting.
+    pub fn set_post_processing(&mut self, on: bool) {
+        if self.post != on {
+            self.post = on;
+            self.clear_audio_cache();
+        }
     }
 
     /// The output stage in use: loudness and limiter on every output (the
@@ -562,5 +725,67 @@ mod tests {
         assert_eq!(Kokoro::style_row(&v, 1)[0], 0.0);
         assert_eq!(Kokoro::style_row(&v, 2)[0], 1.0);
         assert_eq!(Kokoro::style_row(&v, 99)[0], 2.0);
+    }
+
+    fn phrase_key(ids: &[u32], style: &[f32], speed: f32, noise_seed: Option<u64>, post: bool) -> PhraseKey {
+        PhraseKey { ids: ids.to_vec(), style: style.iter().map(|v| v.to_bits()).collect(), speed: speed.to_bits(), noise_seed, post }
+    }
+
+    #[test]
+    fn a_repeated_phrase_replays_without_synthesis() {
+        let style = [0.5f32; STYLE_DIM];
+        let key = phrase_key(&[10, 20, 30], &style, 1.0, Some(7), true);
+        let mut cache = PhraseCache::new(AUDIO_CACHE_BYTES);
+        let mut syntheses = 0;
+        for _ in 0..3 {
+            if cache.get(&key).is_none() {
+                syntheses += 1;
+                cache.put(key.clone(), &Speech { pcm: vec![0.25; 600], durations: vec![1, 1, 1, 1, 1] });
+            }
+        }
+        assert_eq!(syntheses, 1, "the phrase is synthesized once, then replayed");
+        let replayed = cache.get(&key).expect("kept");
+        assert_eq!(replayed.pcm, vec![0.25; 600]);
+        assert_eq!(replayed.durations, vec![1, 1, 1, 1, 1]);
+        // Another voice, speed, seed or output setting is another phrase:
+        // none of them replays this audio.
+        let mut other_voice = style;
+        other_voice[0] = 0.75;
+        for other in [
+            phrase_key(&[10, 20, 30], &other_voice, 1.0, Some(7), true),
+            phrase_key(&[10, 20, 30], &style, 1.25, Some(7), true),
+            phrase_key(&[10, 20, 30], &style, 1.0, Some(8), true),
+            phrase_key(&[10, 20, 30], &style, 1.0, None, true),
+            phrase_key(&[10, 20, 30], &style, 1.0, Some(7), false),
+            phrase_key(&[10, 20], &style, 1.0, Some(7), true),
+        ] {
+            assert!(cache.get(&other).is_none(), "changed input must not replay");
+        }
+        cache.clear();
+        assert!(cache.get(&key).is_none(), "cleared, as when the settings change");
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn the_phrase_cache_is_bounded_and_keeps_the_recent() {
+        // Room for two phrases of 100 samples beside their keys, not three.
+        let speech = Speech { pcm: vec![0.0; 100], durations: vec![1] };
+        let key = |id: u32| phrase_key(&[id], &[0.0; 4], 1.0, None, true);
+        let one = Phrase { key: key(1), speech: speech.clone() }.bytes();
+        let mut cache = PhraseCache::new(one * 2);
+        cache.put(key(1), &speech);
+        cache.put(key(2), &speech);
+        assert!(cache.get(&key(1)).is_some(), "replayed, so it is the recent one");
+        cache.put(key(3), &speech);
+        assert!(cache.bytes <= one * 2, "never over its bound");
+        assert!(cache.get(&key(2)).is_none(), "the least recently replayed went first");
+        assert!(cache.get(&key(1)).is_some() && cache.get(&key(3)).is_some());
+        // Replacing a phrase does not count it twice, and one too large for
+        // the whole cache is not kept at the others' expense.
+        cache.put(key(3), &speech);
+        assert_eq!(cache.bytes, one * 2);
+        cache.put(key(4), &Speech { pcm: vec![0.0; 10_000], durations: vec![1] });
+        assert!(cache.get(&key(4)).is_none(), "oversize is not kept");
+        assert!(cache.get(&key(1)).is_some(), "and evicts nothing");
     }
 }
