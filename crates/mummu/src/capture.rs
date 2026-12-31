@@ -173,6 +173,159 @@ pub trait StaticState {
     fn move_slot(&mut self, from: usize, to: usize);
 }
 
+/// Logical execution target used to select a [`CaptureBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceTarget {
+    /// NVIDIA CUDA device.
+    Cuda,
+    /// Cross-vendor Vulkan (wgpu) device.
+    Vulkan,
+    /// Apple Metal (wgpu on macOS/iOS) device.
+    Metal,
+    /// AMD ROCm / HIP device.
+    Rocm,
+    /// Host CPU (`burn-flex`).
+    Cpu,
+}
+
+/// Device-agnostic recorded-step backend selected from the active device kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureBackend {
+    /// NVIDIA CUDA Graph capture and replay.
+    CudaGraph,
+    /// Pre-recorded Vulkan `VkCommandBuffer` replay.
+    VulkanCommandBuffer,
+    /// Apple Metal Indirect Command Buffer replay.
+    MetalIndirectCommandBuffer,
+    /// AMD ROCm HIP Graph capture and replay.
+    HipGraph,
+    /// Pre-planned static op tape on CPU (`burn-flex`).
+    CpuStaticOpTape,
+}
+
+impl CaptureBackend {
+    /// Auto-select the recorded-step backend for a live `burn::tensor::Device`.
+    #[must_use]
+    pub fn for_device(device: &Device) -> Self {
+        if crate::backend::is_flex(device) {
+            return Self::CpuStaticOpTape;
+        }
+        let dbg = format!("{device:?}");
+        if let Some(selected) = Self::from_device_debug_opt(&dbg, cfg!(target_vendor = "apple")) {
+            return selected;
+        }
+        match crate::backend::runtime_name(device) {
+            "cuda" => Self::CudaGraph,
+            "rocm" => Self::HipGraph,
+            "wgpu" => {
+                if cfg!(target_vendor = "apple") {
+                    Self::MetalIndirectCommandBuffer
+                } else {
+                    Self::VulkanCommandBuffer
+                }
+            }
+            _ => Self::CpuStaticOpTape,
+        }
+    }
+
+    /// Select the recorded-step backend for an explicit [`DeviceTarget`].
+    #[must_use]
+    pub const fn from_target(target: DeviceTarget) -> Self {
+        match target {
+            DeviceTarget::Cuda => Self::CudaGraph,
+            DeviceTarget::Vulkan => Self::VulkanCommandBuffer,
+            DeviceTarget::Metal => Self::MetalIndirectCommandBuffer,
+            DeviceTarget::Rocm => Self::HipGraph,
+            DeviceTarget::Cpu => Self::CpuStaticOpTape,
+        }
+    }
+
+    /// Classify a backend from a `Device`'s debug representation and platform.
+    #[must_use]
+    pub fn from_device_debug(debug_repr: &str, is_apple: bool) -> Self {
+        Self::from_device_debug_opt(debug_repr, is_apple).unwrap_or(Self::CpuStaticOpTape)
+    }
+
+    fn from_device_debug_opt(debug_repr: &str, is_apple: bool) -> Option<Self> {
+        let lower = debug_repr.to_ascii_lowercase();
+        if lower.contains("cuda") {
+            Some(Self::CudaGraph)
+        } else if lower.contains("rocm") || lower.contains("hip") {
+            Some(Self::HipGraph)
+        } else if lower.contains("metal") {
+            Some(Self::MetalIndirectCommandBuffer)
+        } else if lower.contains("vulkan") {
+            Some(Self::VulkanCommandBuffer)
+        } else if lower.contains("wgpu") {
+            Some(if is_apple {
+                Self::MetalIndirectCommandBuffer
+            } else {
+                Self::VulkanCommandBuffer
+            })
+        } else if lower.contains("cpu") || lower.contains("flex") {
+            Some(Self::CpuStaticOpTape)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this backend uses a hardware-recorded GPU command structure.
+    #[must_use]
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::CpuStaticOpTape)
+    }
+
+    /// Stable identifier for diagnostics and telemetry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CudaGraph => "cuda-graph",
+            Self::VulkanCommandBuffer => "vulkan-cmdbuf",
+            Self::MetalIndirectCommandBuffer => "metal-icb",
+            Self::HipGraph => "hip-graph",
+            Self::CpuStaticOpTape => "cpu-static-op-tape",
+        }
+    }
+}
+
+/// Outcome of executing a recorded step with OOM-safe fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReplayOutcome {
+    /// Executed via the recorded backend handle or static op tape.
+    Replayed,
+    /// Recording or replay hit an out-of-memory error and fell back to an
+    /// unrecorded execution after returning device pool memory.
+    FallbackUnrecorded,
+}
+
+/// Execute `recorded`; if it fails with an out-of-memory error
+/// ([`short_of_memory`]), return free device pool memory and execute
+/// `fallback` unrecorded instead.
+///
+/// Non-OOM errors are propagated unchanged so genuine logic or kernel errors
+/// are never masked.
+///
+/// # Errors
+///
+/// Returns the error from `recorded` when it is not an OOM failure, or the
+/// error from `fallback` if the unrecorded fallback also fails.
+pub fn oom_safe_replay<T>(
+    device: &Device,
+    recorded: impl FnOnce() -> Result<T, String>,
+    fallback: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, ReplayOutcome), String> {
+    match recorded() {
+        Ok(value) => Ok((value, ReplayOutcome::Replayed)),
+        Err(err) if short_of_memory(&err) => {
+            crate::onboard::place::note_did_not_fit();
+            crate::backend::return_memory(device);
+            let value = fallback()?;
+            Ok((value, ReplayOutcome::FallbackUnrecorded))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// How the decode steps after the prefill run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepMode {

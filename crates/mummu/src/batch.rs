@@ -123,6 +123,8 @@ pub struct Admission<'a> {
 
 struct Seq {
     id: SeqId,
+    /// Optional chat/conversation owner for multi-chat continuous batching.
+    chat_id: Option<u64>,
     picker: Picker,
     constraint: Option<Box<dyn Constraint>>,
     /// The token the next step feeds, at position `pos`.
@@ -241,6 +243,117 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
     #[must_use]
     pub const fn active(&self) -> usize {
         self.seqs.len()
+    }
+
+    /// Recorded-step capture backend auto-selected for this batcher's device.
+    #[must_use]
+    pub fn capture_backend(&self) -> crate::capture::CaptureBackend {
+        crate::capture::CaptureBackend::for_device(&self.device)
+    }
+
+    /// Whether `model` is split across host and accelerator for this batcher's
+    /// device (supported on the static path, stepped op-by-op rather than
+    /// captured as one monolithic GPU graph).
+    #[must_use]
+    pub fn is_split_model(&self, model: &M) -> bool {
+        model.static_supported(&self.device) && !model.static_capturable(&self.device)
+    }
+
+    /// Active bucketed KV capacity for the currently live sequences, or `0`
+    /// when the batch is empty.
+    #[must_use]
+    pub fn kv_bucket(&self) -> usize {
+        if self.seqs.is_empty() {
+            return 0;
+        }
+        let furthest = self.seqs.iter().map(|s| s.pos).max().unwrap_or(0);
+        let max_ctx = self
+            .state
+            .as_ref()
+            .map_or(self.ceiling, |s| lock(s).shape().1);
+        bucket(furthest, max_ctx)
+    }
+
+    /// Bucketed KV capacity required for a sequence of `prompt_len` prompt
+    /// tokens generating up to `max_tokens` tokens, clamped to this batcher's
+    /// context ceiling.
+    #[must_use]
+    pub fn kv_bucket_for(&self, prompt_len: usize, max_tokens: usize) -> usize {
+        let total = prompt_len.saturating_add(max_tokens).min(self.ceiling);
+        if total == 0 {
+            return 0;
+        }
+        bucket(total.saturating_sub(1), self.ceiling)
+    }
+
+    /// Power-of-two slot tier currently in use for the live sequences, or `0`
+    /// when the batch is empty.
+    #[must_use]
+    pub fn slot_tier(&self) -> usize {
+        let live = self.seqs.len();
+        if live == 0 {
+            return 0;
+        }
+        let slots = self
+            .state
+            .as_ref()
+            .map_or(self.max_slots, |s| lock(s).shape().0);
+        self.tier_for(live, slots)
+    }
+
+    /// Number of distinct live chat sessions in the batch (each anonymous
+    /// sequence without a `chat_id` counts as its own session).
+    #[must_use]
+    pub fn active_chats(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut anonymous = 0usize;
+        for seq in &self.seqs {
+            if let Some(chat_id) = seq.chat_id {
+                seen.insert(chat_id);
+            } else {
+                anonymous += 1;
+            }
+        }
+        seen.len() + anonymous
+    }
+
+    /// Admit a sequence associated with `chat_id` for multi-chat continuous
+    /// batching (supported on both monolithic and split models).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::admit`].
+    pub fn admit_for_chat(
+        &mut self,
+        model: &M,
+        chat_id: u64,
+        adm: Admission<'_>,
+    ) -> Result<(SeqId, Vec<Event>), String> {
+        let (seq_id, events) = self.admit(model, adm)?;
+        if let Some(seq) = self.seqs.iter_mut().find(|s| s.id == seq_id) {
+            seq.chat_id = Some(chat_id);
+        }
+        Ok((seq_id, events))
+    }
+
+    /// Cancel every live sequence belonging to `chat_id`, retiring their slots
+    /// cleanly and returning how many sequences were cancelled.
+    pub fn cancel_chat(&mut self, chat_id: u64) -> usize {
+        let slots: Vec<usize> = self
+            .seqs
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| (s.chat_id == Some(chat_id)).then_some(slot))
+            .collect();
+        let count = slots.len();
+        for slot in slots.into_iter().rev() {
+            self.retire(slot);
+        }
+        count
     }
 
     /// Whether another sequence can be admitted.
@@ -435,6 +548,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             picker.note(id);
             self.seqs.push(Seq {
                 id: seq_id,
+                chat_id: None,
                 picker,
                 constraint,
                 next: id,
@@ -1248,5 +1362,48 @@ mod tests {
             out
         };
         assert_eq!(drive(true), drive(false));
+    }
+
+    /// Multi-chat admission, per-chat cancellation, and bucketed KV capacity
+    /// reporting work cleanly alongside continuous batching.
+    #[test]
+    fn multi_chat_batching_and_kv_buckets_work() {
+        let device = crate::backend::cpu_device();
+        let model = crate::onboard::toys::served(&device);
+        let opts = SamplerOptions::greedy();
+        let mut batch = Batcher::new(&model, &device, 4, StepMode::Static).expect("static path");
+        assert_eq!(
+            batch.capture_backend(),
+            crate::capture::CaptureBackend::CpuStaticOpTape
+        );
+        assert_eq!(batch.kv_bucket(), 0);
+        assert_eq!(batch.slot_tier(), 0);
+        assert_eq!(batch.active_chats(), 0);
+        assert!(batch.kv_bucket_for(10, 16) >= 26);
+
+        let adm = |prompt: &'static [u32]| Admission {
+            prompt_ids: prompt,
+            max_tokens: 8,
+            opts: &opts,
+            constraint: None,
+            cancel: None,
+            reuse: None,
+        };
+        let _ = batch.admit_for_chat(&model, 101, adm(&[3, 14, 15])).expect("chat 101 a");
+        let _ = batch.admit_for_chat(&model, 101, adm(&[9, 26])).expect("chat 101 b");
+        let _ = batch.admit_for_chat(&model, 202, adm(&[1, 2, 3, 4])).expect("chat 202");
+
+        assert_eq!(batch.active(), 3);
+        assert_eq!(batch.active_chats(), 2);
+        assert_eq!(batch.slot_tier(), 4);
+        assert!(batch.kv_bucket() > 0);
+
+        // Cancel chat 101: both of its sequences leave; chat 202 keeps stepping.
+        assert_eq!(batch.cancel_chat(101), 2);
+        assert_eq!(batch.active(), 1);
+        assert_eq!(batch.active_chats(), 1);
+        let events = batch.step(&model).expect("chat 202 steps cleanly");
+        assert!(!events.is_empty());
+        batch.release();
     }
 }

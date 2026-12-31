@@ -61,6 +61,27 @@ const DEFAULT_CAPACITY_BYTES: u64 = 64 << 30;
 const HIT_BONUS: f64 = 1.0;
 const DECAY: f64 = 0.99;
 
+/// Descriptor of one blob range to preload into the `NVMe` third tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreloadRange {
+    pub blob: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Summary of a [`DiskCache::preload_ranges`] batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreloadReport {
+    /// Ranges already resident in the `NVMe` cache (skipped without I/O).
+    pub already_cached: usize,
+    /// Ranges freshly read from the backing source and written to `NVMe`.
+    pub preloaded: usize,
+    /// Ranges skipped (zero-length, over `MAX_ENTRY_BYTES` or capacity, or source error).
+    pub skipped: usize,
+    /// Total bytes written to `NVMe` by this preload pass.
+    pub bytes_preloaded: u64,
+}
+
 /// One cached range, as bookkeeping. The bytes live in a file.
 #[derive(Debug, Clone)]
 struct Entry {
@@ -373,6 +394,171 @@ impl DiskCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .used_bytes
     }
+
+    /// Configured `NVMe` cache capacity in bytes.
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    /// True if `(blob, offset, len)` is currently tracked in the `NVMe` cache.
+    #[must_use]
+    pub fn contains(&self, blob: &str, offset: u64, len: u64) -> bool {
+        let key = Self::key_of(blob, offset, len);
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .contains_key(&key)
+    }
+
+    /// Preload a batch of pack/expert ranges into the `NVMe` third tier using
+    /// `fetch` to read any missing range from the backing store.
+    ///
+    /// `fetch` is invoked **outside** the cache bookkeeping mutex so concurrent
+    /// streaming reads and resident GPU expert lookups are never blocked while
+    /// warming the `NVMe` tier from bulk storage.
+    pub fn preload_ranges<F>(&self, ranges: &[PreloadRange], mut fetch: F) -> PreloadReport
+    where
+        F: FnMut(&str, u64, u64) -> Result<Vec<u8>, String>,
+    {
+        let mut report = PreloadReport::default();
+        for range in ranges {
+            if range.len == 0
+                || range.len > MAX_ENTRY_BYTES
+                || range.len > self.capacity_bytes
+            {
+                report.skipped += 1;
+                continue;
+            }
+            if self.contains(&range.blob, range.offset, range.len) {
+                report.already_cached += 1;
+                continue;
+            }
+            match fetch(&range.blob, range.offset, range.len) {
+                Ok(bytes) if bytes.len() as u64 == range.len => {
+                    self.put(&range.blob, range.offset, range.len, &bytes);
+                    if self.contains(&range.blob, range.offset, range.len) {
+                        report.preloaded += 1;
+                        report.bytes_preloaded += range.len;
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+                _ => {
+                    report.skipped += 1;
+                }
+            }
+        }
+        report
+    }
+
+    /// Stream an expert's bytes from the `NVMe` third tier in bounded chunks of
+    /// at most `chunk_bytes` into `on_chunk`, falling back to `on_miss` when
+    /// not cached (and populating the `NVMe` cache on miss if the range fits).
+    ///
+    /// The cache bookkeeping mutex is **not** held across `NVMe` file I/O,
+    /// `on_chunk`, or `on_miss`, so streaming experts that exceed host RAM
+    /// never blocks concurrent lookups or resident GPU experts.
+    ///
+    /// # Errors
+    /// Returns an error if `chunk_bytes == 0`, if `on_miss` fails or returns
+    /// an unexpected byte count, or if `on_chunk` returns an error.
+    #[allow(clippy::significant_drop_tightening)]
+    pub fn stream_expert_bytes<C, M>(
+        &self,
+        blob: &str,
+        offset: u64,
+        len: u64,
+        chunk_bytes: usize,
+        mut on_chunk: C,
+        mut on_miss: M,
+    ) -> Result<u64, String>
+    where
+        C: FnMut(&[u8]) -> Result<(), String>,
+        M: FnMut(&str, u64, u64) -> Result<Vec<u8>, String>,
+    {
+        if chunk_bytes == 0 {
+            return Err("stream_expert_bytes: chunk_bytes must be > 0".into());
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let key = Self::key_of(blob, offset, len);
+        let cached_path = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries.contains_key(&key).then(|| self.path_of(&key))
+        };
+
+        if let Some(path) = cached_path {
+            if let Ok(mut file) = std::fs::File::open(&path) {
+                let buf_len = usize::try_from(len).map_or(chunk_bytes, |l| l.min(chunk_bytes));
+                let mut buf = vec![0u8; buf_len];
+                let mut streamed: u64 = 0;
+                let mut io_ok = true;
+
+                while streamed < len {
+                    let remaining = len - streamed;
+                    let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+                    match file.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => {
+                            io_ok = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            on_chunk(&buf[..n])?;
+                            streamed += n as u64;
+                        }
+                    }
+                }
+
+                if io_ok && streamed == len {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.entries.contains_key(&key) {
+                        Self::touch(&mut guard, &key);
+                    }
+                    drop(guard);
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.bytes_served.fetch_add(len, Ordering::Relaxed);
+                    return Ok(len);
+                }
+            }
+
+            // Missing or truncated cache file: drop the stale entry and fall
+            // through to the miss path.
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(e) = guard.entries.remove(&key) {
+                guard.used_bytes = guard.used_bytes.saturating_sub(e.bytes);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Miss path: fetch from backing store outside the lock, populate NVMe
+        // cache best-effort, and stream in bounded chunks to the caller.
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let bytes = on_miss(blob, offset, len)?;
+        if bytes.len() as u64 != len {
+            return Err(format!(
+                "stream_expert_bytes: source returned {} bytes, expected {len}",
+                bytes.len()
+            ));
+        }
+        self.put(blob, offset, len, &bytes);
+        for chunk in bytes.chunks(chunk_bytes) {
+            on_chunk(chunk)?;
+        }
+        Ok(len)
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +672,110 @@ mod tests {
         assert!(c.get("q4", 99, 8).is_none());
         let r = c.hit_rate().expect("lookups happened");
         assert!((r - 0.5).abs() < 1e-9, "one hit, one miss => 0.5, got {r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preload_ranges_warms_nvme_and_skips_already_cached_and_oversized() {
+        let (c, dir) = tmp_cache(8192);
+        let backing: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+
+        let ranges = vec![
+            PreloadRange { blob: "q4".into(), offset: 0, len: 2048 },
+            PreloadRange { blob: "q4".into(), offset: 2048, len: 2048 },
+            PreloadRange { blob: "q4".into(), offset: 0, len: 0 }, // zero-len -> skipped
+            PreloadRange { blob: "q4".into(), offset: 0, len: 16_384 }, // oversized -> skipped
+        ];
+
+        let mut fetches = 0usize;
+        let rep = c.preload_ranges(&ranges, |_blob, off, len| {
+            fetches += 1;
+            let start = usize::try_from(off).expect("offset fits");
+            let end = start + usize::try_from(len).expect("len fits");
+            Ok(backing[start..end].to_vec())
+        });
+        assert_eq!(rep.preloaded, 2);
+        assert_eq!(rep.already_cached, 0);
+        assert_eq!(rep.skipped, 2);
+        assert_eq!(rep.bytes_preloaded, 4096);
+        assert_eq!(fetches, 2);
+
+        // Second preload pass sees both valid ranges already cached and does zero I/O.
+        let rep2 = c.preload_ranges(&ranges[..2], |_, _, _| {
+            panic!("already-cached ranges must not re-fetch");
+        });
+        assert_eq!(rep2.already_cached, 2);
+        assert_eq!(rep2.preloaded, 0);
+        assert_eq!(c.get("q4", 0, 2048).as_deref(), Some(&backing[0..2048]));
+        assert_eq!(c.get("q4", 2048, 2048).as_deref(), Some(&backing[2048..4096]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stream_expert_bytes_round_trips_on_miss_and_nvme_hit_in_bounded_chunks() {
+        let (c, dir) = tmp_cache(16_384);
+        let payload: Vec<u8> = (0..5000u32)
+            .map(|i| u8::try_from((i * 37) % 256).expect("mod 256 fits in u8"))
+            .collect();
+
+        // First call: cold miss -> fetches from backing store, caches on NVMe,
+        // and streams in <= 1024-byte chunks.
+        let mut out_miss = Vec::new();
+        let mut miss_chunks = 0usize;
+        let mut source_calls = 0usize;
+        let n = c
+            .stream_expert_bytes(
+                "q4",
+                512,
+                payload.len() as u64,
+                1024,
+                |chunk| {
+                    assert!(chunk.len() <= 1024, "chunk bounded by chunk_bytes");
+                    miss_chunks += 1;
+                    out_miss.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |_blob, _off, _len| {
+                    source_calls += 1;
+                    Ok(payload.clone())
+                },
+            )
+            .expect("miss stream succeeds");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(out_miss, payload);
+        assert_eq!(miss_chunks, 5, "5000 bytes / 1024 = 5 chunks");
+        assert_eq!(source_calls, 1);
+
+        // Second call: NVMe hit -> streams directly from NVMe without calling on_miss.
+        let mut out_hit = Vec::new();
+        let mut hit_chunks = 0usize;
+        let n2 = c
+            .stream_expert_bytes(
+                "q4",
+                512,
+                payload.len() as u64,
+                700,
+                |chunk| {
+                    assert!(chunk.len() <= 700, "chunk bounded by chunk_bytes");
+                    hit_chunks += 1;
+                    out_hit.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |_, _, _| panic!("NVMe hit must not invoke on_miss"),
+            )
+            .expect("hit stream succeeds");
+        assert_eq!(n2, payload.len() as u64);
+        assert_eq!(out_hit, payload);
+        assert!(hit_chunks >= 8, "5000 bytes / 700 = 8 chunks");
+        let (hits, misses, served, _) = c.stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 1);
+        assert_eq!(served, payload.len() as u64);
+
+        // Zero chunk size is rejected cleanly.
+        assert!(c
+            .stream_expert_bytes("q4", 512, 64, 0, |_| Ok(()), |_, _, _| Ok(vec![0; 64]))
+            .is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

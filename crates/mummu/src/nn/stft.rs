@@ -125,7 +125,8 @@ impl Stft {
         assert!(l > pad, "stft: {l} samples, reflect pad {pad}");
         let idx: Vec<i32> = (1..=pad).rev().chain(0..l).chain((0..pad).map(|i| l - 2 - i)).map(|i| i as i32).collect();
         let m = idx.len();
-        let src = x.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &x.device()));
+        let device = x.device();
+        let src = x.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &device));
         self.power_padded(src)
     }
 
@@ -139,7 +140,8 @@ impl Stft {
         let frames = (l - self.n_fft) / self.hop + 1;
         let idx: Vec<i32> = (0..frames).flat_map(|f| (0..self.n_fft).map(move |i| (f * self.hop + i) as i32)).collect();
         let m = idx.len();
-        let rows = padded.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &padded.device())).reshape([frames, self.n_fft]);
+        let device = padded.device();
+        let rows = padded.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &device)).reshape([frames, self.n_fft]);
         let spec = rows.matmul(self.fwd.clone().reshape([2 * bins, self.n_fft]).transpose());
         let re = spec.clone().slice([0..frames, 0..bins]);
         let im = spec.slice([0..frames, bins..2 * bins]);
