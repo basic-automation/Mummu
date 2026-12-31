@@ -418,6 +418,10 @@ impl PathwayDag {
                     .into_par_iter()
                     .map(|i| {
                         let s_i = src.importance[i].max(0.0);
+                        let effective_min_align = match cfg.link_mode {
+                            LinkMode::NormAwareWeights => cfg.min_alignment.min(2.0 / (d as f32).sqrt()),
+                            LinkMode::FiringCorrelation => cfg.min_alignment,
+                        };
                         let mut edges = Vec::new();
                         for j in 0..u_dst {
                             let align = match cfg.link_mode {
@@ -436,7 +440,7 @@ impl PathwayDag {
                                     }
                                 }
                             };
-                            if align >= cfg.min_alignment {
+                            if align >= effective_min_align {
                                 let s_j = dst.importance[j].max(0.0);
                                 let weight = align * (s_i * s_j).sqrt().max(1e-12);
                                 edges.push((j, PathwayEdge { alignment: align, weight, hop }));

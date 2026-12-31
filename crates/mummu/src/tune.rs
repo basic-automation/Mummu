@@ -618,7 +618,13 @@ impl CacheHealthCheck {
             return Ok((verdict, None));
         }
         let (files, bytes) = measure(cache_dir, 0)?;
-        let report = TuneCacheReport { dir: cache_dir.to_path_buf(), files, bytes };
+        let report = TuneCacheReport {
+            dir: cache_dir.to_path_buf(),
+            files,
+            bytes,
+            enabled: true,
+            mummu_owned: true,
+        };
         if cache_dir.is_dir() {
             clear_cache_files_in(cache_dir)?;
         }
