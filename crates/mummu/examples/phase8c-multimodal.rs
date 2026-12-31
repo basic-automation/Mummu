@@ -594,6 +594,62 @@ mod harness {
     // Exp 8.10: Built-in 20-query 5-domain hard-distractor retrieval benchmark
     // -----------------------------------------------------------------------
 
+    fn load_msmarco_or_builtin() -> (Vec<Item>, usize) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = PathBuf::from(home)
+            .join(".cache")
+            .join("mummu")
+            .join("eval")
+            .join("msmarco_val_500.jsonl");
+        let limit: usize = std::env::var("MUMMU_RETRIEVAL_LIMIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(250);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let mut items = Vec::new();
+            for (idx, line) in raw.lines().enumerate() {
+                if items.len() >= limit {
+                    break;
+                }
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    let query = v["query"].as_str().unwrap_or_default().to_string();
+                    let docs: Vec<String> = v["candidates"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let correct = v["positive"].as_u64().unwrap_or(0) as usize;
+                    if !query.is_empty() && docs.len() >= 2 && correct < docs.len() {
+                        items.push(Item {
+                            query,
+                            own: docs.len(),
+                            docs,
+                            correct,
+                            question: idx,
+                            held: true,
+                        });
+                    }
+                }
+            }
+            if !items.is_empty() {
+                eprintln!(
+                    "[exp 8.10] loaded {} real MS-MARCO validation queries from {}",
+                    items.len(),
+                    path.display()
+                );
+                return (items, 1);
+            }
+        }
+        build_retrieval_benchmark()
+    }
+
     fn build_retrieval_benchmark() -> (Vec<Item>, usize) {
         // 5 domains x 4 queries = 20 queries.
         // Each query has 1 exact positive + 4 hard in-domain distractors + 3 cross-domain
@@ -1319,7 +1375,7 @@ mod harness {
         out_dir: &Path,
         device: &Device,
     ) -> Result<Exp810Report, String> {
-        let (items, num_domains) = build_retrieval_benchmark();
+        let (items, num_domains) = load_msmarco_or_builtin();
         let candidates_per_query = items.first().map_or(0, |it| it.docs.len());
         let dirs = discover_search_models(search_dir);
         let mut models = Vec::new();

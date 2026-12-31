@@ -81,7 +81,7 @@ impl Moe {
                 let down_t = f.down.clone().transpose();
                 let eg = Tensor::stack::<3>(each.iter().map(|r| pad(&f.gate, r)).collect(), 0);
                 let eu = Tensor::stack::<3>(each.iter().map(|r| pad(&f.up, r)).collect(), 0);
-                let ed = Tensor::stack::<3>(each.iter().map(|r| pad(&down_t, r)).collect(), 0) * k as f64;
+                let ed = Tensor::stack::<3>(each.iter().map(|r| pad(&down_t, r)).collect(), 0);
                 [cg, cu, cd, eg, eu, ed]
             })
             .collect();
@@ -140,7 +140,9 @@ impl Pass<'_> {
             let kth = det.clone().topk(self.k, 2).min_dim(2);
             let pick = det.greater_equal(kth.repeat_dim(2, e)).float();
             let chosen = if logits.device().is_autodiff() { Tensor::from_inner(pick) } else { pick }.greater_elem(0.5);
-            let p = activation::softmax(logits.clone().mask_fill(chosen.clone().bool_not(), f32::NEG_INFINITY), 2);
+            // Mummu v2 `selection_only = true`: router selects top-k experts with exact weight 1.0
+            // (zero softmax amplification/attenuation; guarantees exact dense parity at k == E).
+            let p = chosen.clone().float();
             let share = chosen.float().detach().mean_dim(0).mean_dim(1).reshape([e]);
             let mean = activation::softmax(logits, 2).mean_dim(0).mean_dim(1).reshape([e]);
             self.seen.push((share, mean));
@@ -167,7 +169,7 @@ impl Pass<'_> {
         let y = h.matmul(w[5].clone()); // [e, n*t, d]
         let mut pe = p.reshape([n * t, e]).transpose().unsqueeze_dim::<3>(2); // [e, n*t, 1]
         if std::env::var("ORACLE").is_ok_and(|v| v == "neuron") {
-            pe = pe.ones_like() / self.k as f64; // every expert, each kept neuron counted once
+            pe = pe.ones_like(); // every expert, each kept neuron counted once
         }
         if std::env::var("ORACLE").is_ok_and(|v| v == "budget") {
             // The best this grouping could do with experts of any width: per
@@ -188,17 +190,17 @@ impl Pass<'_> {
                         continue;
                     }
                     used += widths[j];
-                    mask[j * rows + r] = 1.0 / self.k as f32;
+                    mask[j * rows + r] = 1.0;
                 }
             }
             let m = super::util::tensor(mask, [e, rows, 1], &y.device());
             pe = if y.device().is_autodiff() { Tensor::from_inner(m) } else { m };
         } else if std::env::var("ORACLE").is_ok_and(|v| v != "neuron") {
             // The best this grouping could do: per token and layer, the k experts
-            // with the largest output, each counted once (down parts carry k).
+            // with the largest output, each counted once.
             let size = y.clone().no_grad().powf_scalar(2.0).sum_dim(2); // [e, n*t, 1]
             let kth = size.clone().topk(self.k, 0).min_dim(0);
-            pe = size.greater_equal(kth.repeat_dim(0, e)).float() / self.k as f64;
+            pe = size.greater_equal(kth.repeat_dim(0, e)).float();
         }
         core + (y * pe).sum_dim(0).reshape([n, t, d])
     }
@@ -475,7 +477,10 @@ pub fn fit_router(m: &Teacher, moe: &mut Moe, runs: &[Vec<i32>]) {
     impl Watch for Look<'_> {
         fn fired(&mut self, l: usize, x: &Tensor<3>, _fire: &Tensor<3>) {
             let [_, t, d] = x.dims();
-            let xs: Tensor<2> = x.clone().slice([0..1, 1..t, 0..d]).reshape([t - 1, d]);
+            // Include position 0 (BOS / attention-sink token!) so a purely routed
+            // router learns to route position 0 to the expert(s) holding sink neurons
+            // instead of dropping them and corrupting the KV cache for the entire sequence.
+            let xs: Tensor<2> = x.clone().slice([0..1, 0..t, 0..d]).reshape([t, d]);
             if l % self.b == 0 {
                 self.xs.push(host(xs.clone()));
                 self.give = None;
@@ -525,7 +530,7 @@ pub fn fit_router(m: &Teacher, moe: &mut Moe, runs: &[Vec<i32>]) {
             eprintln!("router fit, block {blk}: {bad} sums not finite, set to zero");
             ata[blk].iter_mut().chain(aty[blk].iter_mut()).filter(|v| !v.is_finite()).for_each(|v| *v = 0.0);
         }
-        let w = solve(&mut ata[blk], &aty[blk], d, e, 1e-2);
+        let w = solve(&mut ata[blk], &aty[blk], d, e, 1.0);
         // w is [d, e]; the router is [e, d].
         let mut r = vec![0.0f32; e * d];
         for i in 0..d {
