@@ -1055,6 +1055,46 @@ impl crate::auto::QuantSite for Conv {
         Ok(())
     }
 
+    fn quantise_packed(&mut self, amax: Option<Vec<f32>>, key: Option<&str>) -> Result<(), String> {
+        if amax.is_some() {
+            self.amax = amax;
+        }
+        // The packed layout from a past load of these weights: reading it
+        // back is the whole saving (rebuilding it is ~1.15 s of a Kokoro
+        // load). It is only taken when its shape is this conv's; the key
+        // already names the weights file and site, and the form carries a
+        // checksum, so a stale or torn file falls through to a rebuild.
+        // The layout depends on the calibration it was smoothed with, so
+        // the key does too: a retune rebuilds instead of reading stale.
+        let key = key.map(|key| {
+            let amax: Vec<u8> = self.amax.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            format!("{key}-{:016x}", crate::known::stable_hash(&[&amax]))
+        });
+        if self.int8_capable()
+            && let Some(key) = &key
+            && let Some(q) = crate::persist::read_bytes(key).and_then(|b| crate::flex::conv_i8::QConv1d::decode(&b))
+            && q.shape() == (self.co, self.ci, self.spec.kernel, self.spec.dilation, self.spec.pads().0)
+        {
+            if let Some(m) = self.calib.take() {
+                self.amax = Some(m.into_inner().expect("calib lock"));
+            }
+            self.int8 = Some(std::sync::Arc::new(q));
+            return Ok(());
+        }
+        self.set_int8();
+        // After a fresh calibration the amax only exists now; key the
+        // stored form by the calibration actually used.
+        let key = key.map(|key| {
+            let amax: Vec<u8> = self.amax.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            let base = key.rsplit_once('-').map_or(key.as_str(), |(b, _)| b);
+            format!("{base}-{:016x}", crate::known::stable_hash(&[&amax]))
+        });
+        if let (Some(key), Some(q)) = (&key, &self.int8) {
+            crate::persist::write_bytes(key, &q.encode());
+        }
+        Ok(())
+    }
+
     fn calibration(&self) -> Option<Vec<f32>> {
         self.amax.clone()
     }
@@ -1764,5 +1804,30 @@ mod general_tests {
         let mut s = Conv::new(t3(&w, [co, ci, k]), None, spec.with_stride(2));
         s.quantise(None).unwrap();
         assert!(s.int8().is_none());
+    }
+
+    #[test]
+    fn packed_int8_is_read_back_not_rebuilt() {
+        use crate::auto::QuantSite;
+        let (ci, co, k, t) = (40, 24, 7, 50);
+        let spec = ConvSpec::new(k).with_dilation(3).with_pad(Pad::Same);
+        let w = rand(co * ci * k, 21);
+        let x = t3(&rand(ci * t, 23), [1, ci, t]);
+        let key = format!("packed-test-{}", std::process::id());
+        crate::persist::remove(&key);
+        let mut c = Conv::new(t3(&w, [co, ci, k]), None, spec);
+        c.quantise_packed(None, Some(&key)).unwrap();
+        let built = vec3(c.forward(x.clone()));
+        assert!(crate::persist::read_bytes(&format!("{key}-{:016x}", crate::known::stable_hash(&[&[] as &[u8]]))).is_some(), "the packed form is kept");
+        // A conv whose float weights differ answers with the packed form:
+        // proof the layout came from disk, not a rebuild.
+        let mut d = Conv::new(t3(&rand(co * ci * k, 99), [co, ci, k]), None, spec);
+        d.quantise_packed(None, Some(&key)).unwrap();
+        assert_eq!(vec3(d.forward(x.clone())), built);
+        // A packed form of another shape is refused and rebuilt over.
+        let mut e = Conv::new(t3(&rand(co * ci * 3, 31), [co, ci, 3]), None, ConvSpec::new(3).with_pad(Pad::Same));
+        e.quantise_packed(None, Some(&key)).unwrap();
+        assert_eq!(e.int8().map(|q| q.shape().2), Some(3));
+        crate::persist::remove(&key);
     }
 }
